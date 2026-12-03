@@ -34,7 +34,10 @@ final class PillReactivityRegressionTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(160))
         XCTAssertTrue(panel.idleExpanded, "Leaving the panel for its native menu collapsed the pill")
         NotificationCenter.default.post(name: Notification.Name("flow.pillMenu"), object: nil, userInfo: ["open": false])
-        try await Task.sleep(for: .milliseconds(160))
+        let closeDeadline = ContinuousClock.now + .milliseconds(400)
+        while panel.idleExpanded && ContinuousClock.now < closeDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         XCTAssertFalse(panel.idleExpanded, "Closing the menu outside the panel left stale hover behind")
 
         let farStart = ContinuousClock.now

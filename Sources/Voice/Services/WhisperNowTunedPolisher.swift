@@ -603,19 +603,45 @@ actor WhisperNowTunedPolisher {
         return profile.matchesRenderedPrompt(rendered)
     }
 
-    nonisolated static func watchedServer(binary: URL, arguments: [String], log: FileHandle? = nil) -> Process {
-        // The watchdog shell stops llama-server when Flow exits for any reason (including a crash), and
-        // forwards a normal terminate. `$0` is llama-server; the rest are its arguments.
-        let watchdog = """
-        "$0" "$@" & child=$!
-        trap 'kill $child 2>/dev/null; exit 0' TERM INT HUP
-        while kill -0 \(getpid()) 2>/dev/null && kill -0 $child 2>/dev/null; do sleep 2; done
-        kill $child 2>/dev/null; wait $child
-        """
+    private static let serverLifeline: Pipe = {
+        let pipe = Pipe()
+        _ = fcntl(pipe.fileHandleForWriting.fileDescriptor, F_SETFD, FD_CLOEXEC)
+        return pipe
+    }()
+
+    nonisolated static func watchedServer(
+        binary: URL, arguments: [String], log: FileHandle? = nil,
+        lifeline: FileHandle = serverLifeline.fileHandleForReading
+    ) -> Process {
+        // The wrapper watches stdin for EOF and waits for its server without polling.
+        // The server itself receives /dev/null and cannot consume the lifeline.
+        let watchdog = #"""
+        exec 3<&0
+        watcher=
+        child=
+        cleanup() {
+          trap - EXIT TERM INT HUP
+          [ -n "$watcher" ] && kill "$watcher" 2>/dev/null
+          if [ -n "$child" ] && kill -TERM "$child" 2>/dev/null; then
+            n=0
+            while kill -0 "$child" 2>/dev/null && [ "$n" -lt 10 ]; do sleep 0.1; n=$((n + 1)); done
+            kill -KILL "$child" 2>/dev/null
+            wait "$child" 2>/dev/null
+          fi
+        }
+        trap cleanup EXIT
+        trap 'exit 0' TERM INT HUP
+        "$0" "$@" </dev/null 3<&- & child=$!
+        /bin/sh -c 'read -r _; [ "$(ps -o ppid= -p $$ | tr -d " ")" = "$0" ] && kill -TERM "$0"' "$$" <&3 3<&- & watcher=$!
+        wait "$child"
+        status=$?
+        child=
+        exit "$status"
+        """#
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = ["-c", watchdog, binary.path] + arguments
-        process.standardInput = FileHandle.nullDevice
+        process.standardInput = lifeline
         process.standardOutput = log ?? FileHandle.nullDevice
         process.standardError = log ?? FileHandle.nullDevice
         process.qualityOfService = .userInitiated

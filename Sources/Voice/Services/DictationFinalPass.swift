@@ -283,7 +283,7 @@ enum DictationFinalPass {
     private static let keepDoubles: Set<String> = [
         "that", "had", "is", "bye", "yada", "blah", "no", "nee", "yes", "ja", "yeah", "very", "really", "so",
         "ha", "haha", "la", "knock", "chop", "now", "well", "many", "more", "far", "again", "over", "round",
-        "on", "out", "through", "go", "hey", "hi", "ok", "okay", "wow", "oh", "not", "never", "dont", "don't",
+        "on", "out", "through", "go", "wait", "hey", "hi", "ok", "okay", "wow", "oh", "not", "never", "dont", "don't",
         "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "hundred", "thousand",
         "tick", "tock", "boom", "bang", "beep", "ding", "dong", "goody", "pretty", "super", "too", "heel",
         "tegen", "de", "die", "dat", "wee", "poo", "pee", "boo", "oui", "choo", "tsk", "mm", "ooh", "aww", "yum",

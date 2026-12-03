@@ -41,7 +41,7 @@ Cleanup is the step after recognition that tidies punctuation, fillers and self-
 
 ### DOSE1 and `llama-server`
 
-DOSE1 is the default cleanup model. It is a fine-tune of the WhisperNow LFM3 1.7B base, and its weights are not distributed with this repository. You can use another GGUF through the general-model list.
+If the private DOSE1 checkpoint is installed, FLOW can use it for cleanup. A fresh source install uses S1-mini for supported English input. The deterministic cleanup rules also run when model cleanup is unavailable. Use the general-model list to configure another compatible model.
 
 - The server binds to `127.0.0.1` only.
 - It starts on prewarm or first use, exits after a period of inactivity, and restarts after a crash with back-off.

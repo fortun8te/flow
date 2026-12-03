@@ -34,6 +34,15 @@ final class DictationRecoveryRulesTests: XCTestCase {
         XCTAssertFalse(DictationRecoveryRules.needsAutoRetranscribe(meeting(kind: .dictation), audioFileExists: true))
     }
 
+    func testSilentTapsDoNotShowAMicrophoneAlert() {
+        let mic = "Built-in Microphone"
+        XCTAssertNil(DictationRecoveryRules.emptyTranscriptNotice(mic: mic, heldSeconds: 0.99))
+        XCTAssertEqual(
+            DictationRecoveryRules.emptyTranscriptNotice(mic: mic, heldSeconds: 1),
+            DictationRecoveryRules.emptyTranscriptMessage(mic: mic)
+        )
+    }
+
     func testEmptyTranscriptMessageNamesTheMicrophone() {
         let message = DictationRecoveryRules.emptyTranscriptMessage
         XCTAssertTrue(message.contains("microphone"))
