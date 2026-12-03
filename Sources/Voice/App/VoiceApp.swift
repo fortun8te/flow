@@ -1457,6 +1457,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// — mixing them into `notificationTokens` would leak them (removeObserver on
     /// the default center is a silent no-op for workspace tokens).
     private var workspaceTokens: [NSObjectProtocol] = []
+    private var cleanupMemoryPressure: DispatchSourceMemoryPressure?
 
     /// Meeting ID handed off from a "Transcript ready" notification click. Picked
     /// up by BigMenuWindow on first appearance (and via .onReceive for the
@@ -1507,6 +1508,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         case .normal:
             break
         }
+        let memoryPressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        memoryPressure.setEventHandler { [weak self] in
+            guard let self, !self.recordingState.isRecording, !self.recordingState.isLocked else { return }
+            Task { await WhisperNowTunedPolisher.shared.releaseIfIdle() }
+        }
+        cleanupMemoryPressure = memoryPressure
+        memoryPressure.activate()
+
         FlowOwnership.shared.observeCompetitors { [weak self] in
             guard let self else { NSApp.terminate(nil); return }
             self.flowIsYielding = true
@@ -2222,6 +2231,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        cleanupMemoryPressure?.cancel()
+        cleanupMemoryPressure = nil
         if let shadowController {
             // Shadow mode never created the coordinator, pill or Companion listener.
             shadowController.stop()
@@ -6082,7 +6093,10 @@ extension AppDelegate: NSWindowDelegate {
             if rawText.isEmpty {
                 run.update { $0.outcome = "empty-transcript" }
                 vlog("[VOICE] Empty transcript")
-                showToast(DictationRecoveryRules.emptyTranscriptMessage(mic: coordinator.audioCapture.activeMicrophoneName))
+                if let notice = DictationRecoveryRules.emptyTranscriptNotice(
+                    mic: coordinator.audioCapture.activeMicrophoneName, heldSeconds: duration) {
+                    showToast(notice)
+                }
                 // STALE-FLAG GUARD: the coordinator may have set
                 // skipPolishForCurrent for THIS session before we discovered the
                 // transcript was empty. We return before the normal consume site
@@ -6582,7 +6596,10 @@ extension AppDelegate: NSWindowDelegate {
             if finalText.isEmpty {
                 // Only hesitations were said ("um"): nothing to paste. Same outcome as no speech.
                 run.update { $0.outcome = "no-speech" }
-                showToast(DictationRecoveryRules.emptyTranscriptMessage(mic: coordinator.audioCapture.activeMicrophoneName))
+                if let notice = DictationRecoveryRules.emptyTranscriptNotice(
+                    mic: coordinator.audioCapture.activeMicrophoneName, heldSeconds: duration) {
+                    showToast(notice)
+                }
                 if iOwnLiveState {
                     recordingState.skipPolishForCurrent = false
                     recordingState.graniteTranscript = nil

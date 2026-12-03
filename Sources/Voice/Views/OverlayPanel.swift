@@ -393,40 +393,21 @@ class OverlayPanel: NSPanel {
         pollMeetingDetection()
     }
 
-    /// Check the current frontmost app for meeting activity.
-    /// Posts `voiceAutoStartMeeting` on a false → true transition only.
-    /// We do NOT auto-stop when the user switches windows — if they tab away
-    /// from Chrome while still in the meeting we'd kill the capture. The user
-    /// taps the pill (or the meeting ends deliberately) to stop.
-    ///
-    /// LATENCY FIX: The accessibility query inside `checkForMeetingApp` (used to
-    /// detect Meet/Zoom/Teams running inside a browser tab) is a synchronous
-    /// cross-process call that can take 50–300+ ms when the target app is busy.
-    /// Running that on the main thread every 3 s stalls hotkey events and pill
-    /// updates. We hop to a background queue for the AX read, then come back to
-    /// the main actor only to apply the state delta. The fast path (frontmost
-    /// app's bundleID is in the known meeting-app set) needs no AX call.
+    /// Keep the pill's meeting tint in sync with the current app.
     private func pollMeetingDetection() {
-        guard let app = NSWorkspace.shared.frontmostApplication else { return }
-        // When Voice's own pill is frontmost, frontmostApplication returns Voice.
-        // Don't let that clear a previously-detected meeting app.
-        if app.bundleIdentifier == Bundle.main.bundleIdentifier { return }
-
-        // Capture pid + bundleID off the NSRunningApplication so the background
-        // queue doesn't have to touch it (NSRunningApplication is thread-safe
-        // for these properties but we avoid races by snapshotting).
+        guard BackgroundActivityGate.meetingDetectionEnabled,
+              let app = NSWorkspace.shared.frontmostApplication,
+              app.bundleIdentifier != Bundle.main.bundleIdentifier else { return }
         let pid = app.processIdentifier
         let bundleID = app.bundleIdentifier
-
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            guard let self else { return }
+            guard let self, BackgroundActivityGate.meetingDetectionEnabled else { return }
             let (isMeeting, source) = self.detectMeetingForBundle(bundleID, pid: pid)
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, BackgroundActivityGate.meetingDetectionEnabled,
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
                 self.recordingState.isMeetingAppActive = isMeeting
                 self.recordingState.meetingSourceBundleID = isMeeting ? source : nil
-                // Poll only updates tint state — auto-start is NOT triggered here.
-                // No auto-stop: user controls the end of the capture explicitly.
             }
         }
     }
@@ -741,20 +722,8 @@ class OverlayPanel: NSPanel {
                 lastAppActivationScreen = screen
                 lastAppActivationAt = now
             }
-            // Hop off-main for the AX-touching meeting detection — see
-            // pollMeetingDetection() for rationale.
-            let pid = app.processIdentifier
-            let bundleID = app.bundleIdentifier
-            DispatchQueue.global(qos: .utility).async { [weak self] in
-                guard let self else { return }
-                let (isMeeting, source) = self.detectMeetingForBundle(bundleID, pid: pid)
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    self.recordingState.isMeetingAppActive = isMeeting
-                    self.recordingState.meetingSourceBundleID = isMeeting ? source : nil
-                }
-            }
         }
+        pollMeetingDetection()
         DispatchQueue.main.async { [weak self] in
             self?.repositionImmediate(animated: true)
         }

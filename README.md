@@ -79,7 +79,7 @@ Flow downloads most speech models on first use. Locations come from the manifest
 | Parakeet Ultra, Phonon 2 (Core ML) | Optional recognisers | `FluidInference/parakeet-ultra-coreml`, `FluidInference/phonon-2-coreml` | Check each model card |
 | S1-mini 4-bit (MLX) | Fallback cleanup | `mlx-community/S1-mini-MLX-4bit`; original by Superwhisper | Apache-2.0 plus an additional naming term; see `Sources/Voice/Resources/ModelNotices/S1-mini/` |
 | Qwen3 (MLX, 4-bit) | Optional cleanup route | `mlx-community/Qwen3-1.7B-4bit` and others | Apache-2.0 (Qwen3); check the card |
-| WhisperNow LFM3 1.7B fine-tune, GGUF (DOSE1) | Default cleanup | Not distributed here. Served by `llama-server` from a GGUF you supply | Depends on the base model licence |
+| WhisperNow LFM3 1.7B fine-tune, GGUF (DOSE1) | Optional private cleanup | Available in personal installs with the weights already in place | Subject to its upstream model terms |
 | Granite 4.0 1B Speech (MLX) | Optional recogniser | `mlx-community/granite-4.0-1b-speech-5bit` | Apache-2.0 (IBM Granite); check the card |
 | Moonshine Tiny (MLX) | Optional recogniser | `mlx-community/moonshine-tiny` | Check the card |
 | TinyFix real-word weights (`tinyfix.bin`) | Homophone fixes | paperweight/tinyfix on Hugging Face | MIT. Not included here |
@@ -89,7 +89,7 @@ Cloud cleanup (Cerebras, Groq, Hyperbolic, NVIDIA) is opt-in. Each needs your ow
 
 ## Source release and privacy
 
-The source release includes the macOS app, the optional [Google Meet Chrome extension](Extension/), training and evaluation tooling, and invented test fixtures. Model weights, audio, private training data, run records, and evaluation outputs stay outside the repository. Some tests skip when their optional fixtures or model assets are absent. The private DOSE1 weights are unavailable in this release, and the app can fall back to S1-mini.
+The source release includes the macOS app, the optional [Google Meet Chrome extension](Extension/), training and evaluation tooling, and invented test fixtures. Model weights, audio, private training data, run records, and evaluation outputs stay outside the repository. Some tests skip when their optional fixtures or model assets are absent. A standalone source build can dictate with Parakeet v3 and clean up English text with the separately downloaded S1-mini. The personal PURE build uses private DOSE1 cleanup weights. The MIT licence covers the FLOW code in this repository. See the [third-party notices](THIRD_PARTY.md) for the terms on downloads and dependencies.
 
 The export also omits bundled fonts, sounds, app artwork, and the optional word-frequency file. FLOW runs standalone, with an optional companion integration in [FlowCommandListener.swift](Sources/Voice/Services/FlowCommandListener.swift). See [third-party notices](THIRD_PARTY.md) for model and asset terms.
 
@@ -102,6 +102,7 @@ Run records are local and can contain transcript text. [Data and privacy](docs/D
 - [Decision models](docs/DECISION-MODELS.md) covers the guards, decisions, and thresholds.
 - [Data and privacy](docs/DATA.md) covers local storage, settings, and what leaves the Mac with optional cloud cleanup.
 - [Training and evaluation](docs/TRAINING.md) covers the benchmark and dataset scripts.
+- [Speech benchmarks](bench/asr/README.md) shows how to compare recognisers on the same recordings.
 - [Contributing](CONTRIBUTING.md) covers builds, tests, and the use of invented fixtures.
 
 ## Licence

@@ -20,6 +20,12 @@ enum DictationRecoveryRules {
         return true
     }
 
+    /// Short key taps with no words end quietly. Longer silent captures show the input to check.
+    static func emptyTranscriptNotice(mic: String?, heldSeconds: TimeInterval) -> String? {
+        guard heldSeconds.isFinite, heldSeconds >= 1 else { return nil }
+        return emptyTranscriptMessage(mic: mic)
+    }
+
     /// Shown when a capture produced no transcript. Says what to check.
     static let emptyTranscriptMessage =
         "Flow didn't hear any speech. Check your microphone in Sound settings."
