@@ -110,12 +110,32 @@ enum OptOneReferee {
     /// shorthand in their casing (idk, lol, pls), no double spaces inside a line and no new run of blank lines.
     static func keepTyped(_ text: String, source: String) -> String {
         var out = TypoRepair.keepTypedSlangCasing(TypoRepair.restoreTypedLinks(text, typed: source), typed: source)
+        // Restore Markdown image syntax `![alt](url)` if a model split `!` from `[alt](url)` ("properly! [Screenshot...]").
+        out = restoreMarkdownImages(out, source: source)
         out = out.replacingOccurrences(of: #"(?<=\S)[ \t]{2,}(?=\S)"#, with: " ", options: .regularExpression)
         out = matchingApostrophes(out, source: source)
         if !source.contains("\n\n\n") {
             out = out.replacingOccurrences(of: #"\n[ \t]*\n(?:[ \t]*\n)+"#, with: "\n\n", options: .regularExpression)
         }
         return out
+    }
+
+    private static let markdownImagePattern = try! NSRegularExpression(pattern: #"!\[[^\]\n]+\]\([^\)\n]+\)"#)
+
+    /// Repairs Markdown image attachments `![alt](url)` when an edit inserted whitespace between `!` and `[alt](url)`.
+    static func restoreMarkdownImages(_ text: String, source: String) -> String {
+        let srcNS = source as NSString
+        let matches = markdownImagePattern.matches(in: source, range: NSRange(location: 0, length: srcNS.length))
+        guard !matches.isEmpty else { return text }
+        var result = text
+        for m in matches {
+            let full = srcNS.substring(with: m.range)
+            guard !result.contains(full) else { continue }
+            let bracketed = String(full.dropFirst()) // "[alt](url)"
+            let brokenPattern = #"![ \t]+"# + NSRegularExpression.escapedPattern(for: bracketed)
+            result = result.replacingOccurrences(of: brokenPattern, with: full, options: .regularExpression)
+        }
+        return result
     }
 
     /// Keeps the typed apostrophe style inside words: a text typed with ’ (I’m, don’t) does not come back
@@ -148,11 +168,11 @@ enum OptOneReferee {
             .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ".,!?;:)\"'")) }
             .filter { !$0.isEmpty && !$0.allSatisfy(\.isLetter) }
     }
-    private static let protectedTokenPattern = try! NSRegularExpression(pattern: #"https?://\S+|www\.\S+|\d+(?:[.,:]\d+)*"#)
+    private static let protectedTokenPattern = try! NSRegularExpression(pattern: #"!?\[[^\]\n]+\]\([^\)\n]+\)|(?:https?|t3-context|file)://\S+|www\.\S+|\d+(?:[.,:]\d+)*"#)
 
     // MARK: Alignment
 
-    private static let wordPattern = try! NSRegularExpression(pattern: #"https?://\S+|www\.\S+|[\p{L}\p{N}]+(?:['’][\p{L}]+)*"#)
+    private static let wordPattern = try! NSRegularExpression(pattern: #"!?\[[^\]\n]+\]\([^\)\n]+\)|(?:https?|t3-context|file)://\S+|www\.\S+|[\p{L}\p{N}]+(?:['’][\p{L}]+)*"#)
 
     private struct Word {
         let text: String
@@ -331,7 +351,7 @@ enum OptOneReferee {
         let ls = letters(src), lt = letters(tgt)
         if ls == lt {
             if src.count + tgt.count > 2, src.map({ letters([$0]) }) != tgt.map({ letters([$0]) }),
-               let lex = TypoRepair.shared.lexicon(wait: false) {
+               let lex = TypoRepair.shared.lexicon(wait: true) {
                 let keys = TypoRepair.shared.userKeyMap(protectedTerms)
                 func known(_ word: String) -> Bool { TypoRepair.shared.isKnown(word, lexicon: lex, userKeys: keys) }
                 if src.allSatisfy(known), !tgt.allSatisfy(known) {
@@ -362,7 +382,7 @@ enum OptOneReferee {
             let k = TypoRepair.key(w)
             if userKeys[k] != nil, !tgt.contains(where: { TypoRepair.key($0) == k }) { return (false, "dictionary word") }
         }
-        let lex = TypoRepair.shared.lexicon(wait: false)
+        let lex = TypoRepair.shared.lexicon(wait: true)
         if isGrammarRepair(src, tgt, lexicon: lex, userKeys: userKeys) {
             return (true, "grammar")
         }
@@ -410,6 +430,13 @@ enum OptOneReferee {
         if src.count == 1, tgt.count == 1, garbled, targetKnown, isRepeatedLetterReduction(ls, to: lt) {
             return (true, "repeat")
         }
+        // Heavily scrambled long unknown words ("reocngizgealbiy" -> "recognizably", "descirpions" -> "descriptions"):
+        // safe when the first letter matches and >=75% of the letters overlap as a multiset, with no negation flip.
+        if src.count == 1, tgt.count == 1, garbled, targetKnown,
+           src.filter(isNegation).count == tgt.filter(isNegation).count,
+           isScrambledLongWordMatch(ls, to: lt) {
+            return (true, "scrambled")
+        }
         // A short garbled word is a wild guess unless it is a near miss: "fovic" -> "Office" changes the first letter
         // to one that is not next to it on the keyboard, so it is refused. Other short garbles get a tight limit.
         if src.count == 1, tgt.count == 1, garbled, ls.count <= 5 {
@@ -431,14 +458,42 @@ enum OptOneReferee {
         "even": "eve",
     ]
 
-    /// One half must already be present in the joined token. The other can have one close typo.
+    /// One half must already be present in the joined token (with one close typo on the other), OR both halves
+    /// are known words whose concatenation is within tight keyboard edit distance of the garbled single token
+    /// ("makesure" -> "make sure", "itsnot" -> "it's not", "reallymaek" -> "really make").
     private static func hasAnchoredSplit(_ joined: String, first: String, second: String) -> Bool {
-        guard first.count >= 4, second.count >= 4, joined.count >= 8 else { return false }
+        let fClean = first.replacingOccurrences(of: "'", with: "").replacingOccurrences(of: "’", with: "")
+        let sClean = second.replacingOccurrences(of: "'", with: "").replacingOccurrences(of: "’", with: "")
+        if fClean.count >= 2, sClean.count >= 2, joined.count >= 5,
+           joined.first == fClean.first,
+           TypoRepair.typoCost(joined, fClean + sClean) <= 2.2 {
+            return true
+        }
+        guard fClean.count >= 4, sClean.count >= 4, joined.count >= 8 else { return false }
         func close(_ typed: Substring, to word: String) -> Bool {
             typed.count >= 3 && typed.first == word.first && TypoRepair.typoCost(String(typed), word) <= 2.4
         }
-        return (joined.hasPrefix(first) && close(joined.dropFirst(first.count), to: second))
-            || (joined.hasSuffix(second) && close(joined.dropLast(second.count), to: first))
+        return (joined.hasPrefix(fClean) && close(joined.dropFirst(fClean.count), to: sClean))
+            || (joined.hasSuffix(sClean) && close(joined.dropLast(sClean.count), to: fClean))
+    }
+
+    /// True when a long garbled token (>=8 letters) shares its opening letter, similar length, and >=75%
+    /// letter-multiset overlap with a known target word (catches heavy keyboard scrambling like "reocngizgealbiy").
+    static func isScrambledLongWordMatch(_ typed: String, to target: String) -> Bool {
+        guard typed.count >= 8, target.count >= 7,
+              abs(typed.count - target.count) <= 3,
+              typed.first == target.first else { return false }
+        var counts: [Character: Int] = [:]
+        for ch in typed { counts[ch, default: 0] += 1 }
+        var shared = 0
+        for ch in target {
+            if let c = counts[ch], c > 0 {
+                shared += 1
+                counts[ch] = c - 1
+            }
+        }
+        let denom = max(typed.count, target.count)
+        return Double(shared) / Double(denom) >= 0.75
     }
 
     private static func isRepeatedLetterReduction(_ typed: String, to target: String) -> Bool {

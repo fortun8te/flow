@@ -33,11 +33,47 @@ actor ReviewPolishModel {
         ornithModelFile ?? installedModel("Qwen3.5-9B-Q4_K_M.gguf", bytes: 5_680_522_464)
     }
 
-    /// Opt+1's typing-repair model: Ornith 1.5 9B (Qwen3.5-9B further trained; beats it on every published
-    /// benchmark), official Q4_K_M GGUF, thinking off. Falls back to Qwen3.5-9B when Ornith isn't installed.
+    /// Dedicated MLX-DSpark OpenAI-compatible server shim (`flow-mlx-server`), if installed.
+    nonisolated static func mlxServerBinary() -> URL? {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let candidate = home.appendingPathComponent("Library/Application Support/VOICE/Runtimes/mlx-dspark/flow-mlx-server")
+        return FileManager.default.isExecutableFile(atPath: candidate.path) ? candidate : nil
+    }
+
+    /// First installed MiniCPM5-15B-A2.5B 4-bit MLX checkpoint directory.
+    nonisolated static var miniCPM5ModelDirectory: URL? {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        let modelsRoot = WhisperNowTunedPolisher.modelDirectory.deletingLastPathComponent()
+        var candidates: [URL] = [
+            modelsRoot.appendingPathComponent("MiniCPM5/MiniCPM5-15B-A2.5B-MLX", isDirectory: true),
+        ]
+        let hfSnaps = home.appendingPathComponent(".cache/huggingface/hub/models--openbmb--MiniCPM5-15B-A2.5B-MLX/snapshots", isDirectory: true)
+        if let entries = try? fm.contentsOfDirectory(at: hfSnaps, includingPropertiesForKeys: nil) {
+            candidates.append(contentsOf: entries.sorted { $0.lastPathComponent > $1.lastPathComponent })
+        }
+        for dir in candidates where SharedLocalLlamaServer.isMLXModel(dir) {
+            if let bytes = SharedLocalLlamaServer.modelWeightBytes(at: dir.path), bytes > 1_000_000_000 {
+                return dir
+            }
+        }
+        return nil
+    }
+
+    /// Picks the right local server executable for `model` (`flow-mlx-server` for MLX directories, else `llama-server`).
+    nonisolated static func serverBinary(for model: URL) -> URL? {
+        if SharedLocalLlamaServer.isMLXModel(model) {
+            return mlxServerBinary()
+        }
+        return WhisperNowTunedPolisher.serverBinary()
+    }
+
+    /// Opt+1's typing-repair model: honors `voice.typingModel` ("minicpm5", "typing1", "ornith"),
+    /// falling back cleanly to Ornith 1.5 9B Q4_K_M or Qwen3.5-9B.
     nonisolated static var typoFixModelFile: URL? {
-        // A small typing model of the user's own (25 Nov 2026, training/typing) when picked in PURE and installed.
-        if UserDefaults.standard.string(forKey: "voice.typingModel") == "typing1", let own = ownTypingModelFile { return own }
+        let choice = UserDefaults.standard.string(forKey: "voice.typingModel")
+        if choice == "typing1", let own = ownTypingModelFile { return own }
+        if choice == "minicpm5", mlxServerBinary() != nil, let minicpm = miniCPM5ModelDirectory { return minicpm }
         // 4-bit: the 8-bit build (9.8 GB) ran at ~9 tok/s on this 32 GB Mac next to the dictation model and
         // timed out on long messages (22 Nov 2026). Q4_K_M is about twice as fast with near-identical edits.
         return installedModel(ornithFileName, bytes: 5_780_090_816) ?? detailedModelFile
@@ -68,7 +104,7 @@ actor ReviewPolishModel {
             throw WhisperNowTunedPolisher.Failure.invalidInput
         }
         try Task.checkCancellation()
-        guard let model = modelFile, let binary = WhisperNowTunedPolisher.serverBinary() else {
+        guard let model = modelFile, let binary = Self.serverBinary(for: model) else {
             throw WhisperNowTunedPolisher.Failure.modelMissing
         }
         let port = try await endpoint(binary: binary, model: model, onlyIfWarm: onlyIfWarm, deadline: deadline)

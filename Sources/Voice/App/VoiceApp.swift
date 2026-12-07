@@ -1813,6 +1813,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // PURE's remote control and the status Flow sends back (docs/FLOW_COMMANDS.md).
         runStartupStep("flow_commands") { FlowCommandListener.shared.start(host: self) }
         runStartupStep("launch_at_login_sync") { LaunchAtLoginService.syncFromStorage() }
+        // 7 Dec 2026: load the second-opinion recognizer at launch so the first short clip ("yo") is covered.
+        runStartupStep("second_opinion_prewarm") { _ = UnifiedSecondOpinion.shared.prewarm(primary: nil) }
         runStartupStep("notification_auth") { MeetingNotifier.requestAuthIfNeeded() }
         // Wire the UN delegate BEFORE any notification can land so taps on
         // "Transcript ready" banners are routed back into BigMenu instead of

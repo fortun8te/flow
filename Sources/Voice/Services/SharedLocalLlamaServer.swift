@@ -152,14 +152,51 @@ actor SharedLocalLlamaServer {
 
     // MARK: Starting and stopping
 
+    /// True when `url` is a directory-backed MLX checkpoint (contains `config.json`).
+    nonisolated static func isMLXModel(_ url: URL) -> Bool {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
+            return false
+        }
+        return FileManager.default.fileExists(atPath: url.appendingPathComponent("config.json").path)
+    }
+
+    /// Total weight bytes for either a single GGUF file or an MLX model directory (resolving symlinks).
+    nonisolated static func modelWeightBytes(at path: String) -> Int64? {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: path, isDirectory: &isDir) else { return nil }
+        if !isDir.boolValue {
+            guard let size = (try? fm.attributesOfItem(atPath: path))?[.size] as? NSNumber else { return nil }
+            return size.int64Value
+        }
+        let dir = URL(fileURLWithPath: path, isDirectory: true)
+        guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return nil }
+        let weightExts: Set<String> = ["safetensors", "bin", "gguf", "npz"]
+        var weightTotal: Int64 = 0
+        var allTotal: Int64 = 0
+        for item in items {
+            let resolved = item.resolvingSymlinksInPath()
+            var itemIsDir: ObjCBool = false
+            guard fm.fileExists(atPath: resolved.path, isDirectory: &itemIsDir), !itemIsDir.boolValue,
+                  let size = (try? fm.attributesOfItem(atPath: resolved.path))?[.size] as? NSNumber else { continue }
+            allTotal += size.int64Value
+            if weightExts.contains(resolved.pathExtension.lowercased()) {
+                weightTotal += size.int64Value
+            }
+        }
+        let total = weightTotal > 0 ? weightTotal : allTotal
+        return total > 0 ? total : nil
+    }
+
     private func start(key: Key, role: String, profile: Profile) async -> Result<Endpoint, Failure> {
         guard claims.values.contains(where: { $0.key == key }) else { return .failure(.cancelled) }
         guard FileManager.default.isExecutableFile(atPath: key.binary) else { return .failure(.binaryMissing) }
-        guard let size = (try? FileManager.default.attributesOfItem(atPath: key.model))?[.size] as? NSNumber else {
+        guard let size = Self.modelWeightBytes(at: key.model) else {
             return .failure(.modelMissing)
         }
         // The weights plus about 2 GB of working space must fit without pushing the Mac into swap. Every start is checked.
-        let need = UInt64(max(size.int64Value, 0)) + 2 * 1024 * 1024 * 1024
+        let need = UInt64(max(size, 0)) + 2 * 1024 * 1024 * 1024
         guard VoiceMemoryHeadroom.allowsModelLoad(floor: need) else {
             Telemetry.log("cleanup.shared_server", properties: ["event": "low_memory", "role": role])
             return .failure(.lowMemory)
@@ -316,9 +353,14 @@ actor SharedLocalLlamaServer {
         let deadline = ContinuousClock.now + .seconds(healthTimeoutSeconds)
         while watched.process.isRunning, ContinuousClock.now < deadline {
             if Task.isCancelled { return false }
-            if let (_, response) = try? await healthSession.data(for: request),
+            if let (data, response) = try? await healthSession.data(for: request),
                (response as? HTTPURLResponse)?.statusCode == 200 {
-                return true
+                if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let status = json["status"] as? String {
+                    if status == "ok" { return true }
+                } else {
+                    return true
+                }
             }
             do { try await Task.sleep(for: .milliseconds(150)) } catch { return false }
         }
@@ -459,7 +501,8 @@ actor SharedLocalLlamaServer {
                   let flowPid = pid(json["flowPid"]) else { continue }
             if isAlive(flowPid) { continue }
             if let childPid = pid(json["childPid"]), isAlive(childPid),
-               commandLine(of: childPid)?.contains("llama-server") == true {
+               let cmd = commandLine(of: childPid),
+               cmd.contains("llama-server") || cmd.contains("flow-mlx-server") || cmd.contains("mlx-dspark") {
                 stopOrphan(childPid)
                 reaped += 1
             }

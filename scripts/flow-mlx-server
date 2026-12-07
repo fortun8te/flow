@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""llama-server CLI shim around mlx-dspark serve for Flow's SharedLocalLlamaServer."""
+import os
+import sys
+
+VENV_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "venv", "bin", "mlx-dspark")
+
+def main():
+    argv = sys.argv[1:]
+    if "--help" in argv or "-h" in argv:
+        print("flow-mlx-server (mlx-dspark OpenAI-compatible MLX server for Flow)")
+        print("Supports: -m <model>, --host, --port, --mode, --drafter, --drafter-bits, --max-draft, --lookup-drafts, --no-thinking")
+        return 0
+
+    model = None
+    host = "127.0.0.1"
+    port = "8080"
+    mode = None
+    drafter = None
+    drafter_bits = None
+    max_draft = None
+    lookup_drafts = None
+    prefix_slots = "4"
+    no_thinking = True
+    extra = []
+
+    i = 0
+    ignore_val = {"-c", "--ctx-size", "-np", "--parallel", "-ngl", "--n-gpu-layers",
+                  "-fa", "--flash-attn", "--spec-type", "--spec-draft-n-max",
+                  "--spec-draft-n-min", "--spec-draft-p-min",
+                  "--spec-ngram-simple-size-n", "--spec-ngram-simple-size-m",
+                  "--cache-type-k", "--cache-type-v", "-ctk", "-ctv"}
+    ignore_flag = {"--jinja", "--no-webui", "--metrics"}
+
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-m", "--model") and i + 1 < len(argv):
+            model = argv[i + 1]; i += 2
+        elif a == "--host" and i + 1 < len(argv):
+            host = argv[i + 1]; i += 2
+        elif a == "--port" and i + 1 < len(argv):
+            port = argv[i + 1]; i += 2
+        elif a == "--mode" and i + 1 < len(argv):
+            mode = argv[i + 1]; i += 2
+        elif a == "--drafter" and i + 1 < len(argv):
+            drafter = argv[i + 1]; i += 2
+        elif a == "--drafter-bits" and i + 1 < len(argv):
+            drafter_bits = argv[i + 1]; i += 2
+        elif a == "--max-draft" and i + 1 < len(argv):
+            max_draft = argv[i + 1]; i += 2
+        elif a == "--prefix-cache-slots" and i + 1 < len(argv):
+            prefix_slots = argv[i + 1]; i += 2
+        elif a == "--lookup-drafts":
+            lookup_drafts = True; i += 1
+        elif a == "--no-lookup-drafts":
+            lookup_drafts = False; i += 1
+        elif a == "--no-thinking":
+            no_thinking = True; i += 1
+        elif a == "--allow-thinking":
+            no_thinking = False; i += 1
+        elif a in ignore_val and i + 1 < len(argv):
+            i += 2
+        elif a in ignore_flag:
+            i += 1
+        else:
+            extra.append(a); i += 1
+
+    if not model:
+        sys.stderr.write("flow-mlx-server: missing -m / --model\n")
+        return 2
+
+    # Cap MLX Metal scratch buffer pool at 256 MB (default hoards ~5 GB on 32 GB Macs).
+    os.environ.setdefault("FLOW_MLX_CACHE_LIMIT_MB", "256")
+
+    low = model.lower()
+    if "minicpm5-15b" in low and mode is None:
+        if drafter is None:
+            drafter = "openbmb/MiniCPM5-15B-A2.5B-DSpark"
+        mode = "dspark"
+        if drafter_bits is None:
+            drafter_bits = "4"
+        if max_draft is None:
+            max_draft = "5"
+        if lookup_drafts is None:
+            lookup_drafts = True
+    elif mode is None:
+        mode = "auto"
+
+    cmd = [
+        VENV_BIN, "serve",
+        "--model", model,
+        "--host", host,
+        "--port", str(port),
+        "--mode", mode,
+        "--default-temperature", "0",
+        "--prefix-cache-slots", str(prefix_slots),
+        "--memory-guard",
+        "--warmup",
+    ]
+    if no_thinking:
+        cmd.append("--no-thinking")
+    if drafter:
+        cmd += ["--drafter", drafter]
+    if drafter_bits:
+        cmd += ["--drafter-bits", str(drafter_bits)]
+    if max_draft:
+        cmd += ["--max-draft", str(max_draft)]
+    if lookup_drafts is True:
+        cmd.append("--lookup-drafts")
+    elif lookup_drafts is False:
+        cmd.append("--no-lookup-drafts")
+    cmd += extra
+
+    os.execv(VENV_BIN, cmd)
+
+if __name__ == "__main__":
+    raise SystemExit(main())

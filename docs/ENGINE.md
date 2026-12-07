@@ -65,6 +65,35 @@ S1-mini is used for English recognition normalisation only. It is not a general 
 
 `RemoteCleanup.swift` can send long dictations to a second machine on the local network that runs the same model. It has a health check with a 0.5-second timeout and a token kept in the Keychain. Its default address is a placeholder (`http://127.0.0.1:8765`), so set your own server before turning it on. The server side is not part of this repository.
 
+## Opt+1 typing repair
+
+The default is Ornith 9B via `llama-server`. The `voice.typingModel` setting also accepts `typing1` for a custom typing checkpoint and `minicpm5` for the optional MiniCPM5 4-bit MLX checkpoint. PURE exposes installed choices under **Voice → Settings → Polish model**. If the requested checkpoint or server is missing, Flow uses Ornith or the local Qwen3.5 fallback.
+
+### MiniCPM5 on Apple Silicon
+
+Flow's `scripts/flow-mlx-server` adapts its local server arguments to mlx-dspark. The checked-in patch adds MiniCPM5's model-specific capture path, readiness, token counting, slot status and timing fields to upstream mlx-dspark 0.21.4. The upstream license and notices are in [scripts/mlx-dspark](../scripts/mlx-dspark/).
+
+From the repository root, with Python 3.13 and `uv` installed:
+
+```sh
+runtime="$HOME/Library/Application Support/VOICE/Runtimes/mlx-dspark"
+mkdir -p "$runtime"
+uv venv --python 3.13 "$runtime/venv"
+uv pip install --python "$runtime/venv/bin/python" \
+  mlx-dspark==0.21.4 mlx==0.32.5 mlx-lm==0.32.2 mlx-vlm==0.8.3 \
+  huggingface-hub==2.6.0 numpy==2.5.5
+site_packages=$("$runtime/venv/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+patch -d "$site_packages" -p1 < scripts/mlx-dspark/flow-0.21.4.patch
+install -m 755 scripts/flow-mlx-server "$runtime/flow-mlx-server"
+
+"$runtime/venv/bin/hf" download openbmb/MiniCPM5-15B-A2.5B-MLX \
+  --revision cbc210b38e5af5c0992ac159dd4814ddc68c9239
+"$runtime/venv/bin/hf" download openbmb/MiniCPM5-15B-A2.5B-DSpark \
+  --revision 085c6980b4773cfb99335368ea07603f66559505
+```
+
+Flow finds the target in the Hugging Face snapshot cache or in `VOICE/Models/MiniCPM5/MiniCPM5-15B-A2.5B-MLX` within Application Support. The shim uses a 4-bit drafter, five draft tokens, lookup drafts, a 256 MB MLX scratch cache and thinking disabled. The optional second pass on dictated text has a 1.5-second budget and requires the selected MiniCPM5 server to be ready. Disable that pass independently with `defaults write com.fortun8te.flow voice.dictationRefine -bool false`.
+
 ## Rule engines
 
 - **TinyFix real-word swaps** (`RealWordFixer.swift`): a Swift port of the tinyfix model and its swap rules. Weights (`tinyfix.bin`) are not included, so the fixer needs them before it can run.

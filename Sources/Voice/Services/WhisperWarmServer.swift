@@ -47,7 +47,8 @@ final class WhisperWarmServer: @unchecked Sendable {
 
     /// Called when a dictation starts. Cheap when already running.
     func prewarm() {
-        guard ShortClipSecondOpinion.enabled, !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
+        // 7 Dec 2026: also in Low Power Mode ("yo" -> "Yeah" on battery)
+        guard ShortClipSecondOpinion.enabled else { return }
         lock.lock(); defer { lock.unlock() }
         lastUse = Date()
         if let process, process.isRunning { return }

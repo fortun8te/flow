@@ -1,0 +1,129 @@
+--- a/mlx_dspark/server.py
++++ b/mlx_dspark/server.py
+@@ -431,6 +431,13 @@
+         tree_nodes: int | None = None,
+         tree_setting: str | int = "auto",
+     ):
++        try:
++            import mlx.core as _mx
++            _cache_mb = int(os.environ.get("FLOW_MLX_CACHE_LIMIT_MB", "256"))
++            if _cache_mb > 0 and hasattr(_mx, "set_cache_limit"):
++                _mx.set_cache_limit(_cache_mb * 1024 * 1024)
++        except Exception:
++            pass
+         self.target = target
+         self.tokenizer = tokenizer
+         self.drafter = drafter
+@@ -2716,7 +2723,7 @@
+                 # the first and offer a model picker on the second.
+                 if isinstance(engine, EngineHolder) and not engine.ready:
+                     status = engine.status()
+-                    return self._send_json(200, {
++                    return self._send_json(503, {
+                         "status": "loading" if status["loading"] else "no_model",
+                         "model": status["model"], "loading": status["loading"],
+                         # which stage of the load this is: "loading" (weights) or
+@@ -2864,6 +2871,9 @@
+                 return self._send_json(200, report())
+             if not self._require_ready():
+                 return
++            if route == "/slots":
++                busy = bool(getattr(engine, "_active_requests", 0) > 0)
++                return self._send_json(200, [{"id": 0, "is_processing": busy}])
+             if route in ("/v1/models", "/models"):
+                 return self._send_json(200, self._models_payload())
+             if route == "/metrics":
+@@ -3274,6 +3284,12 @@
+                     return self._send_json(200, engine.unload())
+                 if not self._require_ready():
+                     return
++                if route == "/tokenize":
++                    content = req.get("content", "")
++                    if not isinstance(content, str):
++                        return self._send_error(400, "'content' must be a string")
++                    toks = list(engine.tokenizer.encode(content))
++                    return self._send_json(200, {"tokens": toks})
+                 if route in ("/v1/chat/completions", "/chat/completions"):
+                     return self._chat(req)
+                 if route in ("/v1/completions", "/completions"):
+@@ -3662,7 +3678,11 @@
+
+             if n == 1 or params["temperature"] == 0:
+                 # greedy is deterministic: n identical choices from one generation
+-                res_list = [engine.generate(prompt_ids, on_text=None, **params)] * n
++                engine._active_requests = getattr(engine, "_active_requests", 0) + 1
++                try:
++                    res_list = [engine.generate(prompt_ids, on_text=None, **params)] * n
++                finally:
++                    engine._active_requests = max(0, getattr(engine, "_active_requests", 1) - 1)
+                 gen_tokens = res_list[0].num_tokens
+             else:
+                 # sampled n-best: submit concurrently so a BatchEngine batches the rows
+@@ -3711,9 +3731,17 @@
+                     if res.logprobs is not None:
+                         choice["logprobs"] = _logprobs_completions(res, engine.tokenizer)
+                 choices.append(choice)
++            _r0 = res_list[0]
++            _timings = {
++                "prompt_n": int(_r0.prompt_tokens),
++                "cache_n": int(_r0.reused_tokens),
++                "predicted_n": int(_r0.num_tokens),
++                "predicted_per_second": round(_r0.decode_tokens_per_sec, 1),
++            }
+             obj = {"id": cid, "object": "chat.completion" if chat else "text_completion",
+                    "created": created, "model": model, "choices": choices, "usage": usage,
+-                   "x_mlx_dspark": engine.spec_info(res_list[0])}
++                   "timings": _timings,
++                   "x_mlx_dspark": engine.spec_info(_r0)}
+             self._send_json(200, obj)
+
+         def _run_stream(self, prompt_ids, params, model, cid, created, chat, req, want_tools):
+@@ -3780,6 +3808,12 @@
+                     "total_tokens": len(prompt_ids) + res.num_tokens,
+                     "prompt_tokens_details": {"cached_tokens": int(res.reused_tokens)},
+                 }
++            final["timings"] = {
++                "prompt_n": int(res.prompt_tokens),
++                "cache_n": int(res.reused_tokens),
++                "predicted_n": int(res.num_tokens),
++                "predicted_per_second": round(res.decode_tokens_per_sec, 1),
++            }
+             final["x_mlx_dspark"] = engine.spec_info(res)
+             self._sse(final)
+             with self._wlock:
+--- a/mlx_dspark/target.py
++++ b/mlx_dspark/target.py
+@@ -109,6 +109,9 @@
+         # (_body_muse_glimmer, the same approach the mlx-lm paths take), reusing the model's
+         # own layer modules + per-layer sliding/full masks; verify_tap() proves it faithful.
+         self._muse = self.is_vlm and getattr(model, "model_type", "") == "muse_glimmer"
++        self._minicpm5 = self.is_vlm and getattr(model, "model_type", "") == "minicpm5_moe"
++        if self._minicpm5:
++            self.family = "minicpm5_moe"
+         # Thinking Machines Inkling 2 (mlx-vlm inkling2 / inkling2_loop — Inkling-2-Mini runs its
+         # middle 12 layers three times: 48 layer visits, one CacheList(KV | RotatingKV, conv
+         # ArraysCache) per visit). The language model has a native capture hook, so the tap is
+@@ -550,6 +553,10 @@
+         overwhelms them and d0 collapses ~85% -> ~29% with no error anywhere (the standard DSpark
+         head adds markov to raw ``lm_head`` logits — every own-head family does the same). So the
+         reuse path returns raw logits here while :meth:`run`/:meth:`verify` keep the full head."""
++        if self._minicpm5:
++            lm = self.model.language_model
++            return (lm.model.embed_tokens.as_linear(hidden)
++                    if lm.config.tie_word_embeddings else lm.lm_head(hidden))
+         if self._muse or self._inkling:
+             # Inkling 2's head drafts from the raw bf16 head too (its verify path promotes to
+             # fp32 and softcaps; the draft head adds its Markov bias first, then softcaps)
+@@ -605,6 +612,12 @@
+             hn, caps = res if tap is not None else (res, None)
+             fused = mx.concatenate(caps, axis=-1) if tap is not None else None
+             head = lm._logits_from_norm
++        elif self._minicpm5:
++            lm = self.model.language_model
++            hn, caps = lm.model(ids, cache, tap, None)
++            fused = mx.concatenate(caps, axis=-1) if tap is not None else None
++            head = (lambda x: (lm.model.embed_tokens.as_linear(x)
++                               if lm.config.tie_word_embeddings else lm.lm_head(x)).astype(mx.float32))
+         elif self.is_vlm:
+             lm = self.model.language_model
+             sink = [] if tap is not None else None

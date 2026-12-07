@@ -629,6 +629,56 @@ actor WhisperNowTunedPolisher {
         return .text(content)
     }
 
+    /// Detects chat-assistant refusals that were not present in the speaker's or writer's source text,
+    /// so a safety-triggered model never overwrites user text with "I can't help with that."
+    nonisolated static func isRefusal(_ output: String, source: String) -> Bool {
+        func norm(_ s: String) -> String {
+            s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                .replacingOccurrences(of: "\u{2019}", with: "")
+                .replacingOccurrences(of: "'", with: "")
+        }
+        let out = norm(output)
+        let src = norm(source)
+        guard !out.isEmpty else { return false }
+        let startMarkers = [
+            "i cant help with", "i cannot help with", "i cant comply", "i cannot comply",
+            "im not able to", "i am not able to", "i cant assist", "i cannot assist",
+            "im sorry, i cant", "im sorry, but i cant", "i cannot fulfill", "i cant do that",
+            "i cant edit text", "i cannot edit text", "i cant format", "i cannot format", "im ready to clean up"
+        ]
+        for m in startMarkers where out.hasPrefix(m) && !src.contains(m) {
+            return true
+        }
+        let anywhereMarkers = [
+            "as an ai", "as a language model", "violates their terms of service",
+            "violates instagrams terms", "there are no previous instructions to ignore"
+        ]
+        for m in anywhereMarkers where out.contains(m) && !src.contains(m) {
+            return true
+        }
+        return false
+    }
+
+    /// Normalizes model-introduced em-dashes / en-dashes / horizontal bars when the source had none,
+    /// preserving the rest of a good edit instead of throwing the whole reply away on a stray dash.
+    nonisolated static func normalizeIntroducedDashes(_ output: String, source: String) -> String {
+        let dashes = ["\u{2014}", "\u{2013}", "\u{2015}"]
+        guard dashes.contains(where: { output.contains($0) && !source.contains($0) }) else { return output }
+        var text = output
+        for dash in dashes where text.contains(dash) && !source.contains(dash) {
+            // Numeric ranges ("5–10" -> "5-10") keep an ASCII hyphen.
+            text = text.replacingOccurrences(
+                of: "(?<=\\d)\\s*" + NSRegularExpression.escapedPattern(for: dash) + "\\s*(?=\\d)",
+                with: "-", options: .regularExpression)
+            // Spaced clause dashes ("foo — bar" -> "foo, bar") and tight dashes ("foo—bar" -> "foo, bar").
+            text = text.replacingOccurrences(
+                of: "\\s*" + NSRegularExpression.escapedPattern(for: dash) + "\\s*",
+                with: ", ", options: .regularExpression)
+        }
+        return text.replacingOccurrences(of: ", , ", with: ", ")
+            .replacingOccurrences(of: " , ", with: ", ")
+    }
+
     private func health(port: Int) async -> Bool {
         var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/health")!)
         request.timeoutInterval = 2

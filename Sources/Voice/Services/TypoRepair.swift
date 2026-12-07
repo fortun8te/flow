@@ -41,7 +41,8 @@ final class TypoRepair: @unchecked Sendable {
         ("Codex", true), ("ChatGPT", true), ("CleanShot", true), ("iCloud", true), ("NAS", false),
         ("WhatsApp", true), ("Figma", true),
         // 22 Nov 2026, from typed T3 messages: "qwen" 33x, "t3" 38x lowercase.
-        ("Qwen", true), ("T3", true), ("Ornith", true), ("Lumio", true), ("VELA", true), ("LFM", true)
+        ("Qwen", true), ("T3", true), ("Ornith", true), ("Lumio", true), ("VELA", true), ("LFM", true),
+        ("MiniCPM", true), ("MiniCPM5", true), ("DSpark", true), ("DFlash", true)
     ]
 
     /// Typed shorthand that is not a typo.
@@ -875,9 +876,9 @@ extension TypoRepair {
     static let optOneCapsAbbreviations: [String] = ProperNounVocabulary.capsAbbreviations
         .filter { !typedCaseInitialisms.contains($0.lowercased()) }
 
-    /// Links, handles, emails, domains, paths, `code` and snake_case: never re-cased or rewritten.
+    /// Links, Markdown images/links, custom schemes, handles, emails, domains, paths, `code` and snake_case: never re-cased or rewritten.
     static let linkPattern = try! NSRegularExpression(pattern:
-        #"`[^`\n]*`|https?://\S+|www\.\S+|[\w.+-]+@[\w-]+\.[\w.]+|(?<![\w@])@\w[\w.]*|"#
+        #"!?\[[^\]\n]+\]\([^\)\n]+\)|`[^`\n]*`|(?:https?|t3-context|file)://\S+|www\.\S+|[\w.+-]+@[\w-]+\.[\w.]+|(?<![\w@])@\w[\w.]*|"#
         + #"(?<![\w@.-])(?:[\w-]+\.)+(?i:com|net|org|io|ai|app|dev|co|nl|me|so|sh|gg|tv|xyz|de|uk|be|eu|info|us|ly|to|"#
         + #"link|site|page|cloud|tech|news|fm|im|ws|run|chat|gov|edu)(?![\w-])(?:/\S*)?|"#
         + #"(?<![\w])(?:~|\.{1,2})?/[\w.\-~]+/[\w.\-/~]*|\b\w+_\w+\b"#)

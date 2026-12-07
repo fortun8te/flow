@@ -1617,6 +1617,7 @@ final class Qwen3Polisher {
         if ready, let edited = await model.edit(prose ?? typed,
                                                 deadline: deadline - .milliseconds(700),
                                                 contextBefore: contextBefore, contextAfter: contextAfter,
+                                                vocabulary: terms,
                                                 roughProse: prose != nil,
                                                 progress: { PillPolishSignal.post(fraction: $0) }), !Task.isCancelled {
             PillPolishSignal.post(fraction: TypoFixProgress.ceiling)
@@ -3054,8 +3055,57 @@ final class Qwen3Polisher {
             ? engineLabel
             : (decision.outcome.label == "s1mini" ? "local:s1-mini" : "rules:whispernow-guard")
         if decision.outcome == .noSpeech { return "" }
-        return Self.applyMinimalPostprocessor(decision.text, userVocabulary: userVocabulary,
+        var cleaned = decision.text
+        if decision.outcome == .model,
+           let refined = await Self.miniCPMRefine(cleaned, fieldContext: fieldContext, vocabulary: userVocabulary ?? []) {
+            cleaned = refined
+        }
+        return Self.applyMinimalPostprocessor(cleaned, userVocabulary: userVocabulary,
                                               personalityStyle: personalityStyle, appContextLabel: appContextLabel)
+    }
+
+    /// 7 Dec 2026: second pass after DOSE1. When Opt+1 runs MiniCPM5 (`voice.typingModel == "minicpm5"`) and its
+    /// server is already warm, give it up to 1.5 s to fix misheard words and grammar in the dictation. Off switch:
+    /// `defaults write com.fortun8te.flow voice.dictationRefine -bool false`. Any miss keeps DOSE1's text.
+    nonisolated static var dictationRefineEnabled: Bool {
+        let d = UserDefaults.standard
+        guard d.string(forKey: "voice.typingModel") == "minicpm5" else { return false }
+        return d.object(forKey: "voice.dictationRefine") == nil || d.bool(forKey: "voice.dictationRefine")
+    }
+
+    nonisolated static func refineIsSafe(_ candidate: String, source: String) -> Bool {
+        let a = source.split(whereSeparator: \.isWhitespace).count
+        let b = candidate.split(whereSeparator: \.isWhitespace).count
+        guard a > 0, b > 0 else { return false }
+        let ratio = Double(b) / Double(a)
+        return ratio >= 0.75 && ratio <= 1.25
+    }
+
+    private static func miniCPMRefine(_ text: String, fieldContext: String?, vocabulary: [String]) async -> String? {
+        guard dictationRefineEnabled, !Task.isCancelled,
+              let model = ReviewPolishModel.miniCPM5ModelDirectory,
+              ReviewPolishModel.mlxServerBinary() != nil,
+              text.split(whereSeparator: \.isWhitespace).count >= 4 else { return nil }
+        let started = CFAbsoluteTimeGetCurrent()
+        let deadline = ContinuousClock.now + .milliseconds(1500)
+        guard let out = await TypoFixModel.shared.edit(text, deadline: deadline,
+                                                       contextBefore: fieldContext.map { String($0.suffix(200)) } ?? "",
+                                                       vocabulary: vocabulary, requiredModel: model) else {
+            Telemetry.log("cleanup.refine_skipped", properties: ["reason": "not_ready_or_timeout"])
+            Task { await TypoFixModel.shared.prepareInBackground() }
+            return nil
+        }
+        let result = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ms = Int((CFAbsoluteTimeGetCurrent() - started) * 1000)
+        guard !result.isEmpty, refineIsSafe(result, source: text), !WhisperNowTunedPolisher.isRefusal(result, source: text) else {
+            Telemetry.log("cleanup.refine_rejected", properties: ["ms": ms])
+            return nil
+        }
+        let guarded = OptOneReferee.merge(source: text, candidate: result, protectedTerms: vocabulary).text
+        guard !Task.isCancelled, ContinuousClock.now < deadline, refineIsSafe(guarded, source: text) else { return nil }
+        Telemetry.log("cleanup.refine_used", properties: ["ms": ms, "changed": guarded != text,
+                                                           "model": model.lastPathComponent])
+        return guarded
     }
 
     /// 28 Nov 2026: the cleanup models sometimes join the lines the speaker broke on

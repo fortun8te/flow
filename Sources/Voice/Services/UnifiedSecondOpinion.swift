@@ -36,7 +36,8 @@ final class UnifiedSecondOpinion: @unchecked Sendable {
     /// Returns true when Unified is ready. Keep Whisper available for the cold recording.
     @discardableResult
     func prewarm(primary: SpeechModelID?) -> Bool {
-        guard ShortClipSecondOpinion.enabled, !ProcessInfo.processInfo.isLowPowerModeEnabled,
+        guard ShortClipSecondOpinion.enabled, // 7 Dec 2026: also in Low Power Mode ("yo" -> "Yeah" on battery)
+
               Self.eligible(setting: UserDefaults.standard.string(forKey: Self.engineKey), installed: Self.installed,
                             primary: primary) else {
             release()
@@ -72,7 +73,14 @@ final class UnifiedSecondOpinion: @unchecked Sendable {
 
     /// Unified's transcript of the clip, or nil when it is not loaded (the caller then asks Whisper).
     func transcribe(audio: URL, primary: SpeechModelID?) async -> String? {
-        guard ShortClipSecondOpinion.enabled, !ProcessInfo.processInfo.isLowPowerModeEnabled,
+        // 7 Dec 2026: the first clip after a launch used to arrive while the model was still loading (0.4 s short)
+        // and fell back to a cold Whisper that answered too late. Wait up to 1.2 s for a load already under way.
+        let waitStart = CFAbsoluteTimeGetCurrent()
+        while !isReady, lock.withLock({ loading }), CFAbsoluteTimeGetCurrent() - waitStart < 1.2 {
+            try? await Task.sleep(nanoseconds: 30_000_000)
+        }
+        guard ShortClipSecondOpinion.enabled, // 7 Dec 2026: also in Low Power Mode ("yo" -> "Yeah" on battery)
+
               Self.eligible(setting: UserDefaults.standard.string(forKey: Self.engineKey),
                             installed: isReady, primary: primary) else { return nil }
         let manager: UnifiedAsrManager? = lock.withLock { lastUse = Date(); return self.manager }

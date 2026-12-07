@@ -76,8 +76,19 @@ enum LaunchAtLoginService {
     /// Called on launch — reconcile user's stored intent with reality.
     /// If the user wanted launch-at-login but the system says it's not
     /// registered (e.g. they reinstalled the app), re-register silently.
+    /// True when this engine ships inside PURE (…/PURE.app/Contents/Helpers/Voice Engine.app). PURE starts and watches
+    /// it, and macOS refuses to register a nested helper as a login item (SMAppService error 22), which used to flash
+    /// "Couldn't update Launch at Login" on the pill at every launch (7 Dec 2026).
+    static var isEmbeddedHelper: Bool {
+        Bundle.main.bundlePath.contains("/Contents/Helpers/")
+    }
+
     static func syncFromStorage() {
         guard #available(macOS 13.0, *) else { return }
+        if isEmbeddedHelper {
+            Telemetry.log("launch_at_login.skipped_embedded")
+            return
+        }
         // First launch: default to ON. User can disable from menu.
         guard UserDefaults.standard.object(forKey: storageKey) != nil else {
             setEnabled(true)
