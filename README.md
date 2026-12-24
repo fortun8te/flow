@@ -37,17 +37,19 @@ FLOW rendered these screens with sample text and generated audio levels.
 
 ## Quick start
 
-FLOW is available as source. You need **macOS 26 or later**, Xcode with **Swift 6.2**, and [XcodeGen](https://github.com/yonaskolb/XcodeGen) to build the menu bar app. Apple silicon is recommended for the local models.
+FLOW is available as source (no signed standalone download yet). To build the menu bar app, use **macOS 26 or later**, Xcode with **Swift 6.2 or newer**, and Python 3. Apple silicon is recommended for the local models. The build downloads Swift package dependencies; it does not download speech or cleanup model weights.
 
 ```sh
 git clone https://github.com/fortun8te/flow.git
 cd flow
-./scripts/build-install.sh --install
+./scripts/build-install.sh
 ```
 
-Open **Flow** from `~/Applications`. Grant **Microphone** access to dictate and **Accessibility** access to paste and read back text. Calendar access is optional and supplies meeting titles. Model downloads may need an internet connection the first time.
+This builds the SwiftPM backend and packages a locally signed `build/Flow-*.app` with a build receipt. It neither installs nor starts the app. Add `--install` to copy the verified bundle into `~/Applications/Flow.app` if it is not already there. Existing apps are never replaced automatically. The default ad-hoc signature may require permission grants again after rebuilding; pass `--signing-identity "YOUR-SIGNING-IDENTITY"` if you have your own stable code-signing identity.
 
-For development, `swift build` builds the executable and `swift test` runs the tests. Run `xcodegen generate` and select the **Voice** scheme to run the bundled app in Xcode. See the [contribution guide](CONTRIBUTING.md) for fixture-dependent tests.
+Open the built or installed app manually. Grant **Microphone** access to dictate and **Accessibility** access to paste and read back text. Calendar access is optional and supplies meeting titles. Model downloads may need an internet connection the first time: the default recognition model is Parakeet TDT v3; S1-mini is available for English cleanup. Private cleanup checkpoints and optional repair-model weights are not distributed. See the [engine guide](docs/ENGINE.md) for model details and [third-party notices](THIRD_PARTY.md) for licences.
+
+For development, `swift build` builds the executable and `swift test` runs the tests. See [Contributing](CONTRIBUTING.md) for fixture-dependent tests.
 
 ## How FLOW works
 

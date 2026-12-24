@@ -24,9 +24,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--signing-identity', required=True)
     parser.add_argument('--products', type=Path)
+    parser.add_argument('--allow-adhoc', action='store_true', help='Opt in to ad-hoc signing for a public local build')
     args = parser.parse_args()
-    if args.signing_identity.strip() in ('', '-'):
-        parser.error('Select a stable signing identity.')
+    if not args.signing_identity.strip() or (args.signing_identity == '-' and not args.allow_adhoc):
+        parser.error('Select a stable signing identity or explicitly allow an ad-hoc public build.')
     root = Path(__file__).resolve().parents[1]
     build_receipt = json.loads((root / 'build/build-receipt.json').read_text())
     products = args.products or Path(build_receipt['products'])
