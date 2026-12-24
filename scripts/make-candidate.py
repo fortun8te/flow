@@ -7,7 +7,7 @@ Usage (from the repo root):
 
 What it does, in order:
   1. scripts/build-flow.py: builds the full backend (swift build, product Flow).
-  2. scripts/package-preview.py: packages build/Flow-<hash>-<time>.app, signs it, writes a receipt.
+  2. scripts/package-preview.py: packages build/Flow-<hash>-<time>-<unique>.app, signs it, writes a receipt.
   3. Checks the candidate. It refuses to finish, and deletes the candidate and its
      receipt, unless all of these hold:
      - Info.plist: CFBundleIdentifier is com.fortun8te.flow, CFBundleExecutable is Flow,

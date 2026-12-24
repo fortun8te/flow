@@ -118,6 +118,17 @@ class PublicBuildTests(unittest.TestCase):
         self.assertEqual((self.destination / 'keep').read_text(), 'untouched')
         self.assertEqual(list(self.destination.parent.iterdir()), [self.destination])
 
+    def test_candidate_names_are_reserved_exclusively(self):
+        packager = load('package-preview')
+        first = packager.reserve_candidate(self.root, 'somehash', '20261224120000')
+        (first / 'keep').write_text('first candidate')
+        second = packager.reserve_candidate(self.root, 'somehash', '20261224120000')
+        self.assertNotEqual(first, second)
+        self.assertEqual((first / 'keep').read_text(), 'first candidate')
+        self.assertTrue(second.is_dir())
+        self.assertTrue(first.name.startswith('Flow-'))
+        self.assertTrue(second.name.endswith('.app'))
+
     @unittest.skipUnless(sys.platform == 'darwin', 'macOS codesign required')
     def test_packaging_can_sign_a_synthetic_app(self):
         packager = load('package-preview')
@@ -137,7 +148,7 @@ class PublicBuildTests(unittest.TestCase):
         packager.package(ROOT, binary, products, candidate, '1', 'fixturehash', {}, '-')
         info = plistlib.loads((candidate / 'Contents/Info.plist').read_bytes())
         self.assertEqual(info['CFBundleIdentifier'], 'com.fortun8te.flow')
-        self.assertTrue(json.loads((self.root / 'receipt-1.json').read_text())['signatureVerified'])
+        self.assertTrue(json.loads((self.root / 'receipt-Flow-fixture.json').read_text())['signatureVerified'])
         subprocess.run(['codesign', '--verify', '--deep', '--strict', str(candidate)], check=True)
 
     def test_candidate_from_wrong_directory_is_refused(self):
