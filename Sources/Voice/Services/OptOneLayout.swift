@@ -1,18 +1,5 @@
 import Foundation
 
-/// Layout for an Opt+1 result (22 Nov 2026: "it still really doesn't do proper line breaks"; 28 Nov 2026: any
-/// line break in the selection used to switch the whole layout off, so a trailing "\n" killed every list).
-///
-/// - The typed outer whitespace (leading spaces, a trailing "\n" or "\n\n") is kept exactly.
-/// - A single-line selection gets the dictation layout (DictationParagraphs), as before.
-/// - A selection with line breaks keeps every line he laid out: fenced and indented code, list and heading
-///   lines, quotes and lines he split himself are copied verbatim. Only a prose line that is a wall of text
-///   (40+ words) or carries an inline enumeration ("First, ... Second, ...", "1) ... 2) ...",
-///   "Three things: a, b and c") is laid out, and its list markers are normalised.
-/// - 28 Nov 2026: a model that joined the lines he broke on purpose gets them back (LineBreakRestoration)
-///   before any layout runs; only when they cannot be aligned safely does its joined line stand.
-/// - Only line breaks and list markers may change: the words must be the same, or the edit is returned as is.
-///
 /// Deterministic and cheap (no model call): a few regex passes over the edited text.
 enum OptOneLayout {
     static func apply(source: String, edited: String) -> String {
@@ -21,15 +8,12 @@ enum OptOneLayout {
                                                 edited: edited.trimmingCharacters(in: .whitespacesAndNewlines))
         let multiline = core.contains(where: \.isNewline)
         guard !core.isEmpty, (multiline || !looksLikeCode(core)) else { return edited }
-        // Lines he split himself are not re-wrapped: when the join cannot be aligned back, the model keeps its edit as is.
         if sourceCore.contains(where: \.isNewline), !multiline { return edited }
-        // The outer whitespace belongs to what he typed, not to the model.
         let lead = String(source.prefix { $0.isWhitespace })
         let trail = String(source.reversed().prefix { $0.isWhitespace }.reversed())
         let laidOut = multiline
             ? layoutLines(core)
             : DictationParagraphs.formatDictation(core)
-        // A blank line the user typed between their own list items is their layout (29 Nov 2026): only tidy lists he did not lay out.
         let typedListGaps = DictationParagraphs.normalizeLists(sourceCore) != sourceCore
         let normalized = typedListGaps ? laidOut : DictationParagraphs.normalizeLists(laidOut)
         // Only line breaks and list markers may change: the words must be the same.
@@ -45,8 +29,7 @@ enum OptOneLayout {
         return semicolons >= 2
     }
 
-    /// Lays out only the prose lines that need it. Every separator is copied from the input, so the lines he
-    /// typed keep their breaks.
+    /// Lays out only the prose lines that need it.
     static func layoutLines(_ text: String) -> String {
         var result = ""
         var cursor = text.startIndex

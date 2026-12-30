@@ -1,12 +1,9 @@
 // Flow — capture DSP chain (pure, shared)
 // ============================================================
-// The exact per-buffer signal chain AudioCaptureService applies to every
-// resampled 16 kHz mono Float32 tap buffer before it reaches Parakeet and the
-// retained `.caf`. Extracted (13 Nov 2026) so the headless
-// `Flow --cleanup-prepare` replay runs the same code as live capture.
-// Behaviour is byte-identical to the old in-place chain; see
-// Tests/VoiceTests/CaptureDSPTests.swift, which keeps a frozen copy of the
-// pre-refactor code and compares output bit for bit.
+// The exact per-buffer signal chain AudioCaptureService applies to every resampled 16 kHz mono Float32 tap buffer
+// before it reaches Parakeet and the retained `.caf`. Behaviour is byte-identical to the old in-place chain; see
+// Tests/VoiceTests/CaptureDSPTests.swift, which keeps a frozen copy of the pre-refactor code and compares output bit
+// for bit.
 //
 // Per buffer, in order (unchanged from the live service):
 //   0. First buffer only: bootstrap smoothedRMS from the raw (pre-DSP) RMS.
@@ -76,10 +73,9 @@ struct DSPTuning: Equatable, Sendable {
                              preEmphasisAlpha: 0.97, highPassCutoffHz: 0,
                              agcSmoothing: 0.06)
         case .usb, .external:
-            // Studio mic — trust it. Disable voice processing entirely (it
-            // destroys quality on a good condenser). Keep just safety limiter
-            // + DC removal + pre-emphasis for ASR.
-            return DSPTuning(voiceProcessingEnabled: false, maxAdaptiveGain: 2.0,
+            // Studio mic — trust it. Disable voice processing entirely (it destroys quality on a good condenser). A
+            // dynamic mic (AT2040) spoken to from a desk's length arrived so faint it was refused as "too quiet".
+            return DSPTuning(voiceProcessingEnabled: false, maxAdaptiveGain: 4.0,
                              targetRMS: 0.1, limiterCeiling: 0.97,
                              preEmphasisAlpha: 0.97, highPassCutoffHz: 80,
                              agcSmoothing: 0.05)

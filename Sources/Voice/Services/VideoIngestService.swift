@@ -1,6 +1,5 @@
 // VOICE — Video Ingest Service
 // ============================================================
-// Backend for the "paste a video / YouTube URL → transcribe it" feature.
 //
 // Given a URL string, this service produces everything a downstream
 // transcription + summarization step needs:
@@ -275,7 +274,6 @@ public actor VideoIngestService {
         return sorted.first?["url"] as? String
     }
 
-    /// Parse "HH:MM:SS" / "MM:SS" into seconds.
     private static func parseDuration(_ s: String) -> Double? {
         let parts = s.split(separator: ":").compactMap { Double($0) }
         guard !parts.isEmpty else { return nil }

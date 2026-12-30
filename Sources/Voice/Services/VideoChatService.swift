@@ -2,11 +2,9 @@
 //
 // Grounded Q&A over a transcribed video.
 //
-// Product insight: a summary is great, but people also want to interrogate a
-// video. "Where did they say X?", "What's the counterargument they raised?",
-// "Did they give a number for that?". This service answers those questions
-// using ONLY the video's transcript + summary as context, so it never drifts
-// into the model's general knowledge.
+// Product insight: a summary is great, but people also want to interrogate a video. This service answers those
+// questions using ONLY the video's transcript + summary as context, so it never drifts into the model's general
+// knowledge.
 //
 // It MIRRORS the cloud-request approach in VideoSummarizer.swift: the same
 // NVIDIA NIM endpoint (mistralai/mistral-small-4-119b-2603, OpenAI-compatible

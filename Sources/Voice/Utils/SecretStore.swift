@@ -1,9 +1,7 @@
 // Flow: where API keys live. macOS Keychain, never UserDefaults.
 //
-// Before 14 Nov 2026 the cloud keys sat in UserDefaults (a plain plist in the
-// app's container). This store moves them into the login Keychain. An old value
-// found in UserDefaults is copied across on the next read and then removed from
-// UserDefaults, so no copy is left behind.
+// This store moves them into the login Keychain. An old value found in UserDefaults is copied across on the next read
+// and then removed from UserDefaults, so no copy is left behind.
 
 import Foundation
 import KeychainAccess

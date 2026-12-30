@@ -1,8 +1,7 @@
 import Foundation
 
-/// Hands a saved meeting to the local notes worker (Resources/meeting_notes.py), which transcribes it on the PC when
-/// the PC is already awake or on this Mac otherwise, splits "You" (mic) from "Others" (the call), and writes short
-/// notes with a local model. Nothing leaves Jordan's machines. 30 Nov 2026.
+/// Hands a saved meeting to the local notes worker (Resources/meeting_notes.py), which transcribes it on this Mac
+/// with Cohere Transcribe 2, splits "You" (mic) from "Others" (the call), and writes short notes with a local model.
 ///
 /// The worker runs from a LaunchAgent that watches the jobs folder, so a job survives Flow quitting, the PC sleeping
 /// or a reboot. A job is a small JSON file; the worker retries with back-off and never deletes audio.
@@ -14,7 +13,7 @@ enum MeetingNotesQueue {
     static var jobsDir: URL { voiceDir.appendingPathComponent("meeting-jobs", isDirectory: true) }
     static var installedScript: URL { voiceDir.appendingPathComponent("bin/meeting_notes.py") }
     static var router: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".agents/skills/watch/scripts/ultraasr.py")
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".agents/skills/watch/scripts/cohereasr.py")
     }
     static var agentPlist: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(label).plist")
@@ -26,7 +25,7 @@ enum MeetingNotesQueue {
             || UserDefaults.standard.bool(forKey: "voice.meetingNotesWorker")
     }
 
-    /// The worker can take a job: it is installed, Parakeet routing exists, and the user has not switched it off.
+    /// The worker can take a job: it is installed, the shared Cohere reader exists, and the user has not switched it off.
     static var available: Bool {
         enabled && FileManager.default.isReadableFile(atPath: installedScript.path)
             && FileManager.default.isReadableFile(atPath: router.path)
@@ -50,14 +49,20 @@ enum MeetingNotesQueue {
                 try new.write(to: installedScript, options: .atomic)
                 print("[MEETING-NOTES] worker installed → \(installedScript.path)")
             }
+            // Echo removal and voice names. Optional: without it the worker keeps its plain rules.
+            if let helper = bundledScript(named: "meeting_audio") {
+                let target = installedScript.deletingLastPathComponent().appendingPathComponent("meeting_audio.py")
+                let data = try Data(contentsOf: helper)
+                if (try? Data(contentsOf: target)) != data { try data.write(to: target, options: .atomic) }
+            }
             let plist: [String: Any] = [
                 "Label": label,
                 "ProgramArguments": [python, installedScript.path, "drain"],
                 "WatchPaths": [jobsDir.path],
                 "StartInterval": 300,
                 "RunAtLoad": true,
-                "ProcessType": "Background",
-                "LowPriorityIO": true,
+                "ProcessType": "Standard",
+                "Nice": 5,
                 "EnvironmentVariables": ["PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"],
                 "StandardOutPath": "/dev/null",
                 "StandardErrorPath": FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/flow-meeting-notes.err").path,
@@ -72,7 +77,13 @@ enum MeetingNotesQueue {
             let loaded = launchctl(["print", "\(domain)/\(label)"]) == 0
             if changed && loaded { _ = launchctl(["bootout", "\(domain)/\(label)"]) }
             if changed || !loaded {
-                let rc = launchctl(["bootstrap", domain, agentPlist.path])
+                // `bootout` comes back before a busy worker has stopped, and until then `bootstrap` is refused.
+                var rc: Int32 = -1
+                for attempt in 0..<40 {
+                    if attempt > 0 { Thread.sleep(forTimeInterval: 0.5) }
+                    rc = launchctl(["bootstrap", domain, agentPlist.path])
+                    if rc == 0 || launchctl(["print", "\(domain)/\(label)"]) == 0 && !(changed && loaded) { break }
+                }
                 print("[MEETING-NOTES] LaunchAgent \(changed ? "updated" : "loaded") rc=\(rc)")
             }
         } catch {
@@ -95,7 +106,9 @@ enum MeetingNotesQueue {
             try FileManager.default.createDirectory(at: jobsDir, withIntermediateDirectories: true)
             let data = try JSONSerialization.data(withJSONObject: job, options: [.prettyPrinted])
             try data.write(to: jobsDir.appendingPathComponent(id + ".json"), options: .atomic)
-            _ = launchctl(["kickstart", "gui/\(getuid())/\(label)"])
+            if launchctl(["kickstart", "gui/\(getuid())/\(label)"]) != 0 {  // not there: put it back, or nobody writes this one out
+                Task.detached(priority: .utility) { installIfNeeded() }
+            }
             print("[MEETING-NOTES] queued \(id.prefix(8)) tracks=\(tracks != nil)")
             return true
         } catch {
@@ -123,8 +136,7 @@ enum MeetingNotesQueue {
         do { try p.run(); p.waitUntilExit(); return p.terminationStatus } catch { return -1 }
     }
 
-    private static func bundledScript() -> URL? {
-        let name = "meeting_notes"
+    private static func bundledScript(named name: String = "meeting_notes") -> URL? {
         if let direct = Bundle.main.url(forResource: name, withExtension: "py") { return direct }
         let bundled = Bundle.main.url(forResource: "Voice_Voice", withExtension: "bundle")
         let adjacent = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("Voice_Voice.bundle")

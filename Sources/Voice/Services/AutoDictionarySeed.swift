@@ -1,13 +1,6 @@
 import Foundation
 import SQLite3
 
-/// One-time seed of the learned dictionary from fixes Jordan already made (22 Nov 2026). Everything is
-/// read only and stays on this Mac. The same evidence rules apply as live (AutoDictionary.observe):
-///   - Wispr Flow history: each dictation he edited (formattedText -> editedText), oldest first.
-///   - Wispr Flow's dictionary rows it learned from the user's edits (observedSource -> phrase).
-///   - Flow's own saved edits (VOICE/training/dictations.jsonl, kind "edit"), only where the pasted text
-///     can be found again.
-///   - Opt+1 results explicitly verified as training targets and not undone. A paste alone is not a keep.
 enum AutoDictionarySeed {
     struct Report: Equatable {
         var wisprEdits = 0

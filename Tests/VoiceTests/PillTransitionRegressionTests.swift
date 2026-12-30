@@ -31,17 +31,20 @@ struct PillTransitionRegressionTests {
         }
     }
 
-    @Test("The live voice surface clears the camera notch while the resting tab stays attached")
+    @Test("Under the notch the pill is the notch opening: flush, at least as wide, content all below it")
     func liveTopDockReservesSpaceBelowPhysicalNotch() {
+        // The panel reaches up behind the notch by its corner radius, so that is where the visible part starts.
         let resting = look(.top) { $0.underNotch = true }
-        #expect(resting.edgeInset == 0)
+        #expect(resting.edgeInset == PillTopDock.defaultNotchRadius)
         #expect(resting.size == PillTopDock.notchTab)
         #expect(resting.hiddenTop == resting.radius)
 
         for phase: PillPhase in [.starting, .recording, .locked, .transcribing, .polishingSelection] {
             let working = look(.top) { $0.underNotch = true; $0.phase = phase }
-            #expect(working.edgeInset == PillTopDock.gap)
-            #expect(working.hiddenTop == 0)
+            #expect(working.edgeInset == PillTopDock.defaultNotchRadius)
+            #expect(working.hiddenTop == working.radius)
+            #expect(working.size.width >= PillTopDock.defaultNotchWidth)
+            #expect(working.drawer == PillDrawer(width: PillTopDock.defaultNotchWidth, reach: PillTopDock.defaultNotchRadius))
         }
     }
 
@@ -54,7 +57,8 @@ struct PillTransitionRegressionTests {
             ("ready tip", { $0.hovered = true; $0.hoveredSegment = .dictate; $0.tipVisible = true }),
             ("listening", { $0.phase = .recording }),
             ("hands-free", { $0.phase = .locked }),
-            ("hands-free tip", { $0.phase = .locked; $0.tipVisible = true }),
+            ("hands-free tip", { $0.phase = .locked; $0.lockTipVisible = true }),
+            ("mic changed", { $0.phase = .recording; $0.micHint = "Built-in" }),
             ("thinking", { $0.phase = .transcribing }),
             ("polishing", { $0.phase = .polishingSelection }),
             ("pasted", { $0.phase = .undoPaste }),
@@ -80,8 +84,9 @@ struct PillTransitionRegressionTests {
                 .slot(.body).rect, dock)
             for (name, change) in looks {
                 let appearance = look(dock, change)
-                let body = PillLayoutEngine.geometry(appearance, dock: dock, in: bounds, skin: .standard).slot(.body).rect
-                let point = pinPoint(body, dock)
+                let geometry = PillLayoutEngine.geometry(appearance, dock: dock, in: bounds, skin: .standard)
+                // A centred dock holds the middle of the pill and its buttons together.
+                let point = pinPoint(dock.inward == 0 || dock.isSide ? cluster(geometry) : geometry.slot(.body).rect, dock)
                 let expectedY = dock.pin.y == 0 && !dock.isSide
                     ? (appearance.face == .resting ? -PillTopDock.restingTuck : PillTopDock.gap)
                     : reference.y
@@ -89,6 +94,81 @@ struct PillTransitionRegressionTests {
                 #expect(abs(point.x - expected.x) < 0.5 && abs(point.y - expected.y) < 0.5, "\(dock) \(name): \(point) vs \(expected)")
             }
         }
+    }
+
+    /// What the eye sees: the body and its side buttons as the shader draws them.
+    private func cluster(_ g: PillGeometry) -> CGRect {
+        [PillSlot.lead, .trail].reduce(g.slot(.body).rect) { area, bud in
+            let frame = g.slot(bud)
+            return frame.rect.width > 0 ? area.union(g.merged(frame).rect) : area
+        }
+    }
+
+    @Test("On a centred dock the pill and its buttons stay centred through every change, press and overshoot")
+    func clusterStaysCentred() {
+        var worst: CGFloat = 0
+        for dock in [PillDockEdge.bottom, .top] {
+            let centre = dock.pin.x * (bounds.width - 2 * PillLayoutEngine.inset) + PillLayoutEngine.inset
+            for lift: CGFloat in [1, PillSkin.standard.motion.hoverLift, PillSkin.standard.motion.pressSink] {
+                let shapes = looks.map { ($0.0, PillLayoutEngine.geometry(look(dock, $0.1), dock: dock, in: bounds, skin: .standard, lift: lift)) }
+                for (from, a) in shapes {
+                    for (to, b) in shapes {
+                        for fraction in stride(from: 0.0, through: 1.1, by: 0.1) {
+                            var delta = b - a
+                            delta.scale(by: fraction)
+                            let now = a + delta
+                            let off = abs(cluster(now).midX - centre)
+                            worst = max(worst, off)
+                            #expect(off < 0.5, "\(dock) \(from) to \(to) at \(fraction): \(off) pt off")
+                            let drawn = now.shaderValues
+                            // A button the pill has taken in is part of the body and no longer drawn by itself.
+                            let shown = [0, 12, 18].filter { drawn[$0 + 2] > 0 }
+                            let left = shown.map { drawn[$0] }.min()!, right = shown.map { drawn[$0] + drawn[$0 + 2] }.max()!
+                            #expect(abs(CGFloat(left + right) / 2 - centre) < 0.5, "drawn \(dock) \(from) to \(to) at \(fraction)")
+                        }
+                    }
+                }
+            }
+        }
+        #expect(worst < 0.5)
+    }
+
+    @Test("Side and corner docks keep their outer edge still through every change")
+    func pinnedEdgeStaysThroughChanges() {
+        for dock in PillDockEdge.allCases where dock.inward != 0 {
+            let shapes = looks.map { ($0.0, PillLayoutEngine.geometry(look(dock, $0.1), dock: dock, in: bounds, skin: .standard)) }
+            let edge = pinPoint(shapes[0].1.slot(.body).rect, dock).x
+            for (from, a) in shapes {
+                for (to, b) in shapes {
+                    for fraction in stride(from: 0.0, through: 1.0, by: 0.25) {
+                        var delta = b - a
+                        delta.scale(by: fraction)
+                        let x = pinPoint((a + delta).slot(.body).rect, dock).x
+                        #expect(abs(x - edge) < 0.5, "\(dock) \(from) to \(to) at \(fraction)")
+                    }
+                }
+            }
+        }
+    }
+
+    @Test("Hovering or clicking a segment never moves the pill")
+    func segmentsDoNotMoveIt() {
+        for dock in PillDockEdge.allCases {
+            let still = PillLayoutEngine.geometry(look(dock) { $0.hovered = true }, dock: dock, in: bounds, skin: .standard)
+            for segment in [PillReadySegment.dictate, .note, .wand, .wandOptions] {
+                let next = PillLayoutEngine.geometry(look(dock) { $0.hovered = true; $0.hoveredSegment = segment; $0.tipVisible = true },
+                                                     dock: dock, in: bounds, skin: .standard)
+                for slot in [PillSlot.body, .lead, .trail] { #expect(next.slot(slot) == still.slot(slot), "\(dock) \(segment)") }
+            }
+        }
+    }
+
+    @Test("The hands-free tip shows just after locking and on hover, not the whole time")
+    func lockTip() {
+        #expect(look(.bottom) { $0.phase = .locked }.tip == nil)
+        #expect(look(.bottom) { $0.phase = .locked; $0.lockTipVisible = true }.tip?.label == "Hands-Free · Tap to Finish")
+        #expect(look(.bottom) { $0.phase = .recording; $0.lockTipVisible = true }.tip == nil)
+        #expect(PillRules.lockTipSeconds == 2.5)
     }
 
     @Test("Everything the pill shows stays inside its panel on every dock")
@@ -114,11 +194,16 @@ struct PillTransitionRegressionTests {
         }
     }
 
-    @Test("Pieces bud toward the open side: both ways at a centre dock, inward at a side or corner")
+    @Test("Pieces bud toward the open side: both ways at a centre dock, above and below at a side, inward at a corner")
     func budsGoInward() {
         for dock in PillDockEdge.allCases {
             let geometry = PillLayoutEngine.geometry(look(dock) { $0.phase = .locked }, dock: dock, in: bounds, skin: .standard)
             let body = geometry.slot(.body).rect, lead = geometry.slot(.lead).rect, trail = geometry.slot(.trail).rect
+            if dock.isSide {
+                #expect(lead.maxY <= body.minY && trail.minY >= body.maxY, "\(dock)")
+                #expect(abs(lead.midX - body.midX) < 0.01 && abs(trail.midX - body.midX) < 0.01, "\(dock)")
+                continue
+            }
             switch dock.inward {
             case 0: #expect(lead.maxX <= body.minX && trail.minX >= body.maxX, "\(dock)")
             case 1: #expect(lead.minX >= body.maxX && trail.minX >= lead.maxX, "\(dock)")
@@ -131,7 +216,9 @@ struct PillTransitionRegressionTests {
     func mergedPieces() {
         let geometry = PillLayoutEngine.geometry(look(.bottom) { $0.phase = .recording }, dock: .bottom, in: bounds, skin: .standard)
         let body = geometry.slot(.body).rect
-        for slot in [PillSlot.lead, .trail, .tip] {
+        // The tip is a plate of its own: it fades where it belongs and never comes out of the body.
+        #expect(geometry.slot(.tip).presence == 0)
+        for slot in [PillSlot.lead, .trail] {
             let frame = geometry.slot(slot)
             #expect(frame.presence == 0)
             #expect(body.insetBy(dx: -0.5, dy: -0.5).contains(frame.rect), "\(slot) \(frame.rect) in \(body)")
@@ -143,7 +230,9 @@ struct PillTransitionRegressionTests {
     func handsFreeThickness() {
         for dock in PillDockEdge.allCases {
             let geometry = PillLayoutEngine.geometry(look(dock) { $0.phase = .locked }, dock: dock, in: bounds, skin: .standard)
-            #expect(geometry.slot(.body).rect.height == PillSkin.standard.metrics.thickness)
+            let body = geometry.slot(.body).rect
+            #expect(min(body.width, body.height) == PillSkin.standard.metrics.thickness)
+            #expect((body.height > body.width) == dock.isSide, "a side pill stands along its edge")
             #expect(geometry.slot(.lead).presence == 1 && geometry.slot(.trail).presence == 1)
         }
     }

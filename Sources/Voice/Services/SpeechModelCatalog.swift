@@ -6,14 +6,12 @@ enum SpeechModelID: String, CaseIterable, Codable, Sendable {
     case parakeetV3 = "parakeet-v3"
     case parakeetUltra = "parakeet-ultra"
     case phonon2 = "phonon-2"
-    /// Fluid Speech Pro (Core ML). Same inputs and outputs as Parakeet v3. Off unless chosen, and
-    /// shows "not downloaded" until its folder is installed. Credit: "Fluid Speech Pro by FluidVoice".
+    /// Fluid Speech Pro (Core ML). Same inputs and outputs as Parakeet v3. Off unless chosen, and shows "not
+    /// downloaded" until its folder is installed.
     case fluidSpeechPro = "fluid-speech-pro"
-    /// Parakeet Unified 0.6B (NVIDIA, Core ML by FluidInference): English only, with punctuation and capitals.
-    /// A different decoder family (FastConformer-RNNT through FluidAudio's `UnifiedAsrManager`), so it loads
-    /// and decodes through its own path. On 300 of Jordan's own dictations it disagreed with the reference
-    /// transcripts on 5.10% of words against 5.73% for Fluid Speech Pro, and 7.99% against 10.60% on clips
-    /// under five seconds (3 Dec 2026, `bench/asr`). Off unless chosen.
+    /// Parakeet Unified 0.6B (NVIDIA, Core ML by FluidInference): English only, with punctuation and capitals. A
+    /// different decoder family (FastConformer-RNNT through FluidAudio's `UnifiedAsrManager`), so it loads and
+    /// decodes through its own path. Off unless chosen.
     case parakeetUnified = "parakeet-unified"
 }
 

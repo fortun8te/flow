@@ -23,7 +23,8 @@ final class DictionarySafetyRegressionTests: XCTestCase {
                           source: .dictationEdit, operation: operation, judge: judge())
         }
         XCTAssertEqual(store.entry(heard: "becuase", written: "because")?.count, 1)
-        XCTAssertTrue(store.liveSpellings().isEmpty)
+        // A spelling typed in the field goes live on that one sighting.
+        XCTAssertEqual(store.liveSpellings()["becuase"], "because")
         store.observe(before: "it broke becuase yesterday", after: "it broke because yesterday",
                       source: .dictationEdit, operation: UUID(), judge: judge())
         XCTAssertEqual(store.liveSpellings()["becuase"], "because")

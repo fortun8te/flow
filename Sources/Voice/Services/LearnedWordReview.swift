@@ -1,8 +1,7 @@
 // Flow: the review list for learned words, with one level of Undo.
 //
-// A correction waits in LearnedWordQueue until it is seen twice or Jordan says yes. This type is what
-// the Settings list calls: Yes makes the word live (ProperNounVocabulary), Not this dismisses it, and
-// Undo puts back exactly what the last action changed. Only the last action can be undone.
+// This type is what the Settings list calls: Yes makes the word live (ProperNounVocabulary), Not this dismisses it,
+// and Undo puts back exactly what the last action changed. Only the last action can be undone.
 
 import Foundation
 
@@ -29,7 +28,6 @@ final class LearnedWordReview {
     /// Words waiting for a decision, oldest first.
     var waiting: [PendingLearnedWord] { queue.pendingForReview }
 
-    /// Jordan says yes: the word goes live now.
     func approve(_ word: String) {
         let previous = queue.entries[word.lowercased()]
         guard queue.promote(word) else { return }
@@ -37,7 +35,6 @@ final class LearnedWordReview {
         lastAction = .approved(word: word, previous: previous)
     }
 
-    /// Jordan says no: the word is blocked for 7 days, and for good after 3 dismissals.
     func dismiss(_ word: String, now: Date = Date()) {
         let previous = queue.entries[word.lowercased()]
         queue.dismiss(word, now: now)

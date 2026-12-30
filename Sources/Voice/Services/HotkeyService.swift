@@ -33,14 +33,9 @@
 //
 // === Multi-binding role model ===
 //
-// Two ROLES exist: .pushToTalk and .handsFree. Each role can have any
-// number of CapturedHotkey bindings (user-captured via the settings UI).
-// An incoming NSEvent is tested against every binding of every role;
-// the first matching role becomes the `activeRole` for that press. PTT
-// events flow through the existing state machine. Hands-free events
-// fire a single `.handsFreeTap` toggle (no double-tap window, no
-// quick-tap discard) so the user gets the classic "tap on / tap off"
-// Wispr-style flow.
+// Two ROLES exist: .pushToTalk and .handsFree. Each role can have any number of CapturedHotkey bindings (user-
+// captured via the settings UI). An incoming NSEvent is tested against every binding of every role; the first
+// matching role becomes the `activeRole` for that press. PTT events flow through the existing state machine.
 // ============================================================
 
 import Foundation
@@ -152,9 +147,7 @@ struct CapturedHotkey: Codable, Hashable, Identifiable {
     private static let relevantModifierMask: UInt =
         0x40 | 0x20 | 0x10 | 0x8 | 0x2000 | 0x1 | 0x4 | 0x2 | 0x800000
 
-    /// EXACT modifier match — every relevant bit equal. Used to detect a
-    /// FRESH press where we don't want a stray extra modifier to count as
-    /// "the hotkey is now down".
+    /// EXACT modifier match — every relevant bit equal.
     func modifiersMatch(_ event: NSEvent) -> Bool {
         let masked = event.modifierFlags.rawValue & CapturedHotkey.relevantModifierMask
         let want   = modifiersRaw & CapturedHotkey.relevantModifierMask
@@ -176,14 +169,6 @@ struct CapturedHotkey: Codable, Hashable, Identifiable {
     /// True if this NSEvent matches this binding.
     /// `hotkeyIsDown` is the service's latch state so we can keep reporting
     /// "still down" between keyDown and keyUp when modifier flagsChanged events fire.
-    ///
-    /// Match policy:
-    ///   - Fresh press (hotkeyIsDown=false): EXACT modifier match — extra
-    ///     modifiers disqualify, so we never accidentally latch on a different
-    ///     keypress that happens to share bits with our binding.
-    ///   - While latched (hotkeyIsDown=true):  SUBSET match — keep reporting
-    ///     "down" as long as all required mods are present, even if extras are.
-    ///     Fixes the "user tapped Cmd while holding Option → pill dropped" bug.
     func matches(_ event: NSEvent, hotkeyIsDown: Bool) -> Bool {
         if let kc = keyCode {
             // Combo binding: keyDown on the specific key code while modifiers held.
@@ -196,10 +181,16 @@ struct CapturedHotkey: Codable, Hashable, Identifiable {
             // An unmodified key binding stays down until its keyUp too.
             return hotkeyIsDown && (modifiersRaw == 0 || modifiersContain(event))
         } else {
-            // Modifier-only binding.
-            // Fresh: exact match required. Latched: subset (extras allowed).
-            return hotkeyIsDown ? modifiersContain(event) : modifiersMatch(event)
+            // Modifier-only binding. Fresh: exact match required. Latched: subset (extras allowed).
+            return hotkeyIsDown ? modifiersContain(event)
+                : event.type == .flagsChanged && ownsModifierKey(event.keyCode) && modifiersMatch(event)
         }
+    }
+
+    private static let modifierKeyBits: [UInt16: UInt] = [63: 0x800000, 55: 0x8, 54: 0x10, 56: 0x2, 60: 0x4,
+                                                          58: 0x20, 61: 0x40, 59: 0x1, 62: 0x2000]
+    private func ownsModifierKey(_ code: UInt16) -> Bool {
+        Self.modifierKeyBits[code].map { modifiersRaw & $0 != 0 } ?? false
     }
 }
 
@@ -264,23 +255,6 @@ enum HotkeyRole: String, CaseIterable {
         return parsed
     }
 
-    /// Remove any Option-key bits (Left⌥ 0x20, Right⌥ 0x40) from PTT bindings.
-    /// If all bindings were Option-only, falls back to the fn default.
-    /// Runs on every load but only writes UserDefaults when a fix is needed.
-    private static func sanitizePTTBindings(_ parsed: [CapturedHotkey]) -> [CapturedHotkey] {
-        let optionBits: UInt = 0x20 | 0x40
-        let cleaned = parsed.filter { ($0.modifiersRaw & optionBits) == 0 }
-        guard cleaned.count != parsed.count else { return parsed }   // nothing to fix
-
-        let result = cleaned.isEmpty ? HotkeyRole.pushToTalk.defaultBindings : cleaned
-        if let data = try? JSONEncoder().encode(result) {
-            UserDefaults.standard.set(data, forKey: "hotkeys.captured.ptt")
-        }
-        let names = result.map { $0.displayName }.joined(separator: ", ")
-        print("[VOICE-HK] Sanitized Option-key PTT binding(s) → \(names)")
-        return result
-    }
-
     func saveBindings(_ bindings: [CapturedHotkey]) {
         if let data = try? JSONEncoder().encode(bindings) {
             UserDefaults.standard.set(data, forKey: udKey)
@@ -288,7 +262,6 @@ enum HotkeyRole: String, CaseIterable {
         NotificationCenter.default.post(name: .voiceHotkeyChanged, object: nil)
     }
 
-    func resetToDefault() { saveBindings(defaultBindings) }
 }
 
 // MARK: - Delegate
@@ -311,12 +284,17 @@ protocol HotkeyServiceDelegate: AnyObject {
     /// Called when the double-tap window expires with no second tap.
     /// The first tap was a stray. Delegate discards in-flight audio silently.
     func hotkeyDidQuickRelease()
+    func hotkeyDidCancelChord()
 
     /// Called when a second keyDown lands inside the double-tap window
     /// OR when a hands-free hotkey is pressed (explicit lock toggle).
     /// Delegate enters lock mode. The recording from the prior activate
     /// continues — no restart, no duplicate start sound.
     func hotkeyDidDoubleTap()
+}
+
+extension HotkeyServiceDelegate {
+    func hotkeyDidCancelChord() { hotkeyDidQuickRelease() }
 }
 
 // MARK: - HotkeyService
@@ -400,12 +378,16 @@ class HotkeyService {
     @ObservationIgnored private var doubleTapTimerDeferrals = 0
 
     @ObservationIgnored private var state: State = .idle
-    /// Contact bounce (30 Nov 2026 log: 15 fn edges in 150 ms locked and restarted Flow five times). A press this soon
-    /// after a release is the same press, not a new tap.
+    /// A press this soon after a release is the same press, not a new tap.
     static let bounceWindow: TimeInterval = 0.03
+    static let armedBounceWindow: TimeInterval = 0.015
     @ObservationIgnored private var lastKeyUpAt: TimeInterval = -1
     @ObservationIgnored private var lastPressSince: TimeInterval = 0
     @ObservationIgnored private var swallowBounceUp = false
+    static let freshLockWindow: TimeInterval = 0.6
+    @ObservationIgnored private var lockedAt: TimeInterval = -1
+    /// This fn press already ended a recording, or was ignored. The Space of the same Fn+Space must not start another.
+    @ObservationIgnored private var pressUsedUp = false
     @ObservationIgnored private var globalMonitor: Any?
     @ObservationIgnored private var localMonitor: Any?
     /// Passive global monitor for the Escape key (virtual keycode 53). Used
@@ -421,6 +403,8 @@ class HotkeyService {
     @ObservationIgnored private var hotkeyChangeObserver: NSObjectProtocol?
     @ObservationIgnored private var hotkeyIsDown = false
     @ObservationIgnored private var doubleTapTimer: Timer?
+    @ObservationIgnored private var fnCommitTimer: Timer?
+    private(set) var isStartingStandaloneFn = false
 
     // === RELIABILITY: tap health watchdog + system-event re-arm ===
     //
@@ -468,10 +452,8 @@ class HotkeyService {
     @ObservationIgnored private var activeRole: HotkeyRole?
     @ObservationIgnored private var activeBinding: CapturedHotkey?
 
-    /// PTT vs quick-tap boundary. Hold beyond this → PTT. 200ms is
-    /// comfortable: easy to hold while speaking, short enough that a
-    /// deliberate double-tap first press (typically 80–150ms) stays under it.
-    @ObservationIgnored private let shortTapThreshold: TimeInterval = 0.20
+    /// PTT vs quick-tap boundary.
+    @ObservationIgnored private let shortTapThreshold: TimeInterval = 0.24
 
     /// UserDefaults key (milliseconds) that tunes the second-tap window.
     static let doubleTapWindowKey = "voice.doubleTapWindowMs"
@@ -505,14 +487,14 @@ class HotkeyService {
 
     // MARK: - Lifecycle
 
-    /// Polish keys (Option-1/2/3) that a recording shortcut already uses.
+    /// Polish keys (Option-1/2) that a recording shortcut already uses.
     /// Only an exact Option+key binding counts; other modifiers do not clash.
     nonisolated static func polishKeysInConflict(with bindings: [CapturedHotkey]) -> Set<Int64> {
         let relevant: NSEvent.ModifierFlags = [.command, .option, .control, .shift, .function]
         let optionOnly = NSEvent.ModifierFlags.option.rawValue
         var out: Set<Int64> = []
         for binding in bindings {
-            guard let key = binding.keyCode, PolishLevel(keyCode: Int64(key)) != nil,
+            guard let key = binding.keyCode, [PolishKeyTap.polishKeyCode, PolishKeyTap.promptKeyCode].contains(Int64(key)),
                   binding.modifiersRaw & relevant.rawValue == optionOnly else { continue }
             out.insert(Int64(key))
         }
@@ -532,6 +514,11 @@ class HotkeyService {
             return UserDefaults.standard.bool(forKey: HotkeyService.quickPolishEnabledKey)
                 && !HotkeyService.polishKeysInConflict(with: self.pttBindings + self.lockBindings).contains(18)
         }
+        polish.promptAllowed = { [weak self] in
+            guard let self, !fnSecureInputOn() else { return false }
+            return UserDefaults.standard.bool(forKey: HotkeyService.quickPolishEnabledKey)
+                && !HotkeyService.polishKeysInConflict(with: self.pttBindings + self.lockBindings).contains(PolishKeyTap.promptKeyCode)
+        }
         if polish.start() { polishKeyTap = polish }
 
         // Belt-and-suspenders emoji suppression. The CGEventTap consuming the
@@ -548,6 +535,7 @@ class HotkeyService {
         if hasStandaloneFnPTT {
             let tap = FnKeyTap()
             tap.delegate = self
+            tap.ownChordKeys = ownFnChordKeys
             let carry = carriedFnLatch
             carriedFnLatch = false
             if tap.start(carryingLatch: carry) {
@@ -716,6 +704,7 @@ class HotkeyService {
             FnKeyStats.shared.note(.retriedTapCreation)
             let tap = FnKeyTap()
             tap.delegate = self
+            tap.ownChordKeys = ownFnChordKeys
             if tap.start() {
                 fnKeyTap = tap
                 fnTapActive = true
@@ -817,11 +806,8 @@ class HotkeyService {
             activeRole = nil
             activeBinding = nil
             pressInitiatedByFnTap = false
-            // If the state machine thinks a key is still physically held, release
-            // it safely. Both .pressed AND .lockedAndPressed are "key-is-down"
-            // states whose only exit is a keyUp — if sleep/wake swallowed that
-            // keyUp we'd be wedged forever (recording never stops, or the lock
-            // exit never completes). Synthesize the keyUp for both.
+            // If the state machine thinks a key is still physically held, release it safely. Synthesize the keyUp for
+            // both.
             switch state {
             case .pressed, .lockedAndPressed:
                 transition(event: .keyUp)
@@ -829,6 +815,10 @@ class HotkeyService {
                 break
             }
         }
+    }
+
+    private var ownFnChordKeys: Set<Int64> {
+        Set((pttBindings + lockBindings).filter { $0.modifiersRaw & Self.fnMask != 0 }.compactMap { $0.keyCode.map(Int64.init) })
     }
 
     /// True if any PTT or hands-free binding uses the fn modifier. When true we
@@ -843,9 +833,7 @@ class HotkeyService {
         bindings.contains { $0.keyCode == nil && $0.modifiersRaw == fnMask }
     }
 
-    /// Reads the Globe / fn setting once and logs it. Never writes system settings:
-    /// the value is only checked, and onboarding tells Jordan to set Globe to "Do Nothing".
-    /// `AppleFnUsageType` 0 means Do Nothing.
+    /// Reads the Globe / fn setting once and logs it. `AppleFnUsageType` 0 means Do Nothing.
     private static func logGlobeSettingOnce() {
         guard !didLogGlobeSetting else { return }
         didLogGlobeSetting = true
@@ -985,14 +973,6 @@ class HotkeyService {
     // │ lockedAndPressed   │ windowExpired       │ lockedAndPressed (log)   │ —                                          │
     // │ lockedAndPressed   │ handsFreeTap        │ lockedAndPressed (log)   │ —                                          │
     // └────────────────────┴─────────────────────┴──────────────────────────┴────────────────────────────────────────────┘
-    //
-    // NOTE on (.locked, .handsFreeTap) firing hotkeyDidActivate (not Deactivate):
-    //   The delegate's hotkeyDidActivate inspects recordingState.isLocked to
-    //   route between "fresh press" and "third-tap exit". recordingState
-    //   stays true here (it's only flipped false by the delegate's
-    //   exitLockMode call), so the delegate correctly takes the exit path.
-    //   hotkeyService.isLocked is a separate hint flag, intentionally
-    //   pre-cleared so future events don't see stale lock state.
 
     /// All state changes pass through here. Delegate callbacks run
     /// synchronously on the main queue — when this function returns, any
@@ -1003,13 +983,21 @@ class HotkeyService {
         let processedAt = monotonicNow()
         let keyTime = eventTime.map { min($0, processedAt) } ?? processedAt
 
+        if event == .keyUp || event == .keyDown { pressUsedUp = false }
+        if event == .handsFreeTap, pressUsedUp, hotkeyIsDown {
+            Telemetry.log("hotkey.space_ignored")
+            return
+        }
+        defer { if case .locked = state { if case .locked = before {} else { lockedAt = monotonicNow() } } }
+
         if event == .keyUp {
             if swallowBounceUp { swallowBounceUp = false; return }
             lastKeyUpAt = keyTime
         } else if event == .keyDown, lastKeyUpAt >= 0, keyTime - lastKeyUpAt < Self.bounceWindow {
+            let gap = keyTime - lastKeyUpAt
             switch state {
-            case .armed:
-                // The "tap" was a bounce inside a hold: carry on with the same press.
+            case .armed where gap < Self.armedBounceWindow:
+                // The "tap" was genuine switch chatter (5-12 ms) inside a hold: carry on with the same press.
                 cancelDoubleTapTimer()
                 state = .pressed(since: lastPressSince)
                 Telemetry.log("hotkey.bounce", properties: ["state": "armed"])
@@ -1057,7 +1045,16 @@ class HotkeyService {
                 isHotkeyActive = false
                 pressDownAt = nil
                 Telemetry.log("hotkey.deactivate", properties: ["held_ms": Int(held * 1000)])
-                fireDelegateSync { $0.hotkeyDidDeactivate() }
+                if isStartingStandaloneFn && held < FnKeyTap.settleWindow {
+                    let timer = Timer(timeInterval: max(0, since + FnKeyTap.settleWindow - processedAt),
+                                      repeats: false) { [weak self] _ in
+                        MainActor.assumeIsolated { self?.commitReleasedFn() }
+                    }
+                    RunLoop.main.add(timer, forMode: .common)
+                    fnCommitTimer = timer
+                } else {
+                    fireDelegateSync { $0.hotkeyDidDeactivate() }
+                }
             }
 
         // .armed ── keyDown within window ──▶ .locked (double-tap confirmed)
@@ -1087,6 +1084,11 @@ class HotkeyService {
 
         // .locked ── keyDown ──▶ .lockedAndPressed (third tap — exit + commit)
         case (.locked, .keyDown):
+            pressUsedUp = true
+            if processedAt - lockedAt < Self.freshLockWindow {
+                Telemetry.log("hotkey.fresh_lock_press")
+                return
+            }
             state = .lockedAndPressed
             pressDownAt = Date()
             Telemetry.log("hotkey.activate", properties: ["from": "locked"])
@@ -1191,6 +1193,8 @@ class HotkeyService {
     /// App buttons finish capture themselves; synchronize the shortcut state
     /// without firing a second stop/cancel callback on the next physical key.
     func endSessionFromUI() {
+        fnCommitTimer?.invalidate()
+        fnCommitTimer = nil
         cancelDoubleTapTimer()
         state = .idle
         isLocked = false
@@ -1281,6 +1285,7 @@ extension HotkeyService: FnKeyTapDelegate {
     /// `eventTime` is when the key really moved (see `FnKeyTap.eventUptime`). Holds and
     /// double-tap windows are measured with it so a busy main thread cannot stretch a tap.
     func fnKeyDown(at eventTime: TimeInterval?) {
+        commitReleasedFn()
         // Fresh PTT press. Mirror handleEvent's LATCH ON.
         // Guard against double-fire if fn generates repeated events while held.
         guard !hotkeyIsDown else { return }
@@ -1288,6 +1293,8 @@ extension HotkeyService: FnKeyTapDelegate {
         pressInitiatedByFnTap = true  // NSEvent must not steal the LATCH OFF
         activeRole = .pushToTalk
         print("[VOICE-HK] LATCH ON  role=ptt source=fnTap (fn down)")
+        isStartingStandaloneFn = true
+        defer { isStartingStandaloneFn = false }
         transition(event: .keyDown, at: eventTime)
     }
 
@@ -1315,7 +1322,29 @@ extension HotkeyService: FnKeyTapDelegate {
         //   .locked  + .keyUp  → no-op (lock continues; user must press fn again
         //                        to exit, which now works because hotkeyIsDown=false)
         //   .idle    + .keyUp  → defensive no-op (log)
+        isStartingStandaloneFn = true
+        defer { isStartingStandaloneFn = false }
         transition(event: .keyUp, at: eventTime)
+    }
+
+    private func commitReleasedFn() {
+        guard let timer = fnCommitTimer else { return }
+        timer.invalidate()
+        fnCommitTimer = nil
+        fireDelegateSync { $0.hotkeyDidDeactivate() }
+    }
+
+    func fnChordKeyPressed(at eventTime: TimeInterval?) {
+        let at = eventTime ?? monotonicNow()
+        guard FnKeyTap.isEarlyChord(at: at, since: lastPressSince) else { return }
+        switch state {
+        case .pressed, .armed: break
+        case .idle where fnCommitTimer != nil: break
+        default: return
+        }
+        endSessionFromUI()
+        Telemetry.log("hotkey.chord_cancel", properties: ["elapsed_ms": Int((at - lastPressSince) * 1000)])
+        fireDelegateSync { $0.hotkeyDidCancelChord() }
     }
 
     func fnSpacePressed() {
@@ -1390,15 +1419,15 @@ final class HotkeyCapturer {
 
 // MARK: - Paste-last and quick-polish keys
 
-/// Control+Command+V (paste the last transcript) and Option+1 (quick polish), taken out of the key
-/// stream on `KeyTapThread` (21 Nov 2026). Every other key is passed on at once, without waiting for
-/// Flow's main thread. Only those two presses ask the main thread whether to take them.
+/// Every other key is passed on at once, without waiting for Flow's main thread. Only shortcut presses ask the main
+/// thread whether to take them.
 final class PolishKeyTap: @unchecked Sendable {
-    enum Action: Equatable { case pasteLast, quickPolish, useRaw }
+    enum Action: Equatable { case pasteLast, quickPolish, refinePrompt, useRaw }
 
     struct Latch: Equatable {
         var pasteDown = false
         var polishDown = false
+        var promptDown = false
         var rawDown = false
     }
 
@@ -1410,10 +1439,12 @@ final class PolishKeyTap: @unchecked Sendable {
 
     static let pasteKeyCode: Int64 = 9      // V
     static let polishKeyCode: Int64 = 18    // 1
+    static let promptKeyCode: Int64 = 19   // 2
     static let rawKeyCode: Int64 = 6        // Z
 
-    /// Asked on the main thread. Only for Control+Command+V and Option+1 key-downs.
+    /// Asked on the main thread. Only for shortcut key-downs.
     var pasteAvailable: () -> Bool = { false }
+    var promptAllowed: () -> Bool = { false }
     var quickPolishAllowed: () -> Bool = { false }
     var useRawAvailable: () -> Bool = { false }
 
@@ -1423,10 +1454,20 @@ final class PolishKeyTap: @unchecked Sendable {
     private var source: CFRunLoopSource?
     private var box: Unmanaged<PolishKeyTapBox>?
 
-    /// Pure decision for one key event. `ask` runs only for the two keys this tap may take.
-    static func decide(keyCode: Int64, isDown: Bool, flags: CGEventFlags, latch: Latch,
+    /// Pure decision for one key event. `ask` runs only for the shortcuts this tap may take. `isRepeat`: the key is
+    /// being held.
+    static func decide(keyCode: Int64, isDown: Bool, isRepeat: Bool = true, flags: CGEventFlags, latch: Latch,
                        ask: (Action) -> Bool) -> Decision {
         var latch = latch
+        if isDown, !isRepeat {
+            switch keyCode {
+            case pasteKeyCode: latch.pasteDown = false
+            case polishKeyCode: latch.polishDown = false
+            case promptKeyCode: latch.promptDown = false
+            case rawKeyCode: latch.rawDown = false
+            default: break
+            }
+        }
         let relevant: CGEventFlags = [.maskAlternate, .maskCommand, .maskControl, .maskShift, .maskSecondaryFn]
         let mods = flags.intersection(relevant)
         switch keyCode {
@@ -1455,6 +1496,16 @@ final class PolishKeyTap: @unchecked Sendable {
             }
             latch.polishDown = true
             return Decision(swallow: true, latch: latch, action: .quickPolish)
+        case promptKeyCode:
+            if latch.promptDown {
+                latch.promptDown = isDown
+                return Decision(swallow: true, latch: latch, action: nil)
+            }
+            guard isDown, mods == .maskAlternate, ask(.refinePrompt) else {
+                return Decision(swallow: false, latch: latch, action: nil)
+            }
+            latch.promptDown = true
+            return Decision(swallow: true, latch: latch, action: .refinePrompt)
         case rawKeyCode:
             // Control+Command+Z: replace the last polished dictation with what was said.
             // Taken only while such a dictation exists; otherwise the app gets the key.
@@ -1516,12 +1567,15 @@ final class PolishKeyTap: @unchecked Sendable {
         guard type == .keyDown || type == .keyUp else { return false }
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
         // Ordinary typing leaves here, before any lock or main-thread question.
-        guard keyCode == Self.pasteKeyCode || keyCode == Self.polishKeyCode || keyCode == Self.rawKeyCode else { return false }
+        guard keyCode == Self.pasteKeyCode || keyCode == Self.polishKeyCode || keyCode == Self.promptKeyCode || keyCode == Self.rawKeyCode else { return false }
         lock.lock(); let current = latch; lock.unlock()
-        let decision = Self.decide(keyCode: keyCode, isDown: type == .keyDown, flags: event.flags, latch: current) { action in
+        let decision = Self.decide(keyCode: keyCode, isDown: type == .keyDown,
+                                   isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
+                                   flags: event.flags, latch: current) { action in
             Self.onMain {
                 switch action {
                 case .pasteLast: return self.pasteAvailable()
+                case .refinePrompt: return self.promptAllowed()
                 case .quickPolish: return self.quickPolishAllowed()
                 case .useRaw: return self.useRawAvailable()
                 }
@@ -1531,6 +1585,10 @@ final class PolishKeyTap: @unchecked Sendable {
         switch decision.action {
         case .pasteLast?:
             DispatchQueue.main.async { NotificationCenter.default.post(name: .voicePasteLastTranscriptPressed, object: nil) }
+        case .refinePrompt?:
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .voicePolishSelectionPressed, object: nil, userInfo: ["quick": true, "prompt": true])
+            }
         case .quickPolish?:
             DispatchQueue.main.async {
                 NotificationCenter.default.post(name: .voicePolishSelectionPressed, object: nil, userInfo: ["quick": true])

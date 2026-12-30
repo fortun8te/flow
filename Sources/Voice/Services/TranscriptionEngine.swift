@@ -71,10 +71,7 @@ protocol TranscriptionEngine: AnyObject {
         chunkStartTime: TimeInterval
     ) async throws -> [TranscriptSegment]
 
-    /// Batch-transcribe an entire audio file from disk. Used by
-    /// `MeetingRecorder` for the post-meeting "re-transcribe for accuracy"
-    /// pass that replaces the live streaming approximation with a canonical
-    /// transcript carrying proper end-to-end timestamps.
+    /// Batch-transcribe an entire audio file from disk.
     ///
     /// Expected file format: 16 kHz mono Float32 (the format
     /// `AudioCaptureService` writes). Other rates/channels will be downmixed
@@ -90,9 +87,6 @@ protocol TranscriptionEngine: AnyObject {
 // ============================================================
 // Anti-hallucination gate for the finalize path.
 //
-// Whisper/Parakeet-family ASR models notoriously emit phantom phrases on
-// non-speech audio (silence, breathing, room tone): "Thank you.",
-// "Thanks for watching.", "you", a stray "." or "♪", repeated tokens, etc.
 // The user contract is: NO speech → NO output.
 //
 // Two layers, both consulted from RecordingCoordinator after transcribeFile:

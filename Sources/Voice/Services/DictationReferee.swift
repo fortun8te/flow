@@ -1,8 +1,5 @@
 import Foundation
 
-/// Flow's small judges in one place, the way VANTRO's referee does it for computer use: every judge
-/// returns a probability and a short reason, so what Flow did to a dictation can be explained and tuned.
-///
 /// | Judge        | Looks at                     | Probability means                          | Can do            |
 /// |--------------|------------------------------|--------------------------------------------|-------------------|
 /// | language     | the text                     | share of words in clearly English sentences | skip English-only fixes |
@@ -77,8 +74,6 @@ enum DictationReferee {
 
     // MARK: Final word pass
 
-    /// DictationFinalPass is rules only (hesitations, stutters, list markup): a fixed confidence, from its
-    /// tests and the 21 Nov dev panel (no wrong removals there).
     static func finalPass(_ text: String) -> (text: String, verdict: Verdict) {
         let out = DictationFinalPass.apply(text)
         let removed = max(0, DictationLanguage.words(text).count - DictationLanguage.words(out).count)
@@ -166,10 +161,7 @@ enum DictationReferee {
         return result.text
     }
 
-    /// Opt+1, before the polish: fixes mixed-up real words in the selection. `nonWords` is the
-    /// edit-distance dictionary pass for misspelled words (Qwen3Polisher.recoverTypedSpelling); the model
-    /// judges each word with those repaired, because a garbled neighbour hides what was meant
-    /// ("htey their going" reads clearly only as "they their going"). Only the real-word swaps are written
+    /// Opt+1, before the polish: fixes mixed-up real words in the selection. Only the real-word swaps are written
     /// back here; the non-word repairs stay with the polish, as before.
     static func typedPrePass(_ text: String, nonWords: (String) -> String) -> String {
         guard RealWordFixer.isEnabled, RealWordFixer.shared.isAvailable else {

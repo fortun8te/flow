@@ -3,9 +3,8 @@ import CoreAudio
 import AVFoundation
 import Accelerate
 
-/// Silent-start failover: when the selected microphone is near-silent for the first 300 ms of a recording,
-/// another connected microphone that shows signal takes over for the rest of the recording, and is remembered.
-/// Found 22 Nov 2026: 11 of 43 recorded runs ended empty, with a built-in capture peak near 0.003.
+/// Silent-start failover: when the selected microphone is near-silent for the first 300 ms of a recording, another
+/// connected microphone that shows signal takes over for the rest of the recording, and is remembered.
 enum MicrophoneFailover {
     /// Audio after the first buffer that decides whether the selected microphone is silent.
     static let probeSeconds: TimeInterval = 0.3

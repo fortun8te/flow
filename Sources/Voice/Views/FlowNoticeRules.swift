@@ -30,7 +30,7 @@ enum FlowNoticeRules {
               eligible("debounce", minInterval: 12 * 3600, defaults: defaults, now: now) else { return nil }
         markShown("debounce", defaults: defaults, now: now)
         return FlowPillNotice(kind: .general, message: "Hold down \(shortcut) while speaking, release to see text.",
-                              title: "Don't tap. Hold down \(shortcut).", status: .alert, timeout: 6)
+                              title: "Hold \(shortcut) while you speak", status: .alert, timeout: 6)
     }
 
     /// Wispr `SuggestPOPO`: after holding the shortcut for a minute or more. Info with a Tip
@@ -53,10 +53,9 @@ enum FlowNoticeRules {
     static func cancelledDetailed(defaults: UserDefaults = .standard, now: Date = Date()) -> FlowPillNotice? {
         guard eligible("cancelledDetailed", maxTimes: 3, minInterval: 24 * 3600, defaults: defaults, now: now) else { return nil }
         markShown("cancelledDetailed", defaults: defaults, now: now)
-        return FlowPillNotice(kind: .cancelled, message: "We noticed you cancelled your transcription",
-                              title: "You can recover your cancelled transcript", status: .alert, timeout: 8)
+        return FlowPillNotice(kind: .cancelled, message: "You can still get it back.",
+                              title: "Transcript cancelled", status: .alert, timeout: 8)
     }
 
-    /// "Don't show again" on Wispr's ProcessingDelayNotification.
     static let processingDelayOffKey = "flow.processingDelayNoticeOff"
 }

@@ -1,9 +1,8 @@
 import Foundation
 
-/// Whisper large-v3-turbo kept loaded only while he is dictating (28 Nov 2026). The second opinion
-/// (`ShortClipSecondOpinion`, `LocalDictationRecovery.confirmsSpeech`) needs an answer within ~1 s; a cold
-/// whisper-cli spends most of its ~1.5 s reloading the 574 MB model. The server starts when a dictation starts,
-/// answers in ~1 s, and stops 10 minutes after the last use (same window as the mic pre-roll), so it holds
+/// The second opinion (`ShortClipSecondOpinion`, `LocalDictationRecovery.confirmsSpeech`) needs an answer within ~1
+/// s; a cold whisper-cli spends most of its ~1.5 s reloading the 574 MB model. The server starts when a dictation
+/// starts, answers in ~1 s, and stops 10 minutes after the last use (same window as the mic pre-roll), so it holds
 /// ~0.8 GB only during active use. It runs under a shell watchdog that ends it if Flow dies.
 final class WhisperWarmServer: @unchecked Sendable {
     static let shared = WhisperWarmServer()
@@ -47,7 +46,6 @@ final class WhisperWarmServer: @unchecked Sendable {
 
     /// Called when a dictation starts. Cheap when already running.
     func prewarm() {
-        // 7 Dec 2026: also in Low Power Mode ("yo" -> "Yeah" on battery)
         guard ShortClipSecondOpinion.enabled else { return }
         lock.lock(); defer { lock.unlock() }
         lastUse = Date()

@@ -247,9 +247,6 @@ final class LLMPolisher {
         }
         var result = text
 
-        // 1. Repeated word stutters: "I I want" → "I want", "the the cat" → "the cat"
-        //    Only in aggressive mode — the cloud model handles stutters fine and
-        //    seeing them gives it stronger signal that a restart happened.
         if mode == .aggressive {
             result = result.replacingOccurrences(
                 of: #"\b(\w+)\s+\1\b"#,
@@ -300,9 +297,6 @@ final class LLMPolisher {
             }
         }
 
-        // 3. Sentence-boundary fillers: "you know", "i mean", "sort of", "kind of"
-        //    Only strip when at start of sentence or after comma — preserves "I mean it"
-        //
         //    Skipped entirely in `.minimal` mode — "i mean" is a real restart
         //    cue, "sort of" and "kind of" carry hedging meaning, and "you know"
         //    can mark a discourse transition. The cloud model decides what to
@@ -346,8 +340,8 @@ final class LLMPolisher {
 
         // Check 4: No common homophone slip-ups
         let homophoneErrors = [
-            #"\byour\s+(welcome|right|wrong|here|there)\b"#,  // "your welcome" → "you're welcome"
-            #"\bits\s+(a|an|the|been|going|working)\b"#,      // "its working" → "it's working"
+            #"\byour\s+(welcome|right|wrong|here|there)\b"#,
+            #"\bits\s+(a|an|the|been|going|working)\b"#,
             #"\btheir\s+(is|are|was|were)\b"#,                // "their are" → "there are"
             #"\bthey're\s+(car|house|dog|book|stuff)\b"#,    // possessive should be "their"
             #"\btoo\s+\d"#,                                    // "too 3" → "to 3" (or "two")

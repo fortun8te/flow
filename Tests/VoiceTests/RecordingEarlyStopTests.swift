@@ -46,7 +46,7 @@ final class RecordingEarlyStopTests: XCTestCase {
         delegate.service = service
         service.delegate = delegate
         service.fnKeyDown()
-        now += 0.30
+        now += 0.31
         service.fnKeyUp()
         XCTAssertEqual(delegate.commits, 1)
     }

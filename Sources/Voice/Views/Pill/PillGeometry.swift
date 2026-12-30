@@ -88,12 +88,10 @@ enum PillDockEdge: String, CaseIterable {
     }
 }
 
-// MARK: - The top edge and hiding at rest (27 Nov 2026)
-//
-// A top dock hangs from the menu bar: the panel's top edge is the menu bar's bottom edge, so nothing the
-// pill draws ever covers the menu bar, and anything that slides past that edge goes out of sight as if
-// behind the menu bar (into the camera notch on a MacBook). The resting sliver hangs from that edge as a
-// small tab; working faces sit `PillTopDock.gap` below it.
+// A top dock hangs from the menu bar: the panel's top edge is the menu bar's bottom edge, so nothing the pill draws
+// ever covers the menu bar, and anything that slides past that edge goes out of sight as if behind the menu bar (into
+// the camera notch on a MacBook). The resting sliver hangs from that edge as a small tab; working faces sit
+// `PillTopDock.gap` below it.
 
 enum PillTopDock {
     /// Space between the menu bar (or the notch) and a working pill.
@@ -103,10 +101,9 @@ enum PillTopDock {
     /// The resting tab under a camera notch (what shows below the notch's edge).
     static let notchTab = CGSize(width: 44, height: 6)
 
-    /// The hardware notch's bottom corner radius: 26% of its height (10 pt on a 38 pt notch), as PURE's
-    /// Vantro island draws it, so the two read as one family.
     static func notchRadius(height: CGFloat) -> CGFloat { max(6, (height * 0.26).rounded()) }
     static let defaultNotchRadius: CGFloat = 10
+    static let defaultNotchWidth: CGFloat = 185
 
     /// The camera notch of a screen, in screen coordinates, from the areas left and right of it.
     /// The areas may come in the screen's own space or in global space; the left one always starts at the
@@ -129,6 +126,11 @@ final class PillPlacement {
     var underNotch = false
     /// The notch's bottom corner radius, which the pill's corners match under it (PURE's island uses the same).
     var notchRadius: CGFloat = PillTopDock.defaultNotchRadius
+    /// The notch's width, which a working pill under it matches.
+    var notchWidth: CGFloat = PillTopDock.defaultNotchWidth
+    /// The place the panel is at now. The panel sets it in the same step as its own frame, so the pill never
+    /// draws one place's layout at another. Nil (previews): the stored place.
+    var dock: PillDockEdge?
 }
 
 /// Hiding the idle pill. After `delay` at rest (no hover, notice, meeting, error, drag or hidden hour) the
@@ -190,45 +192,205 @@ struct PillSlotFrame: Equatable {
     var presence: CGFloat
 }
 
-/// Every slot's frame plus the blend radius, as one animatable vector, so the whole shape
-/// springs as one.
+/// A drawer under a camera notch: how wide the notch is and how far the panel reaches up into it, so the
+/// notch's rounded bottom corners are filled and the two read as one black shape.
+struct PillDrawer: Equatable {
+    var width: CGFloat
+    var reach: CGFloat
+}
+
+/// Everything about the shape at one moment as one vector, so all of it moves on the same spring.
+///
+/// Lanes 0-23 are the four slots (x, y, width, height, radius, presence). The rest are named in `Lane`.
 struct PillGeometry: VectorArithmetic, Equatable {
     static let lanes = 6
-    var values: SIMD32<Double>
+    private enum Lane {
+        static let centreX = 24, centresX = 25, centreY = 26, centresY = 27
+        static let hiddenTop = 30, blend = 31
+        /// The sign's and the wave's middle, measured from the body's top left corner.
+        static let signX = 32, signY = 33, waveX = 34, waveY = 35
+        /// 1 while the body is a capsule: its ends stay true half circles at every size on the way.
+        static let capsule = 36
+        /// 1 at rest: the resting fill, edge and missing shadow blend in with the shape.
+        static let rest = 37
+        static let drawerWidth = 38, drawerReach = 39
+    }
+    var values: SIMD64<Double>
 
-    init(values: SIMD32<Double> = .zero) { self.values = values }
+    init(values: SIMD64<Double> = .zero) { self.values = values }
 
-    init(slots: [PillSlotFrame], blend: CGFloat, hiddenTop: CGFloat = 0) {
-        var v = SIMD32<Double>.zero
+    /// `centre`: the x the whole visible cluster (body plus side buttons) stays centred on. Nil for side and
+    /// corner docks, whose outer edge is pinned instead. `centreY` does the same for a side dock's column.
+    init(slots: [PillSlotFrame], blend: CGFloat, hiddenTop: CGFloat = 0, centre: CGFloat? = nil, centreY: CGFloat? = nil,
+         sign: CGPoint = .zero, wave: CGPoint = .zero, capsule: Bool = false, rest: Bool = false, drawer: PillDrawer? = nil) {
+        var v = SIMD64<Double>.zero
         for (i, s) in slots.prefix(PillSlot.allCases.count).enumerated() {
             let o = i * Self.lanes
             v[o] = s.rect.minX; v[o + 1] = s.rect.minY; v[o + 2] = s.rect.width; v[o + 3] = s.rect.height
             v[o + 4] = s.radius; v[o + 5] = s.presence
         }
-        v[30] = hiddenTop
-        v[31] = blend
+        if let centre { v[Lane.centreX] = centre; v[Lane.centresX] = 1 }
+        if let centreY { v[Lane.centreY] = centreY; v[Lane.centresY] = 1 }
+        v[Lane.hiddenTop] = hiddenTop
+        v[Lane.blend] = blend
+        v[Lane.signX] = sign.x; v[Lane.signY] = sign.y; v[Lane.waveX] = wave.x; v[Lane.waveY] = wave.y
+        v[Lane.capsule] = capsule ? 1 : 0
+        v[Lane.rest] = rest ? 1 : 0
+        if let drawer { v[Lane.drawerWidth] = drawer.width; v[Lane.drawerReach] = drawer.reach }
         values = v
     }
 
-    /// How far the body's shape reaches up past its visible top (under a notch: its top corners go behind
-    /// the window edge, so it shows a flat top flush with the notch). Content and hit testing use the
-    /// visible rect; only the shader draws the taller shape.
-    var hiddenTop: CGFloat { max(0, values[30]) }
-
-    func slot(_ slot: PillSlot) -> PillSlotFrame {
-        let o = slot.rawValue * Self.lanes
-        return PillSlotFrame(rect: CGRect(x: values[o], y: values[o + 1], width: max(0, values[o + 2]), height: max(0, values[o + 3])),
-                             radius: max(0, values[o + 4]), presence: min(1, max(0, values[o + 5])))
+    /// How far the body's shape reaches up past its visible top (under a notch, so its top is flat and flush).
+    /// Content and hit testing use the visible rect; only the shader draws the taller shape.
+    var hiddenTop: CGFloat { max(0, values[Lane.hiddenTop]) }
+    /// 0 while working, 1 at rest.
+    var rest: Double { min(1, max(0, values[Lane.rest])) }
+    var blend: CGFloat { max(0, values[Lane.blend]) }
+    var drawer: PillDrawer? {
+        values[Lane.drawerWidth] > 0.5 ? PillDrawer(width: values[Lane.drawerWidth], reach: values[Lane.drawerReach]) : nil
     }
 
-    var blend: CGFloat { max(0, values[31]) }
+    /// Where the sign and the wave are centred, in panel points.
+    var sign: CGPoint { inBody(values[Lane.signX], values[Lane.signY]) }
+    var wave: CGPoint { inBody(values[Lane.waveX], values[Lane.waveY]) }
+    private func inBody(_ x: Double, _ y: Double) -> CGPoint {
+        let body = slot(.body).rect
+        return CGPoint(x: body.minX + x, y: body.minY + y)
+    }
 
-    /// The floats the shader reads: 6 per slot (the body taller by `hiddenTop`, upward).
+    /// Every piece where it is drawn. The shift follows what is drawn, so it holds at every moment of a spring.
+    func slot(_ slot: PillSlot) -> PillSlotFrame {
+        var frame = rawSlot(slot)
+        if slot != .tip {
+            let shift = centring
+            frame.rect.origin.x += shift.width
+            frame.rect.origin.y += shift.height
+        }
+        return frame
+    }
+
+    private var centring: CGSize {
+        guard values[Lane.centresX] > 0 || values[Lane.centresY] > 0 else { return .zero }
+        let buds = drawnBuds()
+        let area = [buds.lead.frame, buds.trail.frame].reduce(rawSlot(.body).rect) { $1.rect.width > 0 ? $0.union($1.rect) : $0 }
+        return CGSize(width: values[Lane.centresX] > 0 ? (values[Lane.centreX] - area.midX) * min(1, values[Lane.centresX]) : 0,
+                      height: values[Lane.centresY] > 0 ? (values[Lane.centreY] - area.midY) * min(1, values[Lane.centresY]) : 0)
+    }
+
+    private func rawSlot(_ slot: PillSlot) -> PillSlotFrame {
+        let o = slot.rawValue * Self.lanes
+        let size = CGSize(width: max(0, values[o + 2]), height: max(0, values[o + 3]))
+        // Between two capsules the ends stay half circles of the size of this moment, also while a standing
+        // capsule becomes a lying one. The plain radius lane would be a square block halfway.
+        let round = slot == .body && values[Lane.capsule] > 0.999
+        return PillSlotFrame(rect: CGRect(origin: CGPoint(x: values[o], y: values[o + 1]), size: size),
+                             radius: round ? min(size.width, size.height) / 2 : max(0, values[o + 4]),
+                             presence: min(1, max(0, values[o + 5])))
+    }
+
+    /// The floats the shader reads: 6 per slot. The body is taller by `hiddenTop`, upward. A side button's last
+    /// float says how much it may melt: 1 on its own, 0 once it is part of the pill, so a pill that takes its
+    /// buttons in is simply a longer pill with straight sides. The tip is a plate of its own (`tipValues`).
     var shaderValues: [Float] {
-        var floats = (0..<(PillSlot.allCases.count * Self.lanes)).map { Float(values[$0]) }
-        let extra = Float(hiddenTop)
+        var floats = [Float](repeating: 0, count: PillSlot.allCases.count * Self.lanes)
+        func put(_ frame: PillSlotFrame, _ slot: PillSlot, shift: CGSize, last: CGFloat) {
+            let o = slot.rawValue * Self.lanes
+            floats[o] = Float(frame.rect.minX + shift.width); floats[o + 1] = Float(frame.rect.minY + shift.height)
+            floats[o + 2] = Float(frame.rect.width); floats[o + 3] = Float(frame.rect.height)
+            floats[o + 4] = Float(frame.radius); floats[o + 5] = Float(last)
+        }
+        let shift = centring, buds = drawnBuds()
+        var whole = rawSlot(.body)
+        whole.rect = Self.whole(whole, buds).rect
+        put(whole, .body, shift: shift, last: 1)
+        for (slot, bud) in [(PillSlot.lead, buds.lead), (.trail, buds.trail)] where bud.loose > Self.taken {
+            put(bud.frame, slot, shift: shift, last: bud.frame.presence <= 0.002 ? 0 : 0.01 + 0.99 * bud.loose)
+        }
+        // Under a notch the shader draws the part above the visible top itself (`dockValues`).
+        let extra = drawer == nil ? Float(hiddenTop) : 0
         if extra > 0 { floats[1] -= extra; floats[3] += extra }
         return floats
+    }
+
+    /// The body together with the buttons it has fully taken in, in panel points: one longer pill. The progress light
+    /// runs through all of it. `loose` is how far the loosest visible button still is from that.
+    var pill: (rect: CGRect, loose: CGFloat) {
+        let shift = centring, whole = Self.whole(rawSlot(.body), drawnBuds())
+        return (whole.rect.offsetBy(dx: shift.width, dy: shift.height), whole.loose)
+    }
+
+    /// Below this a button is part of the body: same height, same round end, no waist.
+    private static let taken: CGFloat = 0.01
+
+    private static func whole(_ body: PillSlotFrame, _ buds: (lead: (frame: PillSlotFrame, loose: CGFloat), trail: (frame: PillSlotFrame, loose: CGFloat)))
+        -> (rect: CGRect, loose: CGFloat) {
+        var rect = body.rect, loose: CGFloat = 0
+        for bud in [buds.lead, buds.trail] where bud.frame.rect.width > 0 {
+            if bud.loose <= taken { rect = rect.union(bud.frame.rect) } else if bud.frame.presence > 0.002 { loose = max(loose, bud.loose) }
+        }
+        return (rect, loose)
+    }
+
+    /// The tip as the only piece of its own plate.
+    var tipValues: [Float] {
+        let tip = rawSlot(.tip)
+        return [Float(tip.rect.minX), Float(tip.rect.minY), Float(tip.rect.width), Float(tip.rect.height), Float(tip.radius), 1]
+    }
+
+    /// For the shader, under a notch: where the notch ends, its middle, how much of its width the pill takes up, on.
+    var dockValues: (Float, Float, Float, Float) {
+        guard let drawer else { return (0, 0, 0, 0) }
+        let body = slot(.body).rect
+        return (Float(drawer.reach), Float(body.midX), Float(min(body.width, drawer.width)), 1)
+    }
+
+    /// The side buttons as drawn, each with how loose it is (1 on its own, 0 fully taken in). Two on the same side
+    /// form a chain: the far one goes into the near one, the near one into the body.
+    private func drawnBuds() -> (lead: (frame: PillSlotFrame, loose: CGFloat), trail: (frame: PillSlotFrame, loose: CGFloat)) {
+        let body = rawSlot(.body), lead = rawSlot(.lead), trail = rawSlot(.trail)
+        let a = lead.rect.midX - body.rect.midX, b = trail.rect.midX - body.rect.midX
+        guard values[Lane.centresX] <= 0, values[Lane.centresY] <= 0, a * b > 0 else {
+            return (Self.merge(lead, into: body), Self.merge(trail, into: body))
+        }
+        if abs(a) <= abs(b) {
+            let near = Self.merge(lead, into: body)
+            return (near, Self.merge(trail, into: near.frame))
+        }
+        let near = Self.merge(trail, into: body)
+        return (Self.merge(lead, into: near.frame), near)
+    }
+
+    /// How a side button is drawn where it touches the body. It takes the body's own height and roundness as it goes
+    /// in and runs on underneath it, so the pill only gets shorter or longer. Beside a tall card it slips inside.
+    func merged(_ bud: PillSlotFrame) -> PillSlotFrame { Self.merge(bud, into: slot(.body)).frame }
+
+    private static func merge(_ bud: PillSlotFrame, into body: PillSlotFrame) -> (frame: PillSlotFrame, loose: CGFloat) {
+        guard bud.rect.width > 0, bud.rect.height > 0, body.rect.width > 0 else { return (bud, 1) }
+        // Above or below the body: the same thing with the axes swapped.
+        if abs(bud.rect.midY - body.rect.midY) > abs(bud.rect.midX - body.rect.midX) + 0.01 {
+            let turned = merge(bud.turned, into: body.turned)
+            return (turned.frame.turned, turned.loose)
+        }
+        let left = bud.rect.midX < body.rect.midX
+        let apart = left ? body.rect.minX - bud.rect.maxX : bud.rect.minX - body.rect.maxX
+        let depth = min(1, max(0, (3 - apart) / 8))
+        guard depth > 0 else { return (bud, 1) }
+        let t = depth * depth * (3 - 2 * depth)
+        var out = bud
+        if body.rect.height > bud.rect.height * 1.9 {
+            let past = left ? max(0, body.rect.minX - bud.rect.minX) : max(0, bud.rect.maxX - body.rect.maxX)
+            out.rect.origin.x += (left ? past : -past) * t
+            return (out, 1 - t)
+        }
+        let height = bud.rect.height + (body.rect.height - bud.rect.height) * t
+        // The outer edge stays where the spring put it. The rest runs on inward under the body, by a full
+        // thickness once it is in, so no waist is left between two round ends.
+        let under = min(body.rect.height, body.rect.width / 2) * t
+        let width = max(bud.rect.width, height) + under
+        out.rect = CGRect(x: left ? bud.rect.minX : bud.rect.maxX - width,
+                          y: bud.rect.midY + (body.rect.midY - bud.rect.midY) * t - height / 2, width: width, height: height)
+        out.radius = min(height / 2, bud.radius + (max(body.radius, height / 2) - bud.radius) * t)
+        return (out, 1 - t)
     }
 
     static var zero: PillGeometry { PillGeometry() }
@@ -236,6 +398,34 @@ struct PillGeometry: VectorArithmetic, Equatable {
     static func - (a: PillGeometry, b: PillGeometry) -> PillGeometry { PillGeometry(values: a.values - b.values) }
     mutating func scale(by rhs: Double) { values *= rhs }
     var magnitudeSquared: Double { (values * values).sum() }
+
+    /// The sign stays at the same distance from the leading end as in `other`.
+    mutating func keepSign(of other: PillGeometry) { values[Lane.signX] = other.values[Lane.signX] }
+
+    /// The sign put at `other`'s distance from the leading end at once. `standing`: this pill stood along a side
+    /// edge, so its height across says nothing either.
+    mutating func placeSign(as other: PillGeometry, standing: Bool) {
+        values[Lane.signX] = other.values[Lane.signX]
+        if standing { values[Lane.signY] = other.values[Lane.signY] }
+    }
+    mutating func stopSign() { values[Lane.signX] = 0; values[Lane.signY] = 0 }
+
+    /// The tip's place and size taken from `other`, with its own presence: a tip appears where it belongs and
+    /// leaves from where it is, it never flies there.
+    func tipFrame(from other: PillGeometry, dy: CGFloat = 0, dx: CGFloat = 0) -> PillGeometry {
+        var copy = self
+        let o = PillSlot.tip.rawValue * Self.lanes
+        for lane in o..<(o + 5) { copy.values[lane] = other.values[lane] }
+        copy.values[o] += dx
+        copy.values[o + 1] += dy
+        return copy
+    }
+}
+
+extension PillSlotFrame {
+    fileprivate var turned: PillSlotFrame {
+        PillSlotFrame(rect: CGRect(x: rect.minY, y: rect.minX, width: rect.height, height: rect.width), radius: radius, presence: presence)
+    }
 }
 
 // MARK: - Layout
@@ -264,59 +454,83 @@ enum PillLayoutEngine {
         var slots = [PillSlotFrame](repeating: PillSlotFrame(rect: .zero, radius: 0, presence: 0), count: PillSlot.allCases.count)
         slots[PillSlot.body.rawValue] = PillSlotFrame(rect: body, radius: look.radius, presence: 1)
 
-        // Side buds: both ways from a centred dock, inward from a side or corner.
-        let budSizes = (lead: look.lead.map { $0.size(m) }, trail: look.trail.map { $0.size(m) })
-        func budRect(_ size: CGSize, along offset: CGFloat, leading: Bool) -> CGRect {
-            let y = body.midY - size.height / 2
-            if dock.inward == 0 {
-                return leading ? CGRect(x: body.minX - gap - size.width, y: y, width: size.width, height: size.height)
-                               : CGRect(x: body.maxX + gap, y: y, width: size.width, height: size.height)
-            }
-            if dock.inward > 0 { return CGRect(x: body.maxX + gap + offset, y: y, width: size.width, height: size.height) }
-            return CGRect(x: body.minX - gap - offset - size.width, y: y, width: size.width, height: size.height)
-        }
-        let leadSize = budSizes.lead ?? CGSize(width: m.thickness, height: m.thickness)
-        let trailSize = budSizes.trail ?? CGSize(width: m.thickness, height: m.thickness)
+        // The buttons beside the body: both ways from a centred dock, one above and one below at a side, both
+        // inward from a corner, and inside the two ends of a drawer under the notch.
+        let plain = CGSize(width: m.thickness, height: m.thickness)
+        func turned(_ size: CGSize) -> CGSize { look.vertical ? CGSize(width: size.height, height: size.width) : size }
+        let leadSize = turned(look.lead?.size(m) ?? plain), trailSize = turned(look.trail?.size(m) ?? plain)
         let leadRect: CGRect, trailRect: CGRect
-        if dock.inward > 0 {
-            leadRect = budRect(leadSize, along: 0, leading: false)
-            trailRect = budRect(trailSize, along: (budSizes.lead == nil ? 0 : leadSize.width + gap), leading: false)
-        } else if dock.inward < 0 {
-            trailRect = budRect(trailSize, along: 0, leading: true)
-            leadRect = budRect(leadSize, along: (budSizes.trail == nil ? 0 : trailSize.width + gap), leading: true)
+        if look.drawer != nil {
+            leadRect = CGRect(x: body.minX, y: body.midY - leadSize.height / 2, width: leadSize.width, height: leadSize.height).offsetBy(dx: 2, dy: 0)
+            trailRect = CGRect(x: body.maxX - trailSize.width, y: body.midY - trailSize.height / 2,
+                               width: trailSize.width, height: trailSize.height).offsetBy(dx: -2, dy: 0)
+        } else if dock.isSide {
+            leadRect = CGRect(x: body.midX - leadSize.width / 2, y: body.minY - gap - leadSize.height, width: leadSize.width, height: leadSize.height)
+            trailRect = CGRect(x: body.midX - trailSize.width / 2, y: body.maxY + gap, width: trailSize.width, height: trailSize.height)
         } else {
-            leadRect = budRect(leadSize, along: 0, leading: true)
-            trailRect = budRect(trailSize, along: 0, leading: false)
+            func beside(_ size: CGSize, along offset: CGFloat, leading: Bool) -> CGRect {
+                CGRect(x: leading ? body.minX - gap - offset - size.width : body.maxX + gap + offset,
+                       y: body.midY - size.height / 2, width: size.width, height: size.height)
+            }
+            if dock.inward > 0 {
+                leadRect = beside(leadSize, along: 0, leading: false)
+                trailRect = beside(trailSize, along: look.lead == nil ? 0 : leadSize.width + gap, leading: false)
+            } else if dock.inward < 0 {
+                trailRect = beside(trailSize, along: 0, leading: true)
+                leadRect = beside(leadSize, along: look.trail == nil ? 0 : trailSize.width + gap, leading: true)
+            } else {
+                leadRect = beside(leadSize, along: 0, leading: true)
+                trailRect = beside(trailSize, along: 0, leading: false)
+            }
         }
         let corner: CGFloat
         switch skin.surface.corners {
         case .capsule: corner = .greatestFiniteMagnitude
         case .rounded(let r): corner = r
         }
-        slots[PillSlot.lead.rawValue] = budFrame(active: budSizes.lead != nil, out: leadRect, body: body, m: m, corner: corner)
-        slots[PillSlot.trail.rawValue] = budFrame(active: budSizes.trail != nil, out: trailRect, body: body, m: m, corner: corner)
+        slots[PillSlot.lead.rawValue] = budFrame(active: look.lead != nil, out: leadRect, body: body, corner: corner)
+        slots[PillSlot.trail.rawValue] = budFrame(active: look.trail != nil, out: trailRect, body: body, corner: corner)
 
-        // The tip: above (or below, on a top dock), centred or aligned with the body's outer side.
+        // The tip: a small plate toward the open screen, above, below or beside the pill.
         let tipSize = look.tip.map { CGSize(width: skin.type.width($0.label + ($0.key.isEmpty ? "" : " " + $0.key), .tooltip)
+                                                + ($0.mic == nil ? 0 : PillToken.micSignSize.points + PillTipText.micGap)
                                                 + m.tooltipPadding * 2, height: m.tooltipHeight) }
             ?? CGSize(width: m.tooltipHeight * 2, height: m.tooltipHeight)
-        let tipX: CGFloat
-        switch dock.inward {
-        case 0: tipX = body.midX - tipSize.width / 2
-        case 1: tipX = body.minX
-        default: tipX = body.maxX - tipSize.width
+        let tipOrigin: CGPoint
+        if dock.isSide {
+            tipOrigin = CGPoint(x: dock.inward > 0 ? body.maxX + gap : body.minX - gap - tipSize.width, y: body.midY - tipSize.height / 2)
+        } else {
+            let x = dock.inward == 0 ? body.midX - tipSize.width / 2 : dock.inward > 0 ? body.minX : body.maxX - tipSize.width
+            tipOrigin = CGPoint(x: x, y: dock.tipSide < 0 ? body.minY - gap - tipSize.height : body.maxY + gap)
         }
-        let tipY = dock.tipSide < 0 ? body.minY - gap - tipSize.height : body.maxY + gap
-        let tipRect = CGRect(x: tipX, y: tipY, width: tipSize.width, height: tipSize.height)
-        slots[PillSlot.tip.rawValue] = budFrame(active: look.tip != nil, out: tipRect, body: body, m: m, corner: corner)
-        return PillGeometry(slots: slots, blend: look.blend ?? m.blend, hiddenTop: look.hiddenTop)
+        slots[PillSlot.tip.rawValue] = PillSlotFrame(rect: CGRect(origin: tipOrigin, size: tipSize),
+                                                     radius: min(corner, tipSize.height / 2), presence: look.tip == nil ? 0 : 1)
+        func along(_ value: CGFloat) -> CGPoint {
+            look.vertical ? CGPoint(x: body.width / 2, y: value) : CGPoint(x: value, y: body.height / 2)
+        }
+        let capsule = skin.surface.corners == .capsule && !look.face.isCard && look.drawer == nil
+        return PillGeometry(slots: slots, blend: look.blend ?? m.blend, hiddenTop: look.hiddenTop,
+                            centre: dock.inward == 0 ? dockCentre(dock, in: bounds) : nil,
+                            centreY: dock.isSide ? bounds.height / 2 : nil,
+                            sign: along(look.signAt), wave: along(look.waveAt),
+                            capsule: capsule, rest: look.face.isResting, drawer: look.drawer)
+    }
+
+    /// The x a centred dock is pinned to.
+    private static func dockCentre(_ dock: PillDockEdge, in bounds: CGSize) -> CGFloat {
+        dock.pin.x * (bounds.width - 2 * inset) + inset
+    }
+
+    /// Which way a tip slides as it fades: toward the pill.
+    static func tipTravel(_ dock: PillDockEdge) -> CGSize {
+        dock.isSide ? CGSize(width: -5 * dock.inward, height: 0) : CGSize(width: 0, height: -5 * dock.tipSide)
     }
 
     /// A bud fully out, or merged just inside the body edge it buds from.
-    private static func budFrame(active: Bool, out: CGRect, body: CGRect, m: PillSkin.Metrics, corner: CGFloat) -> PillSlotFrame {
+    private static func budFrame(active: Bool, out: CGRect, body: CGRect, corner: CGFloat) -> PillSlotFrame {
         let radius = min(corner, min(out.width, out.height) / 2)
         if active { return PillSlotFrame(rect: out, radius: radius, presence: 1) }
-        let seed = min(body.height, out.height) * 0.5
+        let seed = min(body.height, body.width, out.height, out.width) * 0.5
         let cx = min(max(out.midX, body.minX + seed / 2), body.maxX - seed / 2)
         let cy = min(max(out.midY, body.minY + seed / 2), body.maxY - seed / 2)
         return PillSlotFrame(rect: CGRect(x: cx - seed / 2, y: cy - seed / 2, width: seed, height: seed),

@@ -116,4 +116,5 @@ struct LastPolish {
     /// The field's whole text right after the replacement.
     let expectedFullText: String
     let quick: Bool
+    var prompt = false
 }

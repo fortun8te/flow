@@ -134,29 +134,153 @@ struct PillShimmer: View {
     }
 }
 
-/// Polishing: the title (or "Loading model…") and the spinner. The glow bar under it is drawn by the
-/// body (`PillGlowTrack`, PillShaders.metal); this face only adds the shimmer while a model loads.
-struct PillPolishingFace: View {
-    let title: String
+/// The bars stay on the pill, moved to its front, and one line runs on behind them: the newest words in full white,
+/// older ones softer, the oldest fading out at the front instead of being cut. A new word slides the line along;
+/// nothing that is already there blinks or is set again.
+struct PillLivePreviewFace: View {
+    let text: String
     let size: CGSize
+    @State private var line: PillLiveLine
+    /// How far the line still has to slide, and how far the newest words have come in.
+    @State private var push: CGFloat = 0
+    @State private var arrival = 1.0
     @Environment(\.pillSkin) private var skin
-    @Environment(\.pillPolish) private var polish
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(text: String, size: CGSize) {
+        self.text = text
+        self.size = size
+        _line = State(initialValue: PillLiveLine(text))
+    }
 
     var body: some View {
-        ZStack {
-            if polish.loadingModel {
-                PillShimmer(width: size.width)
+        let own = PillLiveWords.width(text, skin: skin, atMost: size.width)
+        let room = PillLiveWords.room(own, skin: skin)
+        let over = overflow(line, room)
+        let fade = PillToken.liveFade.points
+        PillLiveText(line: line, push: push, arrival: arrival, font: skin.type.font(.label), ink: skin.palette.ink,
+                     older: PillToken.liveOlder.now)
+            .frame(width: room, height: size.height, alignment: over > 0 ? .trailing : .leading)
+            .padding(.trailing, PillToken.liveEnd.points)
+            .mask(alignment: .leading) {
+                HStack(spacing: 0) {
+                    LinearGradient(colors: [.black.opacity(over > 0 ? 0 : 1), .black], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: min(fade, room))
+                    Color.black
+                }
             }
-            HStack(spacing: PillWispr.polishingGap) {
-                Text(title).font(skin.type.font(.button)).foregroundStyle(skin.palette.ink).lineLimit(1)
-                PillSpokeSpinner()
-            }
-            .padding(.horizontal, skin.metrics.statusPadding)
+            .offset(x: (size.width - own) / 2 + PillLiveWords.wordsStart(skin))
+            .frame(width: size.width, height: size.height, alignment: .leading)
+            .onChange(of: text) { _, next in take(next, room: room) }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(text)
+    }
+
+    private func overflow(_ line: PillLiveLine, _ room: CGFloat) -> CGFloat {
+        max(0, skin.type.width(line.shown, .label) - room)
+    }
+
+    private func take(_ text: String, room: CGFloat) {
+        let next = line.taking(text)
+        guard next != line else { return }
+        // Where the line stood compared to where it now belongs, so it starts from the place it had.
+        let was = overflow(line, room), now = overflow(next, room)
+        let step = was > 0 ? next.slide(from: line) { skin.type.width($0, .label) } : now
+        let start = now > 0 ? min(room, max(-room, push + step)) : 0
+        var still = Transaction()
+        still.disablesAnimations = true
+        withTransaction(still) {
+            line = next
+            push = reduceMotion ? 0 : start
+            arrival = reduceMotion ? 1 : 0
         }
-        .frame(width: size.width, height: size.height)
+        guard !reduceMotion else { return }
+        withAnimation(.timingCurve(0.2, 0.7, 0.2, 1, duration: PillToken.liveSlide.now)) { push = 0; arrival = 1 }
     }
 }
 
+/// The line as three stretches: what was read already, what was new a moment ago, and what is new now.
+struct PillLiveLine: Equatable {
+    /// Everything so far, as it was given.
+    var text: String
+    /// How many characters of `text` were there before, and before that.
+    var settled: Int
+    var recent: Int
+    /// How many characters are the same as in the line before it.
+    var common: Int
+
+    init(_ text: String) {
+        self.text = text
+        // Nothing came before: the last few words count as the new ones.
+        let words = text.split(separator: " ", omittingEmptySubsequences: true)
+        settled = words.count > 4 ? text.count - words.suffix(3).joined(separator: " ").count : 0
+        recent = settled
+        common = 0
+    }
+
+    private init(text: String, settled: Int, recent: Int, common: Int) {
+        self.text = text; self.settled = settled; self.recent = recent; self.common = common
+    }
+
+    /// Only words that were not there yet come in. A word that is heard better is changed where it stands: the
+    /// recogniser corrects a comma or a capital a few times a second, and the line may not blink for that.
+    func taking(_ next: String) -> PillLiveLine {
+        guard next != text else { return self }
+        let old = text.split(separator: " "), new = next.split(separator: " ")
+        let same = zip(old, new).prefix { $0.0 == $0.1 }.count
+        /// Where the first `count` words end.
+        func end(_ count: Int) -> Int { count == 0 ? 0 : next.distance(from: next.startIndex, to: new[min(count, new.count) - 1].endIndex) }
+        guard !new.isEmpty else { return PillLiveLine(text: next, settled: 0, recent: 0, common: 0) }
+        let read = text.prefix(recent).split(separator: " ").count
+        return PillLiveLine(text: next, settled: end(read), recent: end(old.count), common: end(same))
+    }
+
+    var added: String { String(text.dropFirst(recent)) }
+
+    /// How far the words that stay have moved. A change at the end moves all before it; one further back leaves the
+    /// newest words where they are.
+    func slide(from old: PillLiveLine, width: (String) -> CGFloat) -> CGFloat {
+        let changed = old.text.dropFirst(common).split(separator: " ").count
+        return changed > 2 ? width(added) : width(String(text.dropFirst(common))) - width(String(old.text.dropFirst(common)))
+    }
+
+    /// The part that can be on the pill: whole words from the end.
+    var shown: String { PillLivePolishSignal.tail(text) }
+    var parts: (settled: String, recent: String, added: String) {
+        let shown = shown, before = text.count - shown.count
+        let a = max(0, min(shown.count, settled - before)), b = max(a, min(shown.count, recent - before))
+        return (String(shown.prefix(a)), String(shown.dropFirst(a).prefix(b - a)), String(shown.dropFirst(b)))
+    }
+}
+
+/// The line at one moment of its slide.
+private struct PillLiveText: View, Animatable {
+    let line: PillLiveLine
+    var push: CGFloat
+    var arrival: Double
+    let font: Font
+    let ink: Color
+    let older: Double
+
+    var animatableData: AnimatablePair<CGFloat, Double> {
+        get { .init(push, arrival) }
+        set { push = newValue.first; arrival = newValue.second }
+    }
+
+    var body: some View {
+        let parts = line.parts
+        func piece(_ words: String, _ strength: Double) -> AttributedString {
+            var piece = AttributedString(words)
+            piece.foregroundColor = ink.opacity(strength)
+            return piece
+        }
+        return Text(piece(parts.settled, older) + piece(parts.recent, 1 - (1 - older) * arrival) + piece(parts.added, arrival))
+            .font(font)
+            .lineLimit(1)
+            .fixedSize()
+            .offset(x: push)
+    }
+}
 
 // MARK: - The glow bar
 
@@ -402,10 +526,6 @@ private struct PillGlowKey: EnvironmentKey {
     static let defaultValue: PillGlowTrack? = nil
 }
 
-private struct PillGlowFrameKey: EnvironmentKey {
-    static let defaultValue = PillGlowFrame.off
-}
-
 private struct PillGlowFreezeKey: EnvironmentKey {
     static let defaultValue: PillGlowFrame? = nil
 }
@@ -420,11 +540,6 @@ extension EnvironmentValues {
     var pillGlowFreeze: PillGlowFrame? {
         get { self[PillGlowFreezeKey.self] }
         set { self[PillGlowFreezeKey.self] = newValue }
-    }
-    /// The glow's current frame, for the two-tone label over the bar.
-    var pillGlowFrame: PillGlowFrame {
-        get { self[PillGlowFrameKey.self] }
-        set { self[PillGlowFrameKey.self] = newValue }
     }
 }
 
@@ -447,44 +562,7 @@ enum PillGlowGeometry {
     }
 }
 
-/// The label over the glow: light ink over the dark track, near-black ink over the bright bar, so the
-/// words and the spinner always read. The content is built twice with the two inks.
-struct PillGlowInk<Content: View>: View {
-    let size: CGSize
-    @ViewBuilder let content: () -> Content
-    @Environment(\.pillSkin) private var skin
-    @Environment(\.pillGlowFrame) private var frame
-
-    var body: some View {
-        if frame.isOn {
-            let bar = PillGlowGeometry.fillRect(size, fill: frame.fill)
-            ZStack(alignment: .topLeading) {
-                content().environment(\.pillSkin, Self.inked(skin, dark: false))
-                    .mask(alignment: .topLeading) {
-                        Rectangle().fill(Color.white)
-                            .overlay(alignment: .topLeading) {
-                                Rectangle().frame(width: bar.width, height: bar.height).offset(x: bar.minX, y: bar.minY)
-                                    .blendMode(.destinationOut)
-                            }
-                            .compositingGroup()
-                    }
-                content().environment(\.pillSkin, Self.inked(skin, dark: true))
-                    .mask(alignment: .topLeading) {
-                        Rectangle().frame(width: bar.width, height: bar.height).offset(x: bar.minX, y: bar.minY)
-                    }
-            }
-            .frame(width: size.width, height: size.height, alignment: .topLeading)
-        } else {
-            content()
-        }
-    }
-
-    static func inked(_ skin: PillSkin, dark: Bool) -> PillSkin {
-        var s = skin
-        let ink = dark ? Color(white: 0.06) : Color(white: 0.97)
-        s.palette.ink = ink
-        s.palette.inkSecondary = ink.opacity(dark ? 0.7 : 0.6)
-        s.palette.inkFaint = ink.opacity(dark ? 0.45 : 0.36)
-        return s
-    }
+extension PillSkin {
+    /// Words and marks where the bright bar is behind them.
+    static let barInk = Color(white: 0.06)
 }

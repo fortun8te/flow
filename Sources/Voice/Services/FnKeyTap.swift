@@ -2,10 +2,8 @@
 // ============================================================
 // THE PROBLEM
 //
-// `NSEvent.addGlobalMonitorForEvents` is a PASSIVE monitor. It can observe
-// events but cannot consume them. So when the user taps the `fn` key alone,
-// macOS still fires its built-in "Press fn key to: Show Emoji & Symbols /
-// Start Dictation" action. A passive monitor cannot stop that.
+// `NSEvent.addGlobalMonitorForEvents` is a PASSIVE monitor. It can observe events but cannot consume them. A passive
+// monitor cannot stop that.
 //
 // THE FIX
 //
@@ -33,10 +31,7 @@
 //
 // THREADING
 //
-// The C callback runs on whatever run loop the tap source is attached to:
-// `KeyTapThread`, Flow's own key thread (21 Nov 2026; it was the main run loop,
-// which froze the whole keyboard whenever Flow's main thread was busy). The
-// delegate is always called on the main queue (it touches RecordingState / UI).
+// The delegate is always called on the main queue (it touches RecordingState / UI).
 // ============================================================
 
 import Foundation
@@ -52,15 +47,20 @@ protocol FnKeyTapDelegate: AnyObject {
     func fnKeyDown()
     /// fn released. Push-to-talk up.
     func fnKeyUp()
+    /// The same with the moment the key really moved.
+    func fnKeyDown(at eventTime: TimeInterval?)
+    func fnKeyUp(at eventTime: TimeInterval?)
     /// fn + Space pressed together. Hands-free toggle.
     func fnSpacePressed()
     /// Listen-only taps only: another key (not Space) went down while fn was
     /// held, e.g. fn+Delete. Shadow mode uses it to drop a capture Wispr ignores.
     func fnChordKeyPressed()
+    func fnChordKeyPressed(at eventTime: TimeInterval?)
 }
 
 extension FnKeyTapDelegate {
     func fnChordKeyPressed() {}
+    func fnChordKeyPressed(at eventTime: TimeInterval?) { fnChordKeyPressed() }
     func fnKeyDown(at eventTime: TimeInterval?) { fnKeyDown() }
     func fnKeyUp(at eventTime: TimeInterval?) { fnKeyUp() }
 }
@@ -68,13 +68,9 @@ extension FnKeyTapDelegate {
 extension FnKeyTap {
     /// When the key event really happened, in `ProcessInfo.systemUptime` seconds.
     ///
-    /// The delegate runs on the main queue, so a busy main thread (cold audio-engine start, a
-    /// route change) delivers fn up late. Measuring the hold at delivery made a quick double-tap
-    /// look like a 300 ms hold: Flow committed an empty push-to-talk and the second tap was thrown
-    /// away (events.jsonl, 21 Nov 2026 02:10:29 and 14:57:02: hold 280-302 ms right after
-    /// `audio.engine_lifecycle started`). The event's own timestamp is not delayed.
-    /// CGEvent timestamps are documented as nanoseconds since boot but are mach ticks on some
-    /// Macs, so accept whichever reading is a moment in the recent past, else nil.
+    /// The delegate runs on the main queue, so a busy main thread (cold audio-engine start, a route change) delivers
+    /// fn up late. The event's own timestamp is not delayed. CGEvent timestamps are documented as nanoseconds since
+    /// boot but are mach ticks on some Macs, so accept whichever reading is a moment in the recent past, else nil.
     static func eventUptime(rawTimestamp: UInt64, now: TimeInterval = ProcessInfo.processInfo.systemUptime,
                             timebase: (numer: UInt32, denom: UInt32) = machTimebase) -> TimeInterval? {
         guard rawTimestamp > 0 else { return nil }
@@ -96,13 +92,8 @@ extension FnKeyTap {
 
 // MARK: - Key tap thread
 
-/// One background thread with its own run loop for Flow's active keyboard taps (21 Nov 2026).
-///
-/// An active tap (`.defaultTap`) holds every key on the Mac until its callback returns. On the main
-/// run loop that meant any busy moment in Flow (audio engine start, AX reads, the Opt+1 copy wait)
-/// froze typing everywhere, and macOS then switched the tap off (`hotkey.eventtap_dead` 17 times
-/// since 20 Nov in events.jsonl). Users saw their keyboard drop out. Here the
-/// callback only ever waits for its own small decision.
+/// An active tap (`.defaultTap`) holds every key on the Mac until its callback returns. Here the callback only ever
+/// waits for its own small decision.
 final class KeyTapThread: Thread, @unchecked Sendable {
     static let shared: KeyTapThread = {
         let thread = KeyTapThread()
@@ -164,9 +155,22 @@ final class FnKeyTap {
     /// fn keeps working exactly as before.
     let listenOnly: Bool
 
-    init(listenOnly: Bool = false) {
+    init(listenOnly: Bool = false, keyIsDown: @escaping (Int64) -> Bool = {
+        CGEventSource.keyState(.hidSystemState, key: CGKeyCode($0))
+    }) {
         self.listenOnly = listenOnly
+        self.keyIsDown = keyIsDown
     }
+
+    /// Reads the real keyboard, so a key-up this tap never saw cannot leave fn ignored.
+    private let keyIsDown: (Int64) -> Bool
+
+    /// Keys of the user's own fn shortcuts (fn+D for push to talk). They are ours, never somebody else's chord.
+    var ownChordKeys: Set<Int64> {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return ownKeys }
+        set { stateLock.lock(); ownKeys = newValue; stateLock.unlock() }
+    }
+    private var ownKeys: Set<Int64> = []
 
     /// Space virtual key code.
     private static let spaceKeyCode: Int64 = 49
@@ -192,6 +196,27 @@ final class FnKeyTap {
     /// True while fn is physically held (after a clean fn-only flagsChanged on).
     private var fnDown = false
     private var fnSpaceDown = false
+    /// When each key now held went down.
+    private var heldSince: [Int64: TimeInterval] = [:]
+    private var lastCleanPress: TimeInterval = -.infinity
+
+    /// Another key this soon after fn means a shortcut (a screenshot, fn+Delete), never a dictation.
+    static let chordWindow: TimeInterval = 0.8
+    /// A very short press waits this long before it may become a dictation.
+    static let settleWindow: TimeInterval = 0.3
+    /// The pill and the start sound wait this long, so most shortcuts never show anything. Audio is already running.
+    static let quietWindow: TimeInterval = 0.12
+
+    /// A key held at least this long when fn goes down makes the press part of that key's shortcut.
+    static let heldKeyWindow: TimeInterval = 0.25
+    /// Cmd+Shift+3, 4, 5 and 6: the screenshot keys.
+    static let screenshotKeys: Set<Int64> = [20, 21, 23, 22]
+    /// The Globe key's own event, which macOS can send around a quick fn tap. It is fn itself, never a second key.
+    static let globeKey: Int64 = 179
+
+    static func isEarlyChord(at time: TimeInterval, since press: TimeInterval) -> Bool {
+        time >= press && time - press < chordWindow
+    }
 
     // Only an actual Fn release belonging to our press may be swallowed.
     static func consumesFnRelease(keyCode: Int64, fnIsDown: Bool, fnFlag: Bool, otherModifiers: Bool) -> Bool {
@@ -240,6 +265,7 @@ final class FnKeyTap {
         self.eventTap = tap
         self.box = box
         fnDown = latch.down; fnSpaceDown = false
+        heldSince = [:]; lastCleanPress = -.infinity
         stateLock.unlock()
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         self.runLoopSource = source
@@ -275,6 +301,8 @@ final class FnKeyTap {
         self.box = nil
         fnDown = false
         fnSpaceDown = false
+        heldSince = [:]
+        lastCleanPress = -.infinity
         stateLock.unlock()
         if let tap {
             CGEvent.tapEnable(tap: tap, enable: false)
@@ -323,7 +351,13 @@ final class FnKeyTap {
         return listenOnly ? Unmanaged.passUnretained(event) : decision
     }
 
-    private func route(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+    private func otherKeyHeld(at time: TimeInterval) -> Bool {
+        heldSince = heldSince.filter { keyIsDown($0.key) }
+        return heldSince.contains { time - $0.value >= Self.heldKeyWindow }
+    }
+
+    /// Internal for tests, which hand it events that were never posted.
+    func route(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
 
         // Re-enable the tap if the system disabled it (slow callback or user input).
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
@@ -332,17 +366,12 @@ final class FnKeyTap {
                 CGEvent.tapEnable(tap: tap, enable: true)
                 print("[VOICE-HK] CGEventTap re-enabled after \(type == .tapDisabledByTimeout ? "timeout" : "user input")")
             }
-            // RECOVERY: a tap-disable is the OS pausing the tap (slow callback
-            // under load) — NOT the user lifting fn. Earlier we blindly
-            // synthesized fnKeyUp here, which fired mid-HOLD and silently
-            // discarded push-to-talk recordings (the "hold doesn't work, only
-            // double-tap" bug). Instead, reconcile against the ACTUAL physical
-            // fn state: only commit a release if fn is genuinely no longer held
-            // (its real key-up was dropped while the tap was paused). If fn is
-            // still physically down, keep the recording alive — the real fn-up
-            // flagsChanged will arrive now that the tap is re-enabled and drive
-            // the commit. A genuinely-stuck recording is still bounded by the
-            // max-duration watchdog, so we lose no safety.
+            // RECOVERY: a tap-disable is the OS pausing the tap (slow callback under load) — NOT the user lifting fn.
+            // Instead, reconcile against the ACTUAL physical fn state: only commit a release if fn is genuinely no
+            // longer held (its real key-up was dropped while the tap was paused). If fn is still physically down,
+            // keep the recording alive — the real fn-up flagsChanged will arrive now that the tap is re-enabled and
+            // drive the commit. A genuinely-stuck recording is still bounded by the max-duration watchdog, so we lose
+            // no safety.
             if fnDown {
                 let fnStillHeld = CGEventSource.flagsState(.combinedSessionState)
                     .contains(.maskSecondaryFn)
@@ -366,6 +395,31 @@ final class FnKeyTap {
         ]
         let hasOtherModifier = !flags.intersection(otherModifiers).isEmpty
 
+        let key = event.getIntegerValueField(.keyboardEventKeycode)
+        let at = Self.eventUptime(rawTimestamp: event.timestamp) ?? ProcessInfo.processInfo.systemUptime
+        let unmodifiedSpace = key == Self.spaceKeyCode && fnDown && fnBit && !hasOtherModifier
+        if !listenOnly {
+            let modifierChord = type == .flagsChanged && key != 63
+                && !flags.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty
+            if (modifierChord || (type == .keyDown && !unmodifiedSpace && key != Self.globeKey && !ownKeys.contains(key))),
+               Self.isEarlyChord(at: at, since: lastCleanPress) {
+                lastCleanPress = -.infinity
+                // The kind only, never which letter.
+                let kind = modifierChord ? "modifier" : Self.screenshotKeys.contains(key) ? "screenshot" : "key"
+                dispatchMain { [weak self] in
+                    Telemetry.log("hotkey.chord_key", properties: ["kind": kind])
+                    self?.delegate?.fnChordKeyPressed(at: at)
+                }
+            }
+        }
+        if type == .keyDown, key != Self.globeKey, heldSince[key] == nil { heldSince[key] = at }
+        if type == .keyUp { heldSince[key] = nil }
+        // A screenshot taken with fn still down, whichever came first, must look like the plain shortcut to the system.
+        if type == .keyDown, !listenOnly, fnBit, Self.screenshotKeys.contains(key),
+           flags.contains(.maskCommand), flags.contains(.maskShift) {
+            event.flags = flags.subtracting(.maskSecondaryFn)
+        }
+
         switch type {
 
         case .flagsChanged:
@@ -373,10 +427,10 @@ final class FnKeyTap {
             // (fn bit set, no other modifiers) is the emoji-trigger event we
             // must consume.
             let isFnEvent = event.getIntegerValueField(.keyboardEventKeycode) == 63
-            if isFnEvent && fnBit && !hasOtherModifier {
+            if isFnEvent && fnBit && !hasOtherModifier && (listenOnly || fnDown || !otherKeyHeld(at: at)) {
                 if !fnDown {
                     fnDown = true
-                    let at = Self.eventUptime(rawTimestamp: event.timestamp)
+                    lastCleanPress = at
                     dispatchMain { [weak self] in self?.delegate?.fnKeyDown(at: at) }
                 }
                 // Swallow — this is the exact event macOS would turn into the
@@ -413,11 +467,10 @@ final class FnKeyTap {
             return Unmanaged.passUnretained(event)
 
         case .keyDown:
-            if listenOnly, fnDown, event.getIntegerValueField(.keyboardEventKeycode) != Self.spaceKeyCode {
+            if listenOnly, fnDown, key != Self.spaceKeyCode, key != Self.globeKey {
                 dispatchMain { [weak self] in self?.delegate?.fnChordKeyPressed() }
             }
-            if Self.consumesKeyDown(keyCode: event.getIntegerValueField(.keyboardEventKeycode), fnDown: fnDown,
-                                    fnBit: fnBit, hasOtherModifier: hasOtherModifier) {
+            if unmodifiedSpace && (listenOnly || lastCleanPress.isFinite) {
                 if !fnSpaceDown {
                     fnSpaceDown = true
                     dispatchMain { [weak self] in self?.delegate?.fnSpacePressed() }

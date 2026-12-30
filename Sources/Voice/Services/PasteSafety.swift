@@ -1,7 +1,5 @@
 import Foundation
 
-/// "Safe to paste" score for a cleanup model's output, next to the content guard.
-///
 /// The guard keeps its hard, literal checks (links, numbers, names, negations, language, empty) and its
 /// coverage rule (every sentence keeps half its content words). This adds a small logistic score over the
 /// guard's own measurements: how much content each sentence kept, how much the output dropped or added,
@@ -58,11 +56,9 @@ enum PasteSafety {
         return f
     }
 
-    // Logistic weights (raw features, intercept separate), fitted 21 Nov 2026 on 2,757 dev outputs that pass
-    // the literal checks (labels against Wispr's references, scorer next-t5-v3/work/score_v3.py).
-    // Held-out test (764 outputs): AUC 0.69, and at the threshold that keeps wrong accepts at or below the
-    // old rule's it accepts exactly what the old rule accepts. So the score is reported, and the old rule
-    // still decides: the score is not good enough to overrule it.
+    // Held-out test (764 outputs): AUC 0.69, and at the threshold that keeps wrong accepts at or below the old rule's
+    // it accepts exactly what the old rule accepts. So the score is reported, and the old rule still decides: the
+    // score is not good enough to overrule it.
     static let intercept: Double = -0.9725358832089173
     static let weights: [Double] = [1.6191, 10.2743, 15.2308, 0.1473, -7.4101, -2.2389, 6.7762, 3.8285, 18.8397, -0.5082]
     static let threshold: Double = 0.35

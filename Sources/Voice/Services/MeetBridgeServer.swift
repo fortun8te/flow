@@ -1,7 +1,5 @@
 // MeetBridgeServer.swift
 // ============================================================
-// Minimal HTTP server on localhost:59423 that receives signals
-// from the "Voice Meet Bridge" Chrome extension.
 //
 // The extension POSTs to:
 //   http://127.0.0.1:59423/meet?active=true   (joined a meeting)
@@ -62,9 +60,7 @@ final class MeetBridgeServer {
                 print("[MeetBridge] Listening on port \(self.port.rawValue)")
                 Task { @MainActor in self.retryAttempts = 0 }
             case .failed(let err):
-                // POSIX 48 = EADDRINUSE — almost always "another Voice is
-                // running". Don't retry on that; just log and give up so the
-                // duplicate instance fails gracefully.
+                // Don't retry on that; just log and give up so the duplicate instance fails gracefully.
                 let isAddrInUse: Bool = {
                     if case .posix(let code) = err {
                         return code == .EADDRINUSE
@@ -252,7 +248,6 @@ final class MeetBridgeServer {
     }
 
     nonisolated static func parseNames(fromRequest text: String) -> [String] {
-        // First line: e.g. "POST /meet?active=true&names=Alice,Bob HTTP/1.1".
         guard let firstLine = text.split(whereSeparator: { $0 == "\r" || $0 == "\n" }).first else {
             return []
         }

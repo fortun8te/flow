@@ -334,9 +334,12 @@ struct FlowPillNotice: Equatable, Identifiable {
         let title: String
         let notification: String
 
-        static let speechSettings = Self(title: "Speech settings", notification: "flow.openSpeechModels")
+        static let speechSettings = Self(title: "Speech Settings", notification: "flow.openSpeechModels")
     }
     var actions: [Action] = []
+    /// The macOS permission this card asks for. The app retires the card as soon as that
+    /// permission is granted (`isSatisfied(by:)`), so it never outlives the problem.
+    var permission: Permission? = nil
 
     var effectiveStatus: SoundEffects.NoticeStatus { status ?? kind.status }
 
@@ -363,11 +366,35 @@ struct FlowPillNotice: Equatable, Identifiable {
         return min(timeout, max(2, remaining))
     }
 
-    enum Permission {
+    enum Permission: String, Equatable {
         case microphone, accessibility, screenRecording
     }
 
-    static func permission(_ permission: Permission) -> Self {
+    /// What macOS says right now, read by the app (AXIsProcessTrusted and friends).
+    struct LivePermissions: Equatable {
+        var accessibility: Bool
+        var microphone: Bool
+        var screenRecording: Bool
+    }
+
+    /// True when this is a permission card and that permission is granted now.
+    func isSatisfied(by live: LivePermissions) -> Bool {
+        switch permission {
+        case .accessibility: return live.accessibility
+        case .microphone: return live.microphone
+        case .screenRecording: return live.screenRecording
+        case nil: return false
+        }
+    }
+
+    /// Accessibility was on for Flow before and macOS no longer trusts this copy: the usual
+    /// result of an update that changed the app's signature. System Settings may still show the
+    /// switch on, which is why the card has to say so.
+    static func accessibilityWasReset(trusted: Bool, everGranted: Bool) -> Bool {
+        !trusted && everGranted
+    }
+
+    static func permission(_ permission: Permission, reset: Bool = false) -> Self {
         let title: String
         let message: String
         let notification: String
@@ -376,6 +403,10 @@ struct FlowPillNotice: Equatable, Identifiable {
             title = "Allow microphone access"
             message = "Turn on microphone access to dictate."
             notification = "flow.openMicrophonePrivacy"
+        case .accessibility where reset:
+            title = "Accessibility was reset"
+            message = "An update made macOS forget Voice Engine. Turn it off and on again in Accessibility."
+            notification = "flow.openAccessibilityPrivacy"
         case .accessibility:
             title = "Allow Accessibility access"
             message = "Turn on Accessibility to paste and polish text."
@@ -386,7 +417,8 @@ struct FlowPillNotice: Equatable, Identifiable {
             notification = "flow.openScreenRecordingPrivacy"
         }
         return Self(kind: .general, message: message, title: title, status: .error, timeout: 10,
-                    actions: [.init(title: "Open System Settings", notification: notification)])
+                    actions: [.init(title: "Open System Settings", notification: notification)],
+                    permission: permission)
     }
 
     /// Matches legacy permission messages from both dictation and meeting capture.
@@ -422,8 +454,6 @@ struct FlowPillNotice: Equatable, Identifiable {
         }
     }
 
-    /// The card Wispr shows for the same situation as one of Flow's older messages, or nil
-    /// when Wispr shows nothing (spec Appendix A; audit 2026-11-13).
     static func wispr(forToast message: String) -> FlowPillNotice? {
         if let notice = appSwitchNotice(for: message) { return notice }
         if let notice = permissionNotice(for: message) { return notice }
@@ -445,14 +475,13 @@ struct FlowPillNotice: Equatable, Identifiable {
         if m.hasPrefix("you have <1 minute left") {
             return FlowPillNotice(kind: .general, message: "", title: message, variant: .mini, status: .alert, timeout: 3)
         }
-        // The "Done. See changes" pill already says this; no second line.
         if m.hasPrefix("polished text sent") { return nil }
         // Opt+1 found nothing to polish: one short line with the error mark, not a paragraph.
         // Appendix A: PolishTextNoSelection (mini here, alert, 6 s, quiet).
         if m.hasPrefix("select text in a supported field") || m.hasPrefix("select text first")
             || m.hasPrefix("couldn't read selected text") || m.hasPrefix("couldn’t read selected text")
             || m.hasPrefix("select text to polish") {
-            return FlowPillNotice(kind: .general, message: "", title: "Select text to apply a transform", variant: .mini,
+            return FlowPillNotice(kind: .general, message: "", title: "Select some text first", variant: .mini,
                                   status: .alert, timeout: 6, quiet: true)
         }
         if m.hasPrefix("selection changed") {
@@ -468,7 +497,7 @@ struct FlowPillNotice: Equatable, Identifiable {
         if m.hasPrefix("transcription took too long") {
             if UserDefaults.standard.bool(forKey: FlowNoticeRules.processingDelayOffKey) { return nil }
             var notice = card("Taking longer than usual…", "Your audio is saved for retrying", .alert, timeout: 8, quiet: true)
-            notice.actions = [.init(title: "Don't show again", notification: "flow.processingDelayOff")]
+            notice.actions = [.init(title: "Don't Show Again", notification: "flow.processingDelayOff")]
             return notice
         }
         if m.hasPrefix("couldn’t paste") || m.hasPrefix("couldn't paste") {
@@ -478,7 +507,7 @@ struct FlowPillNotice: Equatable, Identifiable {
         }
         if m.hasPrefix("recording reached") {
             let minutes = message.split(whereSeparator: { !$0.isNumber }).first.map(String.init) ?? "20"
-            return card("Transcription session ended.", "Flow supports up to \(minutes) minutes per session.", .alert, timeout: 10)
+            return card("Recording limit reached", "Flow supports up to \(minutes) minutes per session.", .alert, timeout: 10)
         }
         if m.hasPrefix("cancelled. audio saved") { return mini("Transcript cancelled") }
         if m.hasPrefix("use undo in the original app") { return mini("Use Undo in the app you pasted into") }

@@ -136,6 +136,7 @@ class PublicBuildTests(unittest.TestCase):
         bundle = products / 'Voice_Voice.bundle' / 'Contents'
         (bundle / 'Resources').mkdir(parents=True)
         (bundle / 'Resources/fixture.txt').write_text('Synthetic bundle marker')
+        (bundle / 'Resources/default.metallib').write_bytes(b'pillGlass pillSolidGlass pillPlate')
         (bundle / 'Info.plist').write_bytes(plistlib.dumps({
             'CFBundlePackageType': 'BNDL', 'CFBundleIdentifier': 'com.example.fixture',
             'CFBundleName': 'Fixture', 'CFBundleVersion': '1'}))

@@ -3,7 +3,7 @@
 // Wispr Flow stays the app that pastes. On the same fn press, Flow records the
 // same microphone audio, runs Parakeet and its own automatic cleanup, and
 // appends one JSON line per capture so the pair can train the cleanup model.
-// Spec: docs/WISPR-LIKE-CLEANUP-PLAN.md, "Shadow mode". Pairing:
+// Spec: docs/archive/WISPR-LIKE-CLEANUP-PLAN.md, "Shadow mode". Pairing:
 // scripts/pair-shadow-with-wispr.py.
 //
 // Invisible by construction: when shadow mode runs, AppDelegate starts ONLY
@@ -194,9 +194,8 @@ struct ShadowRecord: Codable, Equatable {
     var flowCleaned: String
     var languageGuess: String
     var flowBuild: String
-    /// Optional, still schema 1 (added 13 Nov 2026; older lines lack them).
-    /// "s1" when S1-mini was asked to clean, else "skip:<reason>" (same
-    /// vocabulary as `Flow --cleanup-prepare`). See ShadowCleanupObserver.route.
+    /// "s1" when S1-mini was asked to clean, else "skip:<reason>" (same vocabulary as `Flow --cleanup-prepare`). See
+    /// ShadowCleanupObserver.route.
     var route: String? = nil
     /// The control line S1-mini actually received; only when route == "s1".
     var s1ControlLine: String? = nil
@@ -252,7 +251,6 @@ struct ShadowRecord: Codable, Equatable {
         return try encoder.encode(self)
     }
 
-    /// UTC ISO 8601 with milliseconds, e.g. 2026-11-13T14:38:21.512Z.
     static func timestamp(_ date: Date) -> String {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]

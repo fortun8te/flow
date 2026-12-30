@@ -32,12 +32,11 @@ enum DictationParagraphs {
     private static let enumerationMarker: NSRegularExpression = {
         let ordinals = (ordinalWords + dutchOrdinals).joined(separator: "|")
         let cardinals = cardinalWords.joined(separator: "|")
-        // A digit marker may also follow words inline ("tasks: 1. foo 2. bar", "1) foo 2) bar"). The first
-        // marker must still be 1 and the lead must end a sentence or a colon, so "page 2. Next" stays prose.
+        // The first marker must still be 1 and the lead must end a sentence or a colon, so "page 2. Next" stays
+        // prose.
         let boundary = #"(?:\A[\t ]*|(?<=[.!?,:;])[\t ]+|(?<=\S)[\t ]+(?=[1-9][.)][\t ]))"#
         let punctuated = #"(?:(?<digit>[1-9])[.)]|(?<word>"# + ordinals + "|" + cardinals + #")[,.:])[\t ]+"#
         let numberWord = #"\bnumber[\t ]+(?<named>"# + cardinals + #")\b[,.:]?[\t ]+"#
-        // "First we need milk. Secondly, call Noor. Finally, ..." at a sentence start, without a comma.
         let sentenceStart = #"(?:\A[\t ]*|(?<=[.!?:;])[\t ]+)"#
         let bare = sentenceStart + #"(?:and[\t ]+)?(?<bare>"# + ordinalWords.joined(separator: "|")
             + #")(?:ly)?(?:[\t ]+of[\t ]+all)?,?[\t ]+"#
@@ -97,14 +96,11 @@ enum DictationParagraphs {
         return readableParagraphs(input)
     }
 
-    // MARK: Lists in model output and in lines (28 Nov 2026)
-
     private static let markerLine = try! NSRegularExpression(pattern: #"(?m)^[ \t]*(?:[-*+•]|[0-9]{1,3}[.)])[ \t]"#)
     private static let listCueWords = try! NSRegularExpression(pattern:
         #"(?i)\b(?:list|lists|bullet|bullets|bulleted|items?|steps|points|numbered|checklist|enumerate|todo|to-do)\b"#)
     private static let ordinalPair = try! NSRegularExpression(pattern: #"(?i)\bfirst\b.*\bsecond\b"#)
 
-    /// Whether he spoke or typed a list: a list marker, a list word, a colon introduction or "first ... second".
     static func hasListCue(_ text: String) -> Bool {
         let whole = NSRange(text.startIndex..., in: text)
         if text.contains(":") || markerLine.firstMatch(in: text, range: whole) != nil { return true }
@@ -112,16 +108,12 @@ enum DictationParagraphs {
         return ordinalPair.firstMatch(in: text, range: whole) != nil
     }
 
-    /// A single line the dictation layout turns into a list: "First, ... Second, ...", "1) ... 2) ...",
-    /// "Tasks: a, b and c" or a counted list.
     static func hasInlineList(_ line: String) -> Bool {
         explicitList(line) != nil || countedSpokenList(line) != nil || countedList(line) != nil
             || colonEnumeration(line) != nil
     }
 
-    /// A blank line between two items of the same list (same marker family and indent) is an accident of
-    /// dictation or of the model: "- High\n- Medium\n\n- Quality" becomes one list. A heading, prose or a
-    /// change of marker family between the items keeps its blank line.
+    /// A heading, prose or a change of marker family between the items keeps its blank line.
     static func normalizeLists(_ text: String) -> String {
         guard text.contains(where: \.isNewline) else { return text }
         var lines = text.components(separatedBy: "\n")
@@ -151,9 +143,8 @@ enum DictationParagraphs {
         return nil
     }
 
-    /// A model that turns ordinary prose into bullets ("- Sentence one.\n- Sentence two.", 27 Nov 2026) is
-    /// corrected. Only when the dictation had no list at all (no marker, list word, colon or "first ... second")
-    /// and every candidate line is a full sentence bullet: the bullets go and the sentences run as prose.
+    /// Only when the dictation had no list at all (no marker, list word, colon or "first ... second") and every
+    /// candidate line is a full sentence bullet: the bullets go and the sentences run as prose.
     static func flattenHallucinatedBullets(candidate: String, original: String) -> String {
         let lines = candidate.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
@@ -198,7 +189,6 @@ enum DictationParagraphs {
             }
             guard let position else { continue }
             if position != markers.count + 1 {
-                // A later stray ordinal ("the first one") after a complete run ends the list there.
                 if markers.count >= 2 { break }
                 return nil
             }
@@ -289,8 +279,6 @@ enum DictationParagraphs {
         return heading + ":\n\n" + list
     }
 
-    /// "we have: overview, sleep, recovery, strain, health and walking. I think ..." becomes a bullet
-    /// list, as Wispr lays it out: a colon, then at least four short comma items ending the sentence.
     private static func colonEnumeration(_ input: String) -> String? {
         guard let colon = input.firstIndex(of: ":") else { return nil }
         let heading = input[...colon]
@@ -299,11 +287,9 @@ enum DictationParagraphs {
         guard let stop = afterColon.firstIndex(where: { ".!?".contains($0) }) else { return nil }
         let body = afterColon[..<stop].trimmingCharacters(in: .whitespaces)
         let rest = afterColon[afterColon.index(after: stop)...].trimmingCharacters(in: .whitespaces)
-        // Numbers, quotes or brackets mean prose or settings ("25, 1 on spacing, 0.8 scale"), not a list.
         guard !body.contains(where: { "\"“”;:()".contains($0) || $0.isNumber }) else { return nil }
         var items = body.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) }
         guard items.count >= 2, let lastRaw = items.last else { return nil }
-        // Final "and"/"or"/"en": "health and walking" or ", and walking".
         let lower = lastRaw.lowercased()
         if let conj = ["and ", "or ", "en ", "of "].first(where: lower.hasPrefix) {
             items[items.count - 1] = String(lastRaw.dropFirst(conj.count))
@@ -314,12 +300,9 @@ enum DictationParagraphs {
         }
         items = items.map { $0.trimmingCharacters(in: .whitespaces) }
         let headingWords = input[..<colon].split(whereSeparator: \.isWhitespace).count
-        // Three single words after a clause ("We need: speed, reliability and lists.") are enough;
-        // a one-word aside ("Note: red, blue and green.") or multi-word items need four.
         let minimumItems = (headingWords >= 2 && items.allSatisfy({ $0.split(separator: " ").count == 1 })) ? 3 : 4
         guard items.count >= minimumItems,
               items.allSatisfy({ !$0.isEmpty && $0.split(separator: " ").count <= 4 }) else { return nil }
-        // "every screen, every tab, every element": rhetoric, not a list.
         let multiWord = items.filter { $0.contains(" ") }
         let leads = Dictionary(grouping: multiWord, by: { $0.split(separator: " ").first.map { $0.lowercased() } ?? "" })
         guard (leads.values.map(\.count).max() ?? 0) < max(2, items.count - 1) else { return nil }
@@ -355,8 +338,7 @@ enum DictationParagraphs {
 
     // MARK: Readable paragraphs (dictation)
 
-    /// From this many words a dictation is laid out in short paragraphs. Below it, only a spoken topic change
-    /// ("on another note", "separately") can split it, and under `oneLineWords` it always stays one line.
+    /// From this many words a dictation is laid out in short paragraphs.
     static let readableMinimumWords = 35
     static let oneLineWords = 24
     private static let readableTargetWords = 26
@@ -370,7 +352,6 @@ enum DictationParagraphs {
         "then also", "okay so", "ok so", "okay, so", "alright", "secondly", "thirdly", "finally", "lastly",
         "right now", "currently", "meanwhile", "verder", "ook", "los daarvan"
     ]
-    /// Short sentences that close a thought ("I don't know."): a break after one is preferred.
     private static let closers = [
         "i don't know", "i dont know", "i'm not sure", "im not sure", "not sure", "i'm not really sure", "whatever",
         "if that makes sense", "you know", "that's it", "yeah", "but yeah", "idk", "ik weet het niet"
@@ -384,9 +365,43 @@ enum DictationParagraphs {
         phrases.contains { opening.hasPrefix($0 + " ") || opening.hasPrefix($0 + ",") || opening.hasPrefix($0 + ":") }
     }
 
-    /// Splits one line of dictation into short paragraphs at sentence ends (22 Nov 2026: 15 of the last 20
-    /// dictations of 40-110 words pasted as one block). Lowest-cost split: paragraphs of about 26-36 words, never
-    /// under 10, a break preferred before "Also, ..." and after "I don't know.", avoided before "And/But/So".
+    // A long dictated request can reach the rules fallback without a single full stop.
+    // These are starts of new asks, not individual fillers. Only split on existing space.
+    private static let spokenPivot = try! NSRegularExpression(pattern:
+        #"(?i)[ \t]+(?=(?:and also (?:can you|could you|please|make sure|check|look into|try|test)|one more thing|another thing (?:is|i)|on another note|separately (?:can you|please|i)|while you['’]re at it|en (?:kun je|kan je|wil je) ook|en daarnaast|nog iets anders|los daarvan|verder wil ik|en zorg (?:er ook )?voor dat)\b)"#)
+    private static let quotedThought = try! NSRegularExpression(pattern:
+        #"(?<!\p{L})'[^'\n]+'(?!\p{L})|"[^"\n]*"|“[^”\n]*”|‘[^’\n]*’|\([^()\n]*\)"#)
+
+    /// A break is safe only outside literals. Keep quoted sentences together as
+    /// well, even when the tokenizer sees multiple stops inside the quotation.
+    private static func thoughtRanges(_ input: String, sentences: [Range<String.Index>]) -> [Range<String.Index>] {
+        let ns = input as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        let protected = DictationFinalPass.protectedRanges(ns) + quotedThought.matches(in: input, range: full).map(\.range)
+        func safe(_ index: String.Index) -> Bool {
+            let at = index.utf16Offset(in: input)
+            return !protected.contains { $0.location < at && at < NSMaxRange($0) }
+        }
+        var result: [Range<String.Index>] = []
+        for sentence in sentences {
+            var start = sentence.lowerBound
+            if !safe(start), let last = result.popLast() { start = last.lowerBound }
+            if input[sentence].utf8.count >= 110 {
+                let markers = spokenPivot.matches(in: input, range: NSRange(sentence, in: input))
+                for marker in markers {
+                    guard let gap = Range(marker.range, in: input), safe(gap.upperBound),
+                          input[start..<gap.lowerBound].split(maxSplits: 13, whereSeparator: \.isWhitespace).count >= 14,
+                          input[gap.upperBound..<sentence.upperBound].split(maxSplits: 9, whereSeparator: \.isWhitespace).count >= 10
+                    else { continue }
+                    result.append(start..<gap.lowerBound)
+                    start = gap.upperBound
+                }
+            }
+            result.append(start..<sentence.upperBound)
+        }
+        return result
+    }
+
     /// Only line breaks are added; every word and mark stays as it was.
     static func readableParagraphs(_ input: String) -> String {
         guard !input.contains(where: \.isNewline) else { return input }
@@ -394,7 +409,8 @@ enum DictationParagraphs {
         guard total >= oneLineWords else { return input }
         let tokenizer = NLTokenizer(unit: .sentence)
         tokenizer.string = input
-        let ranges = tokenizer.tokens(for: input.startIndex..<input.endIndex)
+        let sentences = tokenizer.tokens(for: input.startIndex..<input.endIndex)
+        let ranges = thoughtRanges(input, sentences: sentences)
         guard ranges.count > 1 else { return input }
         let counts = ranges.map { input[$0].split(whereSeparator: \.isWhitespace).count }
         let n = ranges.count
@@ -408,7 +424,8 @@ enum DictationParagraphs {
             // Below the readable length only a spoken topic change splits, and then always.
             if total < readableMinimumWords { return explicit ? -20 : nil }
             var cost = 0.0
-            if explicit || startsWithAny(open, topicOpeners) { cost -= 1.6 }
+            if explicit || startsWithAny(open, topicOpeners) ||
+                startsWithAny(open, ["en kun je ook", "en kan je ook", "en wil je ook", "en daarnaast", "verder wil ik", "en zorg", "while you're at it"]) { cost -= 1.6 }
             else if startsWithAny(open, continuationOpeners) { cost += 2.0 }
             let previous = opening(input[ranges[i - 1]]).trimmingCharacters(in: CharacterSet(charactersIn: ".!?… "))
             if counts[i - 1] <= 7, closers.contains(where: { previous == $0 || previous.hasSuffix(", " + $0) }) { cost -= 0.8 }
@@ -426,8 +443,6 @@ enum DictationParagraphs {
         for c in counts { prefix.append(prefix.last! + c) }
         var starts: [Int] = []
         if total < readableMinimumWords {
-            // Below the readable length the only split is one spoken topic change, with enough words on both sides
-            // (28 Nov 2026: a 24-34 word dictation with "Separately, ..." gets its break).
             guard let cut = (1..<n).first(where: { i in
                 prefix[i] >= topicSwitchShortestParagraph && total - prefix[i] >= topicSwitchShortestParagraph
                     && breakCost(i) != nil
@@ -435,17 +450,16 @@ enum DictationParagraphs {
             starts = [cut]
         } else {
             // best[j]: cheapest layout of sentences 0..<j; from[j]: where its last paragraph starts.
+            // The sentence opener and its punctuation do not depend on the end
+            // of a paragraph. Normalize them once, not for each possible pairing.
+            let boundaryCosts: [Double?] = [0] + (1..<n).map { breakCost($0) }
             var best = [Double](repeating: .infinity, count: n + 1)
             var from = [Int](repeating: 0, count: n + 1)
             best[0] = 0
             for j in 1...n {
                 for i in 0..<j {
-                    guard best[i].isFinite else { continue }
-                    var cost = best[i] + paragraphCost(prefix[j] - prefix[i])
-                    if i > 0 {
-                        guard let b = breakCost(i) else { continue }
-                        cost += b
-                    }
+                    guard best[i].isFinite, let boundary = boundaryCosts[i] else { continue }
+                    let cost = best[i] + paragraphCost(prefix[j] - prefix[i]) + boundary
                     if cost < best[j] { best[j] = cost; from[j] = i }
                 }
             }
@@ -487,8 +501,6 @@ enum DictationParagraphs {
             }
             let startsTopic = (allowShortTopicBreaks && explicitSwitch)
                 || (longForm && transitions.contains { opening.hasPrefix($0) })
-            // A sentence that carries on the last one ("And because ...", "So it's ...") never opens a
-            // paragraph on length alone; the break waits for the next fresh sentence.
             let continues = continuationOpeners.contains { opening.hasPrefix($0 + " ") || opening.hasPrefix($0 + ",") }
             let exceedsTarget = longForm && paragraphWords + words > targetParagraphWords && !continues
             let minimumWords = longForm ? minimumParagraphWords : minimumWordsBeforeTopicSwitch

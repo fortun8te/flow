@@ -42,12 +42,6 @@
 //   Code editors         → strip trailing period, lowercase first char after .!?
 //                          (matches `foo.bar` natural code patterns)
 //
-// WHY NOT changeCount:
-//   NSPasteboard.changeCount only increments on WRITES — it does NOT
-//   increment when an app READS the clipboard to paste. The old code
-//   misread it as a "was the paste received" signal → AppleScript always
-//   fired on top of CGEvent → double paste in Terminal, Chrome, VS Code,
-//   Slack, and every Electron app.
 //
 // Requires Accessibility permission (System Settings → Privacy
 // → Accessibility) for the CGEvent path. Falls back to AppleScript
@@ -61,13 +55,13 @@ import ApplicationServices
 
 class CursorPaster {
     enum PasteDispatchResult { case eventSent, skipped, failed }
-    /// `notConfirmed`: the paste was sent but the field did not confirm it, or nothing focused
-    /// accepted it. The text is on the clipboard and the caller shows the calm "Copied" notice.
-    enum PasteFailure: Equatable { case unavailable, secureField, notConfirmed }
+    /// `notConfirmed`: the paste was sent but the field did not confirm it, or nothing focused accepted it. The text
+    /// is on the clipboard and the caller shows the calm "Copied" notice. `appChanged`: another app was in front.
+    enum PasteFailure: Equatable { case unavailable, secureField, notConfirmed, appChanged }
     // TWEAK: Delay before simulating paste (seconds).
     // 0.2s covers Electron apps (VS Code, Slack, Discord, Notion) that need
     // slightly longer to regain focus after the hotkey releases.
-    // Kept as a documented fallback; live value comes from currentPrePasteDelay().
+    // Kept as a documented fallback; live window comes from prePasteWindow(slowApp:).
     private let prePasteDelay: TimeInterval = 0.2
 
     // Bundle-ID substrings for apps that genuinely need ~200ms before paste.
@@ -91,7 +85,10 @@ class CursorPaster {
         let bundleId: String?
         let element: AXUIElement?
         let windowTitle: String?
+        let box: CGRect?
         let interactionSerial: Int
+        /// The end of what was pasted: how the next dictation finds the same spot again in a field it can read.
+        let tail: String
         let lastCharacter: Character
         let at: Date
     }
@@ -112,8 +109,33 @@ class CursorPaster {
         guard Self.rememberedPasteApplies(
             recordedBundle: recent.bundleId, currentBundle: target.bundleId,
             age: now.timeIntervalSince(recent.at), sameField: sameField, sameWindowTitle: sameTitle,
-            interactionSincePaste: PasteInteractionTracker.shared.serial != recent.interactionSerial) else { return nil }
+            interactionSincePaste: PasteInteractionTracker.shared.serial != recent.interactionSerial,
+            sameBox: Self.sameBox(recent.box, Self.box(of: target.focusedElement)),
+            typedSincePaste: PasteInteractionTracker.shared.typedSincePaste) else { return nil }
         return recent.lastCharacter
+    }
+
+    /// The end of the last paste, when it went into this app a moment ago and no key was pressed since.
+    private func rememberedTail(for target: PasteTargetSnapshot, now: Date = Date()) -> String? {
+        guard let recent = recentPaste, recent.bundleId == target.bundleId, !PasteInteractionTracker.shared.typedSincePaste,
+              now.timeIntervalSince(recent.at) <= Self.rememberedPasteWindow else { return nil }
+        return recent.tail
+    }
+
+    private static func box(of element: AXUIElement?) -> CGRect? {
+        guard let element, let position = AccessibilityBudget.copyAttribute(element, kAXPositionAttribute),
+              let size = AccessibilityBudget.copyAttribute(element, kAXSizeAttribute),
+              CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
+        var box = CGRect.zero
+        guard AXValueGetValue(position as! AXValue, .cgPoint, &box.origin),
+              AXValueGetValue(size as! AXValue, .cgSize, &box.size) else { return nil }
+        return box
+    }
+
+    /// The same column of the same window. A chat box grows upwards with its text, so its height and top say nothing.
+    static func sameBox(_ a: CGRect?, _ b: CGRect?) -> Bool? {
+        guard let a, let b else { return nil }
+        return abs(a.minX - b.minX) <= 2 && abs(a.width - b.width) <= 2
     }
 
     /// Title of the window that holds the element, nil when the app exposes none.
@@ -124,15 +146,35 @@ class CursorPaster {
         return AccessibilityBudget.copyAttribute(window as! AXUIElement, kAXTitleAttribute) as? String
     }
 
-    /// Per-app paste delay. Most native apps regain focus in <50ms, so 0.08s
-    /// is more than enough. Electron/Chromium apps need the full 0.20s.
-    /// Falls back to 0.20s when the frontmost app can't be identified.
-    private func currentPrePasteDelay() -> TimeInterval {
-        guard let id = NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.lowercased() else {
-            return 0.20  // unknown: be safe
-        }
-        if Self.slowPasteAppHints.contains(where: { id.contains($0) }) { return 0.20 }
-        return 0.08
+    static func isSlowPasteApp(_ bundleID: String?) -> Bool {
+        guard let id = bundleID?.lowercased() else { return true } // unknown: be safe (long window)
+        return slowPasteAppHints.contains { id.contains($0) }
+    }
+
+    /// Pre-paste settle window: proceed at `floor` once the target is frontmost with a focused
+    /// field, otherwise wait until `cap`. Slow (Electron/Chromium) apps keep a longer floor.
+    static func prePasteWindow(slowApp: Bool) -> (floor: TimeInterval, cap: TimeInterval) {
+        slowApp ? (0.08, 0.20) : (0.03, 0.08)
+    }
+
+    /// Shorter settle window when the target app already stayed frontmost through ASR + cleanup
+    /// (Flow's non-activating overlay never stole focus), avoiding the 200 ms Electron cap.
+    static func settleWindow(slowApp: Bool, alreadyFrontmost: Bool) -> (floor: TimeInterval, cap: TimeInterval) {
+        guard alreadyFrontmost else { return prePasteWindow(slowApp: slowApp) }
+        return slowApp ? (0.015, 0.045) : (0.010, 0.025)
+    }
+
+    static func pasteReadyToProceed(elapsed: TimeInterval, floor: TimeInterval, cap: TimeInterval,
+                                    frontmostMatches: Bool, hasFocusedElement: Bool) -> Bool {
+        if elapsed >= cap { return true }
+        return elapsed >= floor && frontmostMatches && hasFocusedElement
+    }
+
+    /// Restore the saved clipboard only when it is still the one this paste wrote and the
+    /// readback did not clearly fail. A user copy (or a newer paste) bumps changeCount, so
+    /// their contents are never overwritten.
+    static func shouldRestoreClipboard(mayRestore: Bool, currentChangeCount: Int, ownedCount: Int) -> Bool {
+        mayRestore && currentChangeCount == ownedCount
     }
 
     // TWEAK: Delay before restoring original clipboard (seconds).
@@ -225,7 +267,10 @@ class CursorPaster {
         let targetSnapshot = expectedTarget ?? currentPasteTargetSnapshot()
 
         let willUseCGEvent = isAccessibilityTrusted()
-        let delay = currentPrePasteDelay()
+        let frontmostBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let alreadyFrontmost = targetSnapshot.bundleId != nil && frontmostBundle == targetSnapshot.bundleId
+        let window = Self.settleWindow(slowApp: Self.isSlowPasteApp(frontmostBundle),
+                                       alreadyFrontmost: alreadyFrontmost)
         let pasteboard = NSPasteboard.general
 
         // All context-sensitive work (AX read, text adjustment, clipboard write, keystrokes)
@@ -235,7 +280,8 @@ class CursorPaster {
         // returning nil and falling back to .afterTerminalWS (no space added). Moving it here
         // fixes back-to-back dictations that were jamming words together without spaces.
         let cancelEpochAtCall = cancelEpoch
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+        dispatchAfterPasteReady(window: window, targetBundleID: targetSnapshot.bundleId,
+                                startedAt: CFAbsoluteTimeGetCurrent()) { [weak self] in
             guard let self else { notifyFailure("Couldn’t paste."); completion?(.failed); return }
             // Escape or a cancel during the delay stops this paste before the clipboard
             // or any keystroke changes (sol/01 finding 6). The session check is made here, not earlier.
@@ -257,7 +303,8 @@ class CursorPaster {
                 self.pendingClipboardRestore = nil
                 let copied = Self.keepForManualPaste(text, pasteboard: pasteboard)
                 Telemetry.signal("paste.skipped", "target_app_changed")
-                notifyFailure(copied ? "You switched apps. Dictation copied." : "You switched apps. Dictation is in history.")
+                notifyFailure(copied ? "You switched apps. Dictation copied." : "You switched apps. Dictation is in history.",
+                              reason: .appChanged)
                 completion?(.skipped)
             }
             guard targetAppStillActive() else { skipChangedApp(); return }
@@ -279,6 +326,25 @@ class CursorPaster {
                let bounded = self.boundedContext(of: liveTarget, selection: sel) {
                 resolvedFieldValue = bounded.field
                 resolvedSelectionRange = bounded.localSelection
+            }
+            if let field = resolvedFieldValue, let selection = resolvedSelectionRange, let element = liveTarget.focusedElement,
+               AccessibilityBudget.copyAttribute(element, "ChromeAXNodeId", app: liveTarget.bundleId) != nil {
+                resolvedSelectionRange = Self.webCaret(selection, in: field)
+            }
+            let tail = self.rememberedTail(for: liveTarget)
+            if PasteInteractionTracker.shared.onNewLine, let field = resolvedFieldValue, let selection = resolvedSelectionRange,
+               let line = Self.newLineEnd(selection, in: field) {
+                resolvedFieldValue = line.field
+                resolvedSelectionRange = line.selection
+                Telemetry.signal("paste.join", "new_line")
+            } else if let field = resolvedFieldValue, let selection = resolvedSelectionRange,
+               let end = Self.pastedEnd(selection, in: field, tail: tail) {
+                resolvedFieldValue = end.field
+                resolvedSelectionRange = end.selection
+                Telemetry.signal("paste.join", "end_found")
+            } else {
+                Telemetry.signal("paste.join", resolvedFieldValue == nil || resolvedSelectionRange == nil ? "unreadable" : "read",
+                                 ["remembered": self.rememberedPasteEnd(for: liveTarget) != nil])
             }
             // What kind of field this is (one line, or paragraphs and lists), from its role and app.
             let fieldKind = self.fieldKind(of: liveTarget, value: resolvedFieldValue)
@@ -347,7 +413,7 @@ class CursorPaster {
                 return
             }
             guard targetAppStillActive(preparedFor: liveTarget.bundleId) else {
-                skipWrittenPaste("You switched apps. Dictation copied.", detail: "target_app_changed")
+                skipWrittenPaste("You switched apps. Dictation copied.", detail: "target_app_changed", reason: .appChanged)
                 return
             }
             guard ownsWrittenClipboard() else {
@@ -365,39 +431,42 @@ class CursorPaster {
             // Spacing travels with the text in one paste. A separate space key
             // can replace the selected text before the paste and leave a stray edit.
             let dispatched = willUseCGEvent ? self.simulatePaste() : self.pasteViaSystemEvents()
-            // The keystroke is out. `completion` can come 0.6 s later, after the clipboard is put back, so
-            // anything that should happen when the text lands (sound, timing, readback bookkeeping) hangs here.
+            // The keystroke is out. Sound and timing hang here via `onDispatched`; completion
+            // also fires now, while the clipboard restore (0.6 s) runs in the background.
             if dispatched { onDispatched?() }
+            if dispatched { Task { @MainActor in LandingGlow.shared.play(for: pasteText) } }
             if dispatched, let landedEnd = pasteText.last {
                 // Remember where this paste ended, for the next dictation in the same field.
                 self.recentPaste = RecentPaste(bundleId: liveTarget.bundleId, element: liveTarget.focusedElement,
                                                windowTitle: Self.windowTitle(of: liveTarget.focusedElement),
+                                               box: Self.box(of: liveTarget.focusedElement),
                                                interactionSerial: PasteInteractionTracker.shared.serial,
-                                               lastCharacter: landedEnd, at: Date())
+                                               tail: String(pasteText.suffix(48)), lastCharacter: landedEnd, at: Date())
+                PasteInteractionTracker.shared.watchTyping()
             }
-            // The FIFO caller waits on `completion`. When this paste owns a clipboard restore, completion waits
-            // for that restore too. Otherwise the next paste could start while the user's clipboard is still ours.
-            var completionAwaitsRestore = false
+            // It still runs in the background and only touches the pasteboard when our text is still there
+            // (`shouldRestoreClipboard`), so a user copy or a newer paste in that window is never overwritten; a
+            // newer paste reuses the saved contents via `clipboardToRestore` while the restore is pending.
             if dispatched {
                 var finalReadback: PasteVerdict?
                 if let savedContents {
-                    completionAwaitsRestore = true
                     self.scheduleClipboardRestore(pasteboard, from: savedContents, ownedCount: ownedChangeCount,
                                                   delay: self.clipboardRestoreDelay,
-                                                  mayRestore: { finalReadback != .notLanded },
-                                                  onFinished: { completion?(.eventSent) })
-                    // Put the user's clipboard back unless the paste clearly failed. Most Electron
-                    // apps (T3, Codex, Slack) cannot be read back, so "unknown" is the normal case;
-                    // keeping the dictation on the clipboard there overwrote it on most pastes
-                    // (26 Nov 2026: 24 of 30). The text is still in Recent Dictations.
+                                                  undecided: { finalReadback == nil },
+                                                  mayRestore: { finalReadback != .notLanded })
+                    // Put the user's clipboard back unless the paste clearly failed. The text is still in Recent
+                    // Dictations.
                 }
-                // One paste only. The readback may type the text once if it clearly did not land.
+                // The readback may type the text once, or paste it once more, if it clearly did not land.
                 self.readBackPaste(before: PasteFieldLook(value: receiptValue, caret: receiptRange, sameTarget: true),
                     expected: liveTarget, inserted: pasteText, range: receiptRange,
                     firstVerdict: nil, editableAtPaste: self.isEditableTextElement(liveTarget.focusedElement),
                     mayType: { [weak self] in
                         self?.submissionGeneration == submissionID && mayDeliver?() != false
                             && targetAppStillActive(preparedFor: liveTarget.bundleId)
+                    }, pasteAgain: { [weak self] in
+                        guard let self, ownsWrittenClipboard() else { return false }
+                        return willUseCGEvent ? self.simulatePaste() : self.pasteViaSystemEvents()
                     }, onVerdict: {
                         finalReadback = $0
                         onReadback?(originalFieldMatches ? $0 : .unknown)
@@ -439,11 +508,31 @@ class CursorPaster {
                         userInfo: ["flowKind": "paste", "message": "Enter skipped because the field could not be verified."])
                 }
             }
-            // Sending an event is not proof that the target accepted it. When a restore is scheduled, it reports
-            // completion itself, after the clipboard is back.
-            if !completionAwaitsRestore {
-                completion?(dispatched ? .eventSent : .failed)
-            }
+            // Sending an event is not proof that the target accepted it; `.eventSent` only
+            // means dispatched. Completion fires now so the dictation is done and the next
+            // paste can proceed while any clipboard restore finishes in the background.
+            completion?(dispatched ? .eventSent : .failed)
+        }
+    }
+
+    /// Wait for the target app to be frontmost with a focused field (at least `floor`, at most
+    /// `cap`), then run the paste. The checks inside the block still refuse a changed app, a
+    /// secure field or a user copy at the last moment.
+    private func dispatchAfterPasteReady(window: (floor: TimeInterval, cap: TimeInterval), targetBundleID: String?,
+                                         startedAt: CFAbsoluteTime, block: @escaping () -> Void) {
+        let elapsed = CFAbsoluteTimeGetCurrent() - startedAt
+        let frontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let matches = targetBundleID == nil || frontmost == targetBundleID
+        let focused = elapsed >= window.floor && matches
+            && currentPasteTargetSnapshot().focusedElement != nil
+        if Self.pasteReadyToProceed(elapsed: elapsed, floor: window.floor, cap: window.cap,
+                                    frontmostMatches: matches, hasFocusedElement: focused) {
+            block()
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) { [weak self] in
+            self?.dispatchAfterPasteReady(window: window, targetBundleID: targetBundleID,
+                                          startedAt: startedAt, block: block)
         }
     }
 
@@ -460,15 +549,17 @@ class CursorPaster {
         return DictationPasteboard.write(text, to: pasteboard)
     }
 
-    /// Which app a dictation goes to. The field captured at the start, unless a different app
-    /// was in front when recording stopped: hands-free users start, then click into the field
-    /// they want (events.jsonl 21 Nov 2026 15:00: a 51 s dictation skipped as
-    /// `target_app_changed`). Flow's own windows never count as the new target.
+    /// Which app a dictation goes to. Flow's own windows never count as the new target.
     static func targetForDelivery(started: PasteTargetSnapshot?, stopped: PasteTargetSnapshot?,
                                   ownBundleID: String? = Bundle.main.bundleIdentifier) -> PasteTargetSnapshot? {
         guard let stopped, let stoppedApp = stopped.bundleId, stoppedApp != ownBundleID else { return started }
         guard let started, let startedApp = started.bundleId else { return stopped }
         return startedApp == stoppedApp ? started : stopped
+    }
+
+    static func targetWithDrawings(started: PasteTargetSnapshot?, stopped: PasteTargetSnapshot?, front: String?) -> PasteTargetSnapshot? {
+        guard let front, let app = started?.bundleId, app == front, stopped?.bundleId != front else { return stopped }
+        return started
     }
 
     private static func samePasteField(_ first: PasteTargetSnapshot, _ second: PasteTargetSnapshot) -> Bool {
@@ -496,7 +587,6 @@ class CursorPaster {
                                                        valueHasLineBreak: value?.contains(where: \.isNewline) ?? false))
     }
 
-    /// A name from the vocabulary (built-in, user-owned and learned), for keeping its capital mid-sentence.
     static func knownProperNoun(_ word: String) -> Bool {
         guard word.count > 1 else { return false }
         return ProperNounVocabulary.current().contains(word)
@@ -537,13 +627,63 @@ class CursorPaster {
 
     // MARK: - Spacing at the live edit boundary
 
-    /// `rememberedEnd`: the last character Flow itself pasted into this app and field, used only
-    /// when the field or caret cannot be read (no readback, e.g. Electron). Back-to-back dictations
-    /// were glued together ("ASAP!The term") in exactly that case.
+    /// `rememberedEnd`: the last character Flow itself pasted into this app and field, used only when the field or
+    /// caret cannot be read (no readback, e.g. Electron).
     ///
-    /// `fieldKind` shapes the text for the field first (`PasteFieldContext.adapt`): one line in a
-    /// single-line field, tidy paragraphs and lists elsewhere. `isProperNoun` keeps a known name's
-    /// capital when the dictation continues a sentence.
+    /// `fieldKind` shapes the text for the field first (`PasteFieldContext.adapt`): one line in a single-line field,
+    /// tidy paragraphs and lists elsewhere. `isProperNoun` keeps a known name's capital when the dictation continues
+    /// a sentence.
+    func returnForDrawings(started: PasteTargetSnapshot?) async {
+        guard AXIsProcessTrusted(), let home = started?.bundleId, isEditableTextElement(started?.focusedElement),
+              NSWorkspace.shared.frontmostApplication?.bundleIdentifier != home,
+              !isEditableTextElement(currentPasteTargetSnapshot().focusedElement), !isFocusedElementSecure(),
+              let app = NSRunningApplication.runningApplications(withBundleIdentifier: home).first, !app.isTerminated else { return }
+        app.activate()
+        for _ in 0..<20 {
+            try? await Task.sleep(for: .milliseconds(50))
+            if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == home { break }
+        }
+        // The window's own field needs a moment to have the keyboard again.
+        try? await Task.sleep(for: .milliseconds(150))
+        Telemetry.signal("draw.returned", NSWorkspace.shared.frontmostApplication?.bundleIdentifier == home ? "ok" : "refused")
+    }
+
+    /// A caret that sits short of the end by no more than the number of line breaks in the text is at the end.
+    static func webCaret(_ selection: NSRange, in field: String) -> NSRange {
+        let ns = field as NSString
+        let breaks = field.utf16.filter { $0 == 10 || $0 == 13 }.count
+        let end = ns.length - field.utf16.reversed().prefix(while: { $0 == 10 || $0 == 13 }).count
+        let missing = end - selection.location
+        guard selection.length == 0, selection.location >= 0, missing > 0, missing <= breaks,
+              !ns.substring(with: NSRange(location: selection.location, length: missing)).contains(where: \.isNewline) else { return selection }
+        return NSRange(location: end, length: 0)
+    }
+
+    static func newLineEnd(_ selection: NSRange, in field: String) -> (field: String, selection: NSRange)? {
+        let words = String(field.reversed().drop(while: \.isNewline).reversed())
+        let end = words.utf16.count
+        let breaks = field.utf16.filter { $0 == 10 || $0 == 13 }.count
+        guard selection.length == 0, end > 0, selection.location >= end - breaks else { return nil }
+        return (words + "\n", NSRange(location: end + 1, length: 0))
+    }
+
+    /// The spot right after the last paste, in a field that still ends with it. Web editors report the caret a few
+    /// characters short, or after a line break of their own that is not in the text. `nil` when the text ends
+    /// differently or the caret is really somewhere else.
+    static func pastedEnd(_ selection: NSRange, in field: String, tail: String?) -> (field: String, selection: NSRange)? {
+        guard let tail, selection.length == 0, selection.location >= 0 else { return nil }
+        let trimmed = String(field.reversed().drop(while: \.isNewline).reversed())
+        // Line breaks inside the text come back in different numbers, so only the words are compared.
+        let words = { (value: String) in String(value.filter { !$0.isWhitespace }.suffix(24)) }
+        let wanted = words(tail)
+        guard wanted.count >= 3, words(String(trimmed.suffix(200))).hasSuffix(wanted) else { return nil }
+        let end = trimmed.utf16.count
+        let extra = field.utf16.count - end
+        let breaks = trimmed.utf16.filter { $0 == 10 || $0 == 13 }.count
+        guard selection.location >= end - breaks - 8, extra <= 1 || selection.location <= end else { return nil }
+        return (trimmed, NSRange(location: end, length: 0))
+    }
+
     static func resolvedInsertion(_ text: String, field: String?, selection: NSRange?,
                                   preFormatted: Bool, bundleID: String?, rememberedEnd: Character? = nil,
                                   fieldKind: PasteFieldKind = .unknown,
@@ -568,6 +708,10 @@ class CursorPaster {
         func withoutFinalPeriod(_ value: String) -> String {
             value.hasSuffix(".") && !value.hasSuffix("..") && !value.hasSuffix("\u{2026}") && !hasAbbreviationEnding(value)
                 ? String(value.dropLast()) : value
+        }
+        /// Several sentences are a thought of their own: their last full stop stays.
+        func hasInnerSentenceEnd(_ value: String) -> Bool {
+            value.range(of: #"[.!?…]\s+\S"#, options: .regularExpression) != nil
         }
         func isOpeningDelimiter(_ ch: Character) -> Bool {
             let cat = ch.unicodeScalars.first?.properties.generalCategory
@@ -655,7 +799,7 @@ class CursorPaster {
         let continuesSentence = lastMeaningful.map { !$0.isNewline && !sentenceEnd.contains($0) } ?? false
         if !preFormatted && !insideLiteral && !insideContraction {
             if !body.contains(where: \.isNewline) && !startsBlock && !endsBlock
-                && (messaging || code || continuesSentence) {
+                && (messaging || code || (continuesSentence && !hasInnerSentenceEnd(body))) {
                 body = withoutFinalPeriod(body)
             }
             if edit.isEmpty && !joinsLeft && !startsBlock {
@@ -727,16 +871,15 @@ class CursorPaster {
     }
 
     /// The remembered paste applies only within this window, in the same app.
-    static let rememberedPasteWindow: TimeInterval = 60
+    static let rememberedPasteWindow: TimeInterval = 600
 
-    /// A click or app switch invalidates an unknown caret even within the same field.
-    /// Electron may re-wrap its editor, so without either event a matching title can stand in for AX identity.
+    /// A pressed key ends it: the text may have been sent or changed.
     static func rememberedPasteApplies(recordedBundle: String?, currentBundle: String?, age: TimeInterval,
-                                       sameField: Bool?, sameWindowTitle: Bool?,
-                                       interactionSincePaste: Bool) -> Bool {
+                                       sameField: Bool?, sameWindowTitle: Bool?, interactionSincePaste: Bool,
+                                       sameBox: Bool? = nil, typedSincePaste: Bool = false) -> Bool {
         guard let recordedBundle, recordedBundle == currentBundle, age >= 0, age <= rememberedPasteWindow,
-              !interactionSincePaste else { return false }
-        return sameField == true || sameWindowTitle == true
+              !typedSincePaste else { return false }
+        return sameField == true || (sameWindowTitle == true && (!interactionSincePaste || sameBox == true))
     }
 
     // MARK: - Messaging app detection
@@ -897,15 +1040,25 @@ class CursorPaster {
 
     private func scheduleClipboardRestore(_ pasteboard: NSPasteboard, from saved: ClipboardContents,
                                           ownedCount: Int, delay: TimeInterval,
+                                          undecided: @escaping () -> Bool = { false },
                                           mayRestore: @escaping () -> Bool = { true },
                                           onFinished: @escaping () -> Void = {}) {
         pendingClipboardRestore = (saved, ownedCount)
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            // Not known yet whether the paste landed: the words stay on the clipboard until the last look.
+            if undecided(), let self, pasteboard.changeCount == ownedCount {
+                self.scheduleClipboardRestore(pasteboard, from: saved, ownedCount: ownedCount,
+                                              delay: max(0.2, PasteReadback.lastLookDelay - delay + 0.1),
+                                              undecided: undecided, mayRestore: mayRestore, onFinished: onFinished)
+                return
+            }
             // Runs whether the clipboard was restored, superseded, or the paste was abandoned.
             defer { onFinished() }
             guard let self else { return }
             if self.pendingClipboardRestore?.changeCount == ownedCount { self.pendingClipboardRestore = nil }
-            guard mayRestore(), pasteboard.changeCount == ownedCount else { return }
+            guard Self.shouldRestoreClipboard(mayRestore: mayRestore(),
+                                              currentChangeCount: pasteboard.changeCount,
+                                              ownedCount: ownedCount) else { return }
             self.restoreClipboard(pasteboard, from: saved)
         }
     }
@@ -930,12 +1083,7 @@ class CursorPaster {
     /// on those bindings. Also explicitly zero local-mod suppression flags so
     /// the OS doesn't merge held modifiers into our keystrokes.
     ///
-    /// 21 Nov 2026: the source no longer mutes the real keyboard. It used to keep local
-    /// keyboard events out for 0.25 s after every synthetic Cmd-V / Cmd-C / Cmd-Z / Return /
-    /// typed chunk (the default suppression interval, with a filter that let only mouse and
-    /// system keys through), so keys Jordan typed right after a paste or an Opt+1 copy were
-    /// dropped ("it kicks me off of my keyboard"). The private state pool and the explicit
-    /// flags on each event already keep held modifiers out of our keystrokes.
+    /// The private state pool and the explicit flags on each event already keep held modifiers out of our keystrokes.
     private func makeIsolatedEventSource() -> CGEventSource? { Self.isolatedEventSource() }
 
     static func isolatedEventSource() -> CGEventSource? {
@@ -947,6 +1095,12 @@ class CursorPaster {
                 [.permitLocalMouseEvents, .permitLocalKeyboardEvents, .permitSystemDefinedEvents], state: state)
         }
         return src
+    }
+
+    /// One ⌘V for a Draw picture that is already on the clipboard. Never into a password field.
+    func pressPasteForDrawing() -> Bool {
+        guard AXIsProcessTrusted(), !isFocusedElementSecure() else { return false }
+        return simulatePaste()
     }
 
     private func simulatePaste() -> Bool {
@@ -1028,15 +1182,6 @@ class CursorPaster {
 
     // MARK: - Accessibility Permission
 
-    static func hasAccessibilityPermission() -> Bool {
-        AXIsProcessTrusted()
-    }
-
-    static func requestAccessibilityPermission() {
-        let options = [kAXTrustedCheckOptionPrompt.takeRetainedValue(): true] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(options)
-    }
-
     // MARK: - Paste verification & secure-field detection
 
     /// Snapshot of (frontmost app bundle id, focused AX element identity)
@@ -1105,17 +1250,14 @@ class CursorPaster {
         return PasteTargetSnapshot(bundleId: bundleId, focusedElement: focused)
     }
 
-    /// Reads the field after a dispatched paste: at most two looks, and at most one
-    /// typed insertion, only when the text clearly did not land. The paste is never
-    /// repeated. A verified or unknown result types nothing.
+    /// A verified or unknown result inserts nothing.
     private func readBackPaste(before: PasteFieldLook, expected: PasteTargetSnapshot, inserted: String,
-                               range: NSRange?, firstVerdict: PasteVerdict?, editableAtPaste: Bool,
-                               mayType: @escaping () -> Bool,
+                               range: NSRange?, firstVerdict: PasteVerdict?, look: Int = 0, editableAtPaste: Bool,
+                               mayType: @escaping () -> Bool, pasteAgain: (() -> Bool)?,
                                onVerdict: ((PasteVerdict) -> Void)?, onFailure: @escaping () -> Void) {
-        // Look 1 at 0.2 s after the paste, look 2 at 0.3 s (end of the 300 ms confirmation window).
-        let delay = firstVerdict == nil
-            ? PasteReadback.firstLookDelay
-            : PasteReadback.secondLookDelay - PasteReadback.firstLookDelay
+        let times = [0, PasteReadback.firstLookDelay, PasteReadback.secondLookDelay, PasteReadback.lastLookDelay,
+                     PasteReadback.lastLookDelay + PasteReadback.repeatLookDelay]
+        let delay = times[look + 1] - times[look]
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             let now = self.currentPasteTargetSnapshot()
@@ -1123,23 +1265,36 @@ class CursorPaster {
             // Focus moved away: another app, or no focused element any more. An element swap inside
             // the same app is not counted, since Electron re-wraps the same editor.
             let focusAway = now.bundleId != expected.bundleId || now.focusedElement == nil
+            // Focus that is gone by the second look means the paste had nowhere to go.
+            let lastLook = look >= 2 || (look == 1 && focusAway)
             let after = PasteFieldLook(value: sameTarget ? self.currentText(of: now) : nil,
                                        caret: sameTarget ? self.selectedRange(of: now) : nil, sameTarget: sameTarget)
             let verdict = PasteReadback.verdict(before: before, after: after, inserted: inserted, replacing: range)
             // Checked only when a typed fallback could actually run.
-            let canType = firstVerdict == .notLanded && verdict == .notLanded
-                && PasteReadback.canType(inserted) && !self.isFocusedElementSecure() && mayType()
-            let step = PasteReadback.nextStep(verdict: verdict, firstVerdict: firstVerdict, canType: canType)
+            let mayInsert = lastLook && pasteAgain != nil && firstVerdict == .notLanded && verdict == .notLanded
+                && !self.isFocusedElementSecure() && mayType()
+            let step = PasteReadback.nextStep(verdict: verdict, firstVerdict: firstVerdict,
+                                              canType: mayInsert && PasteReadback.canType(inserted), canPaste: mayInsert, lastLook: lastLook)
             switch step {
             case .lookAgain:
-                print("[VOICE-PASTE] readback: \(verdict) at first look, looking again")
+                print("[VOICE-PASTE] readback: \(verdict) at look \(look + 1), looking again")
+                // One look that was not "nothing changed" is enough to never type.
+                let soFar = firstVerdict == nil || verdict != .notLanded ? verdict : firstVerdict
                 self.readBackPaste(before: before, expected: expected, inserted: inserted, range: range,
-                                   firstVerdict: verdict, editableAtPaste: editableAtPaste, mayType: mayType,
-                                   onVerdict: onVerdict, onFailure: onFailure)
+                                   firstVerdict: soFar, look: look + 1, editableAtPaste: editableAtPaste, mayType: mayType,
+                                   pasteAgain: pasteAgain, onVerdict: onVerdict, onFailure: onFailure)
+            case .pasteOnce:
+                let sent = pasteAgain?() ?? false
+                print("[VOICE-PASTE] readback: not landed after every look; pasted once more ok=\(sent)")
+                Telemetry.signal("paste.readback", "pasted_again", ["sent": sent, "chars": inserted.count])
+                guard sent else { onVerdict?(.notLanded); onFailure(); return }
+                self.readBackPaste(before: before, expected: expected, inserted: inserted, range: range,
+                                   firstVerdict: .notLanded, look: 3, editableAtPaste: editableAtPaste, mayType: mayType,
+                                   pasteAgain: nil, onVerdict: onVerdict, onFailure: onFailure)
             case .typeOnce:
                 // Typing does not write the clipboard, so the restore timer is not affected.
                 let typed = self.typeText(inserted)
-                print("[VOICE-PASTE] readback: not landed after two looks; typed once ok=\(typed)")
+                print("[VOICE-PASTE] readback: not landed after every look; typed once ok=\(typed)")
                 Telemetry.signal("paste.readback", "typed_fallback", ["typed": typed, "chars": inserted.count])
                 // A typed insertion is not verified, so nothing is learned from it.
                 onVerdict?(.unknown)
@@ -1151,7 +1306,8 @@ class CursorPaster {
                 let appVerifiedBefore = PasteReadback.appHasVerified(bundleID: expected.bundleId)
                 if final == .verified { PasteReadback.recordVerified(bundleID: expected.bundleId) }
                 // Say so, once, only when the outcome is a likely failure (see needsCopiedNotice).
-                if PasteReadback.needsCopiedNotice(final: final, typed: false, editableAtPaste: editableAtPaste,
+                let movedOn = look == 2 && focusAway && firstVerdict != .notLanded
+                if !movedOn, PasteReadback.needsCopiedNotice(final: final, typed: false, editableAtPaste: editableAtPaste,
                                                    focusAway: focusAway, appVerifiedBefore: appVerifiedBefore) {
                     onFailure()
                 }
@@ -1265,7 +1421,6 @@ class CursorPaster {
         var context: PasteFieldContext.SelectionContext = PasteFieldContext.SelectionContext()
         /// The app's own copy when it holds blank lines that Accessibility dropped (Chromium paragraph editors).
         var layoutText: String? = nil
-        /// What is polished and pasted: the user's real layout when known, else the Accessibility text.
         var polishText: String { layoutText ?? text }
 
         static func sliceContext(in fullText: String, nsRange: NSRange,
@@ -1330,8 +1485,6 @@ class CursorPaster {
     func captureSelectionForPolish() -> SelectionSnapshot? {
         guard !fnSecureInputOn() else { return nil }
         if var viaAX = captureSelection() {
-            // Chromium drops empty paragraphs from AX text ("a\n\nb" reads "a\nb"): for a multi-line selection
-            // in a web/Electron editor, the app's own copy says where the user's blank lines are (29 Nov 2026).
             if Self.flattensBlankLines(bundleID: viaAX.target.bundleId), viaAX.text.contains(where: \.isNewline),
                let menuScope = copySelectionScope(), let copied = copySelectionViaEditMenu(in: menuScope),
                let layout = PasteFieldContext.richerLayout(copied: copied, axText: viaAX.text) {
@@ -1387,8 +1540,6 @@ class CursorPaster {
                 || Self.slowPasteAppHints.contains { id.lowercased().contains($0) }
         } ?? false
         if let axText {
-            // Chromium's selected text can drop paragraph breaks entirely ("first linesecond line") while the
-            // field value keeps them, so a multi-line field also goes to the app's own copy first.
             let fieldHasBreak = isBrowserOrElectron && (currentText(of: scope.target)?.contains(where: \.isNewline) ?? false)
             if isBrowserOrElectron && (axText.contains(where: \.isNewline) || fieldHasBreak),
                let menuScope = copySelectionScope(), let copied = copySelectionViaEditMenu(in: menuScope) {
@@ -1487,10 +1638,6 @@ class CursorPaster {
         let window: AXUIElement
     }
 
-    /// The field may be missing: Electron apps (T3 Code, Slack, Discord) expose no focused element until an
-    /// assistive app asks for their web tree, but their Edit menu and focused window are native and readable.
-    /// 21 Nov 2026: requiring a field here skipped Edit > Copy in T3 Code, so Opt+1 fell to a Cmd-C sent while
-    /// Option was still held and showed "Couldn't read selected text" (events.jsonl 17:38Z, method none).
     private func copySelectionScope() -> CopySelectionScope? {
         guard AXIsProcessTrusted(), !fnSecureInputOn(),
               let front = NSWorkspace.shared.frontmostApplication, let bundleID = front.bundleIdentifier,
@@ -1640,22 +1787,6 @@ class CursorPaster {
         return PasteFieldContext.multiLineComposerBundles.contains(id) || slowPasteAppHints.contains { lower.contains($0) }
     }
 
-    @MainActor
-    private func waitForPolishTextExact(_ expectedFullText: String, in target: PasteTargetSnapshot) async -> Bool {
-        guard target.focusedElement != nil else { return false }
-        let clock = ContinuousClock()
-        let started = clock.now
-        let deadline = started.advanced(by: .milliseconds(500))
-        for milliseconds in [35, 90, 170, 290, 450] {
-            do { try await clock.sleep(until: started.advanced(by: .milliseconds(milliseconds))) }
-            catch { return false }
-            guard !Task.isCancelled, clock.now < deadline else { return false }
-            // Editors may store spaces and line breaks their own way (no-break spaces, CRLF).
-            if let current = currentText(of: target), PasteFieldContext.sameFieldText(current, expectedFullText) { return true }
-        }
-        return false
-    }
-
     /// After a paste over a selection read without a range (Electron, Chrome): true once the field's value
     /// holds the new text, false when the value stayed readable and still holds only the old text, nil when
     /// the field cannot be read. Spaces and line breaks are compared the way the editor may store them.
@@ -1732,6 +1863,12 @@ class CursorPaster {
     func isFocusedElementSecure() -> Bool {
         guard AXIsProcessTrusted() else { return false }
         return isSecureField(currentPasteTargetSnapshot().focusedElement)
+    }
+
+    func editableTargetNow() -> PasteTargetSnapshot? {
+        let now = currentPasteTargetSnapshot()
+        guard isEditableTextElement(now.focusedElement), !isSecureField(now.focusedElement) else { return nil }
+        return now
     }
 
     /// Whether a focused element takes typed text: a text role, or a settable value or selection.

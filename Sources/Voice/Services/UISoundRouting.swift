@@ -2,11 +2,9 @@
 //
 // Picks the output device for Flow's start, stop, done and notice earcons.
 //
-// WHY: the earcons used to go to the default output. When that output is AirPlay
-// (VELA speakers) or Bluetooth, the signal takes about 2 s to arrive, so the
-// earcon sounds late. UI sounds belong on the system alert output
-// (kAudioHardwarePropertyDefaultSystemOutputDevice). If that device is itself a
-// high-latency one, the built-in speakers take the sound instead.
+// WHY: the earcons used to go to the default output. UI sounds belong on the system alert output
+// (kAudioHardwarePropertyDefaultSystemOutputDevice). If that device is itself a high-latency one, the built-in
+// speakers take the sound instead.
 
 import CoreAudio
 import Foundation

@@ -5,7 +5,6 @@
 import Foundation
 
 struct CleanupEngineStatus: Equatable {
-    /// Short name shown to Jordan: "DOSE1 T1", "S1-mini", "Qwen3" or "Off".
     let name: String
     let ready: Bool
     /// One plain line for Settings.
@@ -30,6 +29,11 @@ struct CleanupEngineStatus: Equatable {
             return generalStatus(general)
         }
         switch effective {
+        case "qwen4-mac":
+            return CleanupEngineStatus(name: Qwen4Local.backendLabel, ready: Qwen4Local.installed,
+                                       detail: Qwen4Local.backend == .swift
+                                           ? "Editor on a second machine. No model loaded on this Mac."
+                                           : "Local Mac editor. Loads on demand. No remote fallback.")
         case WhisperNowTunedPolisher.settingValue:
             let installed = WhisperNowTunedPolisher.isInstalled
             if WhisperNowTunedPolisher.usesT2Contracts && !WhisperNowTunedPolisher.supportsCleanupControls {

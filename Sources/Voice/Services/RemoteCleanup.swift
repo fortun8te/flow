@@ -1,5 +1,3 @@
-// Flow: long-dictation cleanup on Jordan's Windows PC (RTX 5080), over the LAN only.
-//
 // The PC serves the same T4 model that Flow runs on the Mac, with more time per reply. Its answer is
 // treated exactly like a local T4 answer: the same content guard and negation check (WhisperNowCleanupDecision),
 // an English check on input and output, and the same minimal postprocessor. The caller then runs the usual
@@ -29,7 +27,6 @@ enum RemoteCleanup {
 
     static var isEnabled: Bool {
         let defaults = UserDefaults.standard
-        // Off unless turned on: Jordan does not want dictations sent to the PC (21 Nov 2026).
         return defaults.object(forKey: settingKey) == nil ? false : defaults.bool(forKey: settingKey)
     }
 
@@ -57,7 +54,6 @@ enum RemoteCleanup {
         guard isEnabled, cleanupLevel != "none", Qwen3Polisher.isEnabled,
               Qwen3Polisher.effectiveAutomaticCleanupModel == WhisperNowTunedPolisher.settingValue,
               WhisperNowTunedPolisher.usesT4, !WhisperNowTunedPolisher.usesT2Contracts,
-              // A general model picked in PURE (24 Nov 2026) is tried locally first; the PC would bypass it.
               GeneralCleanupModel.selectedEntry == nil else { return nil }
         let input = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let words = input.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" }).count
@@ -84,7 +80,6 @@ enum RemoteCleanup {
         }
         guard await client.isHealthy(base: base, token: token) else { report("unavailable"); return nil }
         let budget = WhisperNowTunedPolisher.tokenBudget(for: input)
-        // The same control line the local server gets, with this dictation's own styling and app context (28 Nov 2026).
         let prompt = WhisperNowTunedPolisher.t4Prompt(input, styling: personalityStyle,
                                                       context: WhisperNowTunedPolisher.t4Context(appContextLabel))
         guard let raw = await client.clean(prompt, base: base, token: token, maxTokens: budget, timeout: timeout) else {

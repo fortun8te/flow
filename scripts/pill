@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""The pill's workbench: look at any state, try a value on the running pill, compare, save.
+
+  scripts/pill states                     every state you can render
+  scripts/pill tokens [WORD]              every number and sentence of the pill (WORD filters)
+  scripts/pill set workWidth 90 [k v ...] try values; the running Flow follows at once, nothing is built
+  scripts/pill set say.pasted "Done"      the same for a sentence
+  scripts/pill reset [NAME ...]           forget all trial values, or these
+  scripts/pill status                     what is being tried now
+  scripts/pill save                       write the trial values into PillTokens.swift
+  scripts/pill render [STATE ...]         one picture with every state (or these: 07 09 17-pasted)
+        --skin jet  --dock bottom|left|top...  --backdrop dark|light|busy  --out DIR
+  scripts/pill compare [STATE ...]        the saved pill beside the one being tried
+  scripts/pill film NAME                  a recorded change, frame by frame
+  scripts/pill studio                     a window with every state, slider and sentence (opens on the screen:
+                                          only when someone asks for it)
+        --picture FILE.png                a picture of that window instead, nothing on the screen
+  scripts/pill check                      the pill's tests
+  scripts/pill build                      build the preview app again now
+
+Everything runs in a separate preview app: it never listens, records or pastes, and never touches the installed Flow
+except for the trial values. Guide: docs/PILL_ENGINE.md
+"""
+import json, os, plistlib, re, shutil, subprocess, sys, tempfile, time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PILL = ROOT / "Sources/Voice/Views/Pill"
+TABLE = PILL / "PillTokens.swift"
+TRIAL = Path(os.environ.get("FLOW_PILL_TUNING") or Path.home() / "Library/Application Support/VOICE/pill/trial.json")
+WORK = Path(os.environ.get("FLOW_PILL_WORK") or Path.home() / "Library/Caches/flow-pill")
+APP = WORK / "Pill Preview.app"
+PRODUCTS = ROOT / ".build/out/Products/Debug"
+
+NUMBER = re.compile(r'^(?P<head>\s*case \.(?P<name>\w+): Spec\()(?P<value>-?[\d.]+)(?P<tail>, (?P<low>-?[\d.]+)\.\.\.(?P<high>-?[\d.]+), \.(?P<group>\w+), "(?P<help>.*)"\))$')
+WORD = re.compile(r'^(?P<head>\s*case \.(?P<name>\w+): Spec\()(?P<value>"(?:[^"\\]|\\.)*")(?P<tail>, "(?P<help>.*)"\))$')
+
+
+def fail(text):
+    sys.exit(text)
+
+
+def table():
+    """Every row of PillTokens.swift by name: what `set` checks against and `save` rewrites."""
+    rows = {}
+    for index, line in enumerate(TABLE.read_text().split("\n")):
+        if m := NUMBER.match(line):
+            rows[m["name"]] = dict(line=index, match=m, value=float(m["value"]), low=float(m["low"]), high=float(m["high"]),
+                                   group=m["group"], help=m["help"])
+        elif m := WORD.match(line):
+            rows["say." + m["name"]] = dict(line=index, match=m, value=json.loads(m["value"]), group="say", help=m["help"])
+    return rows
+
+
+def trial():
+    try:
+        found = json.loads(TRIAL.read_text())
+        return found if isinstance(found, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def replace(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fresh = path.with_name(f".{path.name}.{os.getpid()}")
+    fresh.write_text(text)
+    if path.exists():
+        shutil.copymode(path, fresh)
+    os.replace(fresh, path)
+
+
+def write_trial(values):
+    replace(TRIAL, json.dumps(values, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+
+
+def plain(value):
+    return value if isinstance(value, str) else f"{value:g}"
+
+
+def nearest(name, rows):
+    import difflib
+    close = difflib.get_close_matches(name, rows, 3, 0.4)
+    return f"No value called {name}." + (f" Did you mean {', '.join(close)}?" if close else " See: scripts/pill tokens")
+
+
+def do_tokens(args):
+    rows, now = table(), trial()
+    find = args[0].lower() if args else ""
+    shown = None
+    for name, row in rows.items():
+        if find and find not in f"{name} {row['group']} {row['help']} {row['value']}".lower():
+            continue
+        if row["group"] != shown:
+            shown = row["group"]
+            print(f"\n{shown}")
+        limits = "" if shown == "say" else f"  [{row['low']:g} to {row['high']:g}]"
+        tried = f"  (trying {plain(now[name])})" if name in now else ""
+        print(f"  {name:18} {plain(row['value'])}{limits}{tried}  {row['help']}")
+
+
+def do_set(args):
+    if not args or len(args) % 2:
+        fail("scripts/pill set NAME VALUE [NAME VALUE ...]")
+    rows, values = table(), trial()
+    for name, given in zip(args[::2], args[1::2]):
+        row = rows.get(name) or fail(nearest(name, rows))
+        if row["group"] == "say":
+            value = given.strip() or fail(f"{name} needs words")
+            if len(value) > 60:
+                fail(f"{name} is too long for the pill (60 characters at most)")
+        else:
+            try:
+                value = float(given)
+            except ValueError:
+                fail(f"{name} needs a number")
+            if not row["low"] <= value <= row["high"]:
+                fail(f"{name} looks right from {row['low']:g} to {row['high']:g}. To go further, widen its range in PillTokens.swift")
+        if value == row["value"]:
+            values.pop(name, None)
+        else:
+            values[name] = value
+        print(f"{name}: {plain(row['value'])} -> {plain(value)}")
+    write_trial(values)
+
+
+def do_reset(args):
+    values = trial()
+    for name in args:
+        if name not in values:
+            fail(f"{name} is not being tried")
+        values.pop(name)
+    write_trial(values if args else {})
+    print("Back to the saved pill." if not args else "Done.")
+
+
+def do_status(_):
+    rows, values = table(), trial()
+    if not values:
+        return print("Nothing is being tried: the pill is as saved.")
+    for name, value in values.items():
+        print(f"{name}: {plain(rows[name]['value']) + ' -> ' if name in rows else 'unknown name, '}{plain(value)}")
+
+
+def do_save(_):
+    rows, values = table(), trial()
+    if not values:
+        return print("Nothing to save.")
+    unknown = [name for name in values if name not in rows]
+    if unknown:
+        fail("Not in PillTokens.swift: " + ", ".join(unknown))
+    lines = TABLE.read_text().split("\n")
+    for name, value in values.items():
+        row, m = rows[name], rows[name]["match"]
+        if row["group"] == "say":
+            text = '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
+        else:
+            text = f"{round(min(row['high'], max(row['low'], float(value))), 3):g}"
+        lines[row["line"]] = m["head"] + text + m["tail"]
+        print(f"{name}: {plain(row['value'])} -> {plain(value)}")
+    replace(TABLE, "\n".join(lines))
+    # The installed Flow was built with the old table: it keeps the trial values until the next install.
+    if "--keep" not in _:
+        print("Saved in PillTokens.swift. The trial stays on until Flow is installed with it; then: scripts/pill reset")
+
+
+# The preview app
+
+def newest_source():
+    folders = [ROOT / "Sources", ROOT / "Package.swift"]
+    times = [f.stat().st_mtime for f in folders if f.is_file()]
+    for folder in folders:
+        times += [p.stat().st_mtime for p in folder.rglob("*") if p.is_file()]
+    return max(times)
+
+
+def do_build(_, force=True):
+    binary = PRODUCTS / "Flow"
+    if force or not binary.exists() or binary.stat().st_mtime < newest_source():
+        print("Building the preview...", flush=True)
+        done = subprocess.run(["swift", "build"], cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if done.returncode:
+            errors = [line for line in done.stdout.split("\n") if "error:" in line]
+            fail("\n".join(dict.fromkeys(errors)) or done.stdout[-3000:])
+        os.utime(binary)
+    contents, resources = APP / "Contents", APP / "Contents/Resources"
+    (contents / "MacOS").mkdir(parents=True, exist_ok=True)
+    resources.mkdir(exist_ok=True)
+    info = dict(CFBundleExecutable="Flow", CFBundleIdentifier="com.fortun8te.flow.pillpreview", CFBundleName="Pill Preview",
+                CFBundlePackageType="APPL", CFBundleShortVersionString="1", NSHighResolutionCapable=True, LSUIElement=True,
+                LSMinimumSystemVersion="14.0", ATSApplicationFontsPath="Fonts")
+    (contents / "Info.plist").write_bytes(plistlib.dumps(info))
+    target = contents / "MacOS/Flow"
+    if not target.exists() or target.stat().st_mtime != binary.stat().st_mtime:
+        fresh = contents / "MacOS/.Flow"
+        shutil.copy2(binary, fresh)
+        os.replace(fresh, target)
+    own = PRODUCTS / "Voice_Voice.bundle/Contents/Resources"
+    # The glass shaders and the fonts are looked for in the app itself.
+    shutil.copy2(own / "default.metallib", resources / "default.metallib")
+    if (ROOT / "Sources/Voice/Resources/Fonts").is_dir():
+        shutil.copytree(ROOT / "Sources/Voice/Resources/Fonts", resources / "Fonts", dirs_exist_ok=True)
+    for bundle in PRODUCTS.glob("*.bundle"):
+        for place in (resources, contents / "MacOS"):
+            link = place / bundle.name
+            if link.is_symlink() and os.readlink(link) != str(bundle):
+                link.unlink()
+            if not link.exists():
+                link.symlink_to(bundle)
+    return target
+
+
+def options(args):
+    chosen, names, index = {}, [], 0
+    while index < len(args):
+        if args[index].startswith("--"):
+            if index + 1 >= len(args):
+                fail(f"{args[index]} needs a value")
+            chosen[args[index][2:]] = args[index + 1]
+            index += 2
+        else:
+            names.append(args[index])
+            index += 1
+    unknown = set(chosen) - {"skin", "dock", "backdrop", "out", "wait"}
+    if unknown:
+        fail("Unknown: --" + ", --".join(unknown))
+    return chosen, names
+
+
+def scenes():
+    text = (PILL / "PillInspection.swift").read_text()
+    return re.findall(r'\.init\(name: "(\d\d-[\w-]+)"', text[text.index("struct PillInspectionScene"):text.index("enum PillInspectionStage")])
+
+
+DOCKS = {"bottom": "bottomCenter", "top": "topCenter"}
+
+
+def draw(names, chosen, out, extra=None):
+    program = do_build(None, force=False)
+    out.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, FLOW_INSPECTION_SKIN=chosen.get("skin", "jet"), FLOW_INSPECTION_SHEET="1", FLOW_INSPECTION_STRIPS="0",
+               FLOW_INSPECTION_DOCK=DOCKS.get(chosen.get("dock", "bottom"), chosen.get("dock", "bottom")),
+               FLOW_INSPECTION_WAIT=chosen.get("wait", "1.0"))
+    if chosen.get("backdrop") != "all":
+        env["FLOW_INSPECTION_BACKDROP"] = chosen.get("backdrop", "dark")
+    if names:
+        env["FLOW_INSPECTION_ONLY"] = ",".join(names)
+    env.update(extra or {})
+    done = subprocess.run([str(program), "--render-pill-inspection", str(out)], env=env, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if done.returncode:
+        fail(done.stdout[-2000:] or f"The preview stopped ({done.returncode})")
+
+
+def fresh_folder(chosen, kind):
+    return Path(chosen["out"]).expanduser() if chosen.get("out") else WORK / kind / time.strftime("%H%M%S")
+
+
+def do_states(_):
+    print("\n".join(scenes()))
+
+
+def known(names):
+    every = scenes()
+    for name in names:
+        if not any(scene.startswith(name) for scene in every):
+            fail(f"No state starts with {name}. See: scripts/pill states")
+    return names
+
+
+def do_render(args):
+    chosen, names = options(args)
+    out = fresh_folder(chosen, "render")
+    draw(known(names), chosen, out)
+    print(out / "sheet.png")
+
+
+def do_compare(args):
+    chosen, names = options(args)
+    if not trial():
+        fail("Nothing is being tried. First: scripts/pill set NAME VALUE")
+    names, out = known(names) or ["01", "03", "07", "09", "12", "13-polishing", "17", "19", "48"], fresh_folder(chosen, "compare")
+    draw(names, chosen, out / "saved", {"FLOW_PILL_TUNING": "/dev/null"})
+    draw(names, chosen, out / "trying", {"FLOW_PILL_TUNING": str(TRIAL)})
+    print(f"{out / 'saved/sheet.png'}\n{out / 'trying/sheet.png'}")
+
+
+def do_film(args):
+    chosen, names = options(args)
+    if len(names) != 1:
+        fail("scripts/pill film NAME")
+    out = fresh_folder(chosen, "film")
+    draw([], chosen, out, {"FLOW_INSPECTION_FILM": names[0]})
+    print(out)
+
+
+def do_studio(args):
+    program = do_build(None, force=False)
+    if args[:1] == ["--picture"] and len(args) == 2:
+        target = Path(args[1]).resolve()
+        subprocess.run([str(program), "--pill-studio", str(target)], timeout=60)
+        print(target)
+        return
+    log = open(WORK / "studio.log", "w")
+    subprocess.Popen([str(program), "--pill-studio"], env=dict(os.environ, FLOW_PILL_SCRIPT=str(Path(__file__).resolve())),
+                     stdout=log, stderr=log, start_new_session=True)
+    print("Pill Studio is open.")
+
+
+def do_check(_):
+    rows = table()
+    text = TABLE.read_text()
+    listed = len(re.findall(r"^\s*case \.\w+: Spec\(", text, re.M))
+    if listed != len(rows):
+        fail(f"{listed - len(rows)} rows in PillTokens.swift are not on one line in the usual shape")
+    sys.exit(subprocess.run(["swift", "test", "--filter", "Pill"], cwd=ROOT).returncode)
+
+
+DO = dict(states=do_states, tokens=do_tokens, set=do_set, reset=do_reset, status=do_status, save=do_save, render=do_render,
+          compare=do_compare, film=do_film, studio=do_studio, check=do_check, build=do_build)
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or sys.argv[1] not in DO:
+        print(__doc__.strip())
+        sys.exit(0 if len(sys.argv) < 2 or sys.argv[1] in ("help", "-h", "--help") else 2)
+    DO[sys.argv[1]](sys.argv[2:])

@@ -50,10 +50,9 @@ let package = Package(
             ],
             path: "Sources/Voice",
             resources: [
-                .copy("Resources/granite_server.py"),
-                .copy("Resources/moonshine_server.py"),
                 .copy("Resources/draft_decision_worker.py"),
                 .copy("Resources/meeting_notes.py"),
+                .copy("Resources/meeting_audio.py"),
                 .copy("Resources/ModelManifests"),
                 .copy("Resources/ModelNotices"),
                 // tinyfix real-word autocorrect weights (MIT, see TinyFix/LICENSE.txt).

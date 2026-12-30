@@ -12,6 +12,8 @@ enum DictationRetryService {
     enum Failure: Error, Equatable {
         case notFound, notADictation, audioMissing, modelNotReady, noSpeech, notRecognised
         case transcription(String), storage(String)
+        /// Background rescue only: the entry got its words, or was deleted, while the rescue was listening.
+        case alreadyFilled
 
         /// Plain wording; this is what PURE shows.
         var message: String {
@@ -24,6 +26,7 @@ enum DictationRetryService {
             case .notRecognised: return "The saved audio could not be read as text"
             case .transcription(let reason): return "Could not transcribe the saved audio: \(reason)"
             case .storage(let reason): return "Could not save the new text: \(reason)"
+            case .alreadyFilled: return "That dictation already has its words"
             }
         }
     }
@@ -42,8 +45,9 @@ enum DictationRetryService {
 
     /// Returns the new cleaned text on success. The row keeps its id, date,
     /// title and audio; its segments and `finalText` are replaced together.
+    /// `onlyIfWordless` never replaces words that are already there (background rescue).
     static func retry(id: UUID, storage: StorageService, transcription: TranscriptionService,
-                      formatter: TextFormatter) async -> Result<String, Failure> {
+                      formatter: TextFormatter, onlyIfWordless: Bool = false) async -> Result<String, Failure> {
         let url: URL
         switch audioURL(for: id, storage: storage) {
         case .success(let found): url = found
@@ -58,6 +62,7 @@ enum DictationRetryService {
         }
         guard transcription.isReady else { return .failure(.modelNotReady) }
 
+        await CohereWarmServer.shared.loadedForSavedAudio()
         let segments: [TranscriptSegment]
         do { segments = try await transcription.transcribeFile(url: url) }
         catch { return .failure(.transcription(error.localizedDescription)) }
@@ -89,8 +94,9 @@ enum DictationRetryService {
 
         do {
             // Saving also tells PURE that dictations changed (StorageService.onChange).
-            guard try storage.replaceDictationTranscript(id: id, segments: segments, finalText: finalText)
-            else { return .failure(.notFound) }
+            guard try storage.replaceDictationTranscript(id: id, segments: segments, finalText: finalText,
+                                                         onlyIfWordless: onlyIfWordless)
+            else { return .failure(onlyIfWordless ? .alreadyFilled : .notFound) }
         } catch { return .failure(.storage(error.localizedDescription)) }
         return .success(finalText)
     }

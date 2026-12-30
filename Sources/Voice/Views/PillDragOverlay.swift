@@ -132,24 +132,6 @@ enum PillDragSession {
     }
 }
 
-/// Wispr's five-bar logo: rounded 2.02-wide bars, outer ones full height, the middle three shorter.
-struct FlowLogoGlyph: Shape {
-    func path(in rect: CGRect) -> Path {
-        let sx = rect.width / 15, sy = rect.height / 14
-        let bars: [(x: CGFloat, top: CGFloat, bottom: CGFloat)] = [
-            (0, 0, 14), (3.034, 6.41, 12.593), (6.073, 2.29, 11.612), (9.104, 6.41, 12.593), (12.138, 0, 14)
-        ]
-        var path = Path()
-        for bar in bars {
-            let r = CGRect(x: rect.minX + bar.x * sx, y: rect.minY + bar.top * sy,
-                           width: 2.02 * sx, height: (bar.bottom - bar.top) * sy)
-            path.addRoundedRect(in: r, cornerSize: CGSize(width: r.width / 2, height: r.width / 2), style: .circular)
-        }
-        return path
-    }
-}
-
-
 /// The pointer from PURE's icon: a rounded dart with a small notch, drawn in a unit square.
 struct PurePointerGlyph: Shape {
     func path(in rect: CGRect) -> Path {

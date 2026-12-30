@@ -1109,7 +1109,6 @@ enum StarterDictionary {
         "Inngest", "Trigger.dev", "Temporal",
         "AWS Amplify", "Flux CD", "Tekton",
         "Skaffold", "Tilt", "Garden", "kind", "k3s",
-        // Bare "Loki" left out: it biased the recognizer toward the name over "lowkey".
         "Tempo", "Honeycomb",
         "Sentry", "LogRocket", "BugSnag", "Rollbar",
 
@@ -1122,7 +1121,7 @@ enum StarterDictionary {
         "EOD", "EOW", "COB", "FYI", "ETA", "ASAP", "OOTO",
 
         // ========== PERSONAL/LIFESTYLE ==========
-        "Headspace", "Calm", "Strava", "Garmin", "Oura",
+        "Headspace", "Calm", "Strava", "Garmin", "Whoop", "Oura",
         "Fitbit", "Peloton", "Hydrow", "Tonal", "NordicTrack",
         "Spotify", "Apple Music", "YouTube Music", "Tidal", "Podcasts",
         "Audible", "Kindle", "Goodreads", "Letterboxd", "IMDb",
@@ -1607,7 +1606,7 @@ enum StarterDictionary {
         "anabolic window", "post-workout nutrition",
 
         // --- Wearables, labs & devices ---
-        "Oura Ring", "Oura",
+        "Oura Ring", "Oura", "Whoop", "Whoop strap",
         "Garmin", "Polar",
         "DEXA scan", "DEXA", "dual-energy X-ray absorptiometry",
         "body composition", "lean mass", "fat mass", "visceral fat",
@@ -2447,6 +2446,7 @@ enum StarterDictionary {
         "F45", "F45 Training", "ClassPass",
         "Strava", "Strava Segments", "KOM", "QOM",
         "Nike Run Club", "NRC", "Nike Training Club", "NTC",
+        "WHOOP", "WHOOP 4.0", "Whoop Recovery",
         "Garmin", "Garmin Fenix", "Garmin Forerunner", "Garmin Epix",
         "Polar", "Polar Vantage", "Polar Grit X",
         "Suunto", "Suunto Vertical", "Suunto Race",

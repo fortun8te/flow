@@ -41,8 +41,7 @@ public final class GroqPolisher {
 
     // MARK: - Config
 
-    /// API key read from UserDefaults. Returns nil (not empty string) when absent
-    /// so callers can distinguish "key not set" from "key is an empty string".
+    /// API key read from UserDefaults.
     public static var apiKey: String? {
         let stored = SecretStore.shared.read(.groq)
         // Groq keys start with "gsk_"

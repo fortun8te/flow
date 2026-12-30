@@ -75,17 +75,6 @@ enum WhisperNowContentGuard {
     // MARK: Guard (guard.py)
 
     /// nil = keep the model's output. `output` is the raw reply ("EMPTY" counts as empty).
-    ///
-    /// v2 (21 Nov 2026). The strict guard below rejected 38% of the cleanup model's outputs on the
-    /// 216-row dev set, mostly long or list-shaped dictations where one dropped "there's", "first" or
-    /// "five" counted as a cut, so Flow pasted the raw transcript (fillers, no paragraphs). This guard
-    /// checks what matters literally and the rest by coverage (after the T5P guard):
-    /// - links and emails must match exactly;
-    /// - every number in the transcript must survive (as digits or words), and none may be invented;
-    /// - names (capitalised mid-sentence words) must survive, allowing a spelling fix ("Quen" -> "Qwen");
-    /// - no negation may be lost ("I don't know" said as a filler may go);
-    /// - every sentence (or 14-word stretch) with at least 3 content words keeps at least half of them.
-    /// Dropped function words, list markers and reordering into a list no longer trip it.
     static func trip(source: String, output: String) -> Trip? {
         if let hard = hardTrip(source: source, output: output) { return hard }
         let out = output.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -109,19 +98,20 @@ enum WhisperNowContentGuard {
         if !inventedNumbers(source: spokenSource, output: out).isEmpty { return .number }
         let outputValues = spokenValues(out)
         for run in cardinalRuns(spokenSource) where compose(run).isDisjoint(with: outputValues) { return .number }
-        let outWords = Set(words(out))
+        var outWords = Set(words(out))
+        outWords.formUnion(gluedParts(source: source, outWords: outWords))
         for name in names(in: source) where !nameSurvives(name, in: outWords) && !excused.contains(name) { return .name }
         let idk = #"(?i)\bi\s+don['’]?t\s+know\b"#
         let negSource = replace(idk, in: source, with: " "), negOutput = replace(idk, in: out, with: " ")
-        if negationsLost(source: negSource, output: negOutput,
-                         deleted: editReasons(source: negSource, output: negOutput)) > 0 { return .negation }
+        let negDeleted = negSource == source && negOutput == out
+            ? deleted : editReasons(source: negSource, output: negOutput)
+        if negationsLost(source: negSource, output: negOutput, deleted: negDeleted) > 0 { return .negation }
         if languageChanged(source: source, output: out) { return .coverage }
         if !inventedSwearing(source: source, output: out).isEmpty { return .coverage }
         return nil
     }
 
-    /// Swear words in the cleanup that were never said (30 Nov 2026: "this should never happen" came back as
-    /// "this shit never happen"). Matched by stem, so "fucking" said allows "fucking" written.
+    /// Matched by stem, so "fucking" said allows "fucking" written.
     static let swearStems = ["fuck", "shit", "bitch", "damn", "crap", "dick", "piss", "bastard", "asshole", "cunt"]
     static func inventedSwearing(source: String, output: String) -> [String] {
         func found(_ text: String) -> [String: Int] {
@@ -157,9 +147,9 @@ enum WhisperNowContentGuard {
 
     static let coverageThreshold = 0.5
 
-    /// Long-dictation loss guard (22 Nov 2026). A cleanup that keeps under 85% of the source words for a
-    /// source of 40+ words has dropped content. On the 296-case bench, 13 of 118 long outputs fell under 85%,
-    /// and the coverage rule passed one 126-word case that lost a whole sentence and its closing clause.
+    /// A cleanup that keeps under 85% of the source words for a source of 40+ words has dropped content. On the
+    /// 296-case bench, 13 of 118 long outputs fell under 85%, and the coverage rule passed one 126-word case that
+    /// lost a whole sentence and its closing clause.
     static let shortenedRatio = 0.85
     static let shortenedMinimumWords = 40
 
@@ -205,9 +195,7 @@ enum WhisperNowContentGuard {
 
     /// The last-resort fallback: the transcript with only clear hesitation sounds removed.
     static func stripHesitations(_ source: String) -> String {
-        // A transcript that talks about a filler ("the word um") keeps it: this regex cannot tell a mention apart.
         if !DictationFinalPass.fillerMentions(source).isEmpty { return capitalisingLines(source) }
-        // Spaces and tabs only: line and paragraph breaks survive the fallback (21 Nov 2026).
         var text = replace(#"(?i)(?:,[ \t]*)?\b(?:um+|uh+|uhm|erm|hmm+)\b[,.]?[ \t]*"#,
                            in: capitaliseAfterRemovedOpeners(source), with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -218,8 +206,7 @@ enum WhisperNowContentGuard {
         return capitalisingLines(text)
     }
 
-    /// A hesitation that opened a sentence ("Ok. Uh, we go.") is removed, and the word after it now opens the
-    /// sentence, so that word takes the capital ("Ok. We go."). Only the sentence after a removed hesitation changes.
+    /// Only the sentence after a removed hesitation changes.
     static func capitaliseAfterRemovedOpeners(_ text: String) -> String {
         guard let rx = try? NSRegularExpression(
             pattern: #"([.!?])[ \t]+(?:,[ \t]*)?(?i:um+|uh+|uhm|erm|hmm+)\b[,.]?[ \t]*(\p{Ll})"#
@@ -255,7 +242,7 @@ enum WhisperNowContentGuard {
         etc bro idk lol thing things stuff whatever kind sort maybe probably actually basically literally pretty quite
         gonna wanna gotta lets let's well still even way bit lot little now right oh hey yo ok first second third
         there's that's what's i'll i'd we'll you'll it'll um uh uhm ehm erm hmm know mean
-        """.split(whereSeparator: { $0 == " " || $0 == "\n" }).map(String.init))
+        """.split(whereSeparator: { (c: Character) -> Bool in c == " " || c == "\n" }).map { String($0) })
 
     static func contentStems(_ text: String) -> Set<String> {
         Set(words(text).filter { w in
@@ -300,8 +287,6 @@ enum WhisperNowContentGuard {
         return counts
     }
 
-    /// Hesitations out and "hundred and sixty" joined, so "sixty um four" reads 64 and
-    /// "two hundred and sixty" reads 260.
     static func spokenNumberForm(_ text: String) -> String {
         let noHesitation = replace(#"(?i)\b(?:u+m+|u+h+m*|e+r+m+|e+h+m*|hmm+)\b[,.]?\s*"#, in: text, with: " ")
         return replace(#"(?i)\b(hundred|thousand|million|billion)\s+and\b"#, in: noHesitation, with: "$1")
@@ -351,6 +336,17 @@ enum WhisperNowContentGuard {
                 (part.count >= 4 && sameStem(part, w)) || (part.count >= 3 && closeSpelling(part, w))
             }
         }
+    }
+
+    static func gluedParts(source: String, outWords: Set<String>) -> Set<String> {
+        let said = words(source)
+        var out = Set<String>()
+        for size in 2...4 where said.count >= size {
+            for start in 0...(said.count - size) where outWords.contains(said[start..<(start + size)].joined()) {
+                out.formUnion(said[start..<(start + size)])
+            }
+        }
+        return out
     }
 
     /// Same first letter and one edit (two for words of five letters or more): a spelling fix
@@ -478,6 +474,10 @@ enum WhisperNowContentGuard {
             let joined = replace(#"\D"#, in: match, with: "")
             if !joined.isEmpty && joined.count < 12, let v = Int(joined) { values.insert(v) }
         }
+        // "32k" is thirty two thousand.
+        for match in matches(#"(?i)\b\d{1,6}k\b"#, in: text) {
+            if let v = Int(match.dropLast()) { values.insert(v * 1000) }
+        }
         var run: [String] = []
         for token in words(text) + ["<end>"] {
             if units[token] != nil || tens[token] != nil || scales[token] != nil {
@@ -516,6 +516,10 @@ enum WhisperNowContentGuard {
         out.formUnion(parts)
         if total != 0 { out.insert(add(total, (parts.last.map { $0 < 1000 ? $0 : 0 }) ?? 0)) }
         for (a, b) in zip(parts, parts.dropFirst()) { out.insert(add(mul(a, 100), b)) }
+        // Digits read out one by one ("five two" -> 52).
+        let digits = run.compactMap { units[$0] }
+        if digits.count == run.count, (2...9).contains(run.count), digits.allSatisfy({ $0 < 10 }),
+           let joined = Int(digits.map(String.init).joined()) { out.insert(joined) }
         return out
     }
 
@@ -530,7 +534,8 @@ enum WhisperNowContentGuard {
             let joined = replace(#"\D"#, in: core, with: "")
             let joinedOK = !joined.isEmpty && joined.count < 12 && Int(joined).map(values.contains) == true
             let partsOK = !parts.isEmpty && parts.allSatisfy(values.contains)
-            if !(joinedOK || partsOK) { bad.append(raw) }
+            let thousandsOK = raw.lowercased().hasSuffix("k") && Int(joined).map { values.contains(mul($0, 1000)) } == true
+            if !(joinedOK || partsOK || thousandsOK) { bad.append(raw) }
         }
         return bad
     }

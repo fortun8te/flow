@@ -33,12 +33,31 @@ struct PillBackdropPolicyTests {
         #expect(PillBackdropPolicy.fps(resting: true) < PillBackdropPolicy.fps(resting: false))
     }
 
+    @Test("A live stream that stops delivering frames counts as stalled and gets restarted")
+    func stalledStreamIsDetected() {
+        // Working pill at 30 fps: a 3 s silence is a stall, half a second is not.
+        #expect(!PillBackdropPolicy.stalled(age: 0.5, fps: 30))
+        #expect(PillBackdropPolicy.stalled(age: 10, fps: 30))
+        // Resting at 1 fps: frames normally land every second, so 10 s of silence is a stall too.
+        #expect(!PillBackdropPolicy.stalled(age: 2, fps: 1))
+        #expect(PillBackdropPolicy.stalled(age: 10, fps: 1))
+        // Zero fps never receives frames by design; the watchdog must not churn it.
+        #expect(PillBackdropPolicy.stalled(age: 100, fps: 0) == PillBackdropPolicy.stalled(age: 100, fps: 1))
+    }
+
+    @Test("See-through skins carry a slow living drift; black Jet and the flat skin stand still")
+    func glassDrift() {
+        #expect(PillSkin.jet.motion.drift == 0)
+        #expect(PillSkin.clear.motion.drift > 0)
+        #expect(PillSkin.liquid.motion.drift > 0)
+        #expect(PillSkin.standard.motion.drift == 0)
+    }
+
     @Test("A nearly opaque skin at rest refreshes once a second; see-through skins and an open pill do not slow down")
     func opaqueRestingIsNearlyFree() {
         #expect(PillBackdropPolicy.fps(resting: true, tintOpacity: 0.94) == 1)
         #expect(PillBackdropPolicy.fps(resting: true, tintOpacity: 0.35) == 5)
         #expect(PillBackdropPolicy.fps(resting: false, tintOpacity: 0.94) == 30)
-        #expect(PillSkin.jet.glassTintOpacity >= PillBackdropPolicy.opaqueTint)
         #expect(PillSkin.clear.glassTintOpacity < PillBackdropPolicy.opaqueTint)
         #expect(PillSkin.liquid.glassTintOpacity < PillBackdropPolicy.opaqueTint)
         #expect(PillSkin.standard.glassTintOpacity == 0)

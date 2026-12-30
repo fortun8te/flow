@@ -68,15 +68,15 @@ actor ReviewPolishModel {
         return WhisperNowTunedPolisher.serverBinary()
     }
 
-    /// Opt+1's typing-repair model: honors `voice.typingModel` ("minicpm5", "typing1", "ornith"),
-    /// falling back cleanly to Ornith 1.5 9B Q4_K_M or Qwen3.5-9B.
+    /// Opt+1's typing-repair model: defaults to MiniCPM5-15B-A2.5B-MLX (faster & higher quality),
+    /// honoring explicit `voice.typingModel` ("minicpm5", "typing1") overrides.
     nonisolated static var typoFixModelFile: URL? {
         let choice = UserDefaults.standard.string(forKey: "voice.typingModel")
         if choice == "typing1", let own = ownTypingModelFile { return own }
-        if choice == "minicpm5", mlxServerBinary() != nil, let minicpm = miniCPM5ModelDirectory { return minicpm }
-        // 4-bit: the 8-bit build (9.8 GB) ran at ~9 tok/s on this 32 GB Mac next to the dictation model and
-        // timed out on long messages (22 Nov 2026). Q4_K_M is about twice as fast with near-identical edits.
-        return installedModel(ornithFileName, bytes: 5_780_090_816) ?? detailedModelFile
+        if choice == "nanbeige", let entry = GeneralCleanupModel.entry(id: "nanbeige"),
+           GeneralCleanupModel.isInstalled(entry), serverBinary(for: entry.file) != nil { return entry.file }
+        if mlxServerBinary() != nil, let minicpm = miniCPM5ModelDirectory { return minicpm }
+        return detailedModelFile
     }
 
     nonisolated static var ownTypingModelFile: URL? {

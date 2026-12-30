@@ -12,7 +12,7 @@ The Swift module is called `Voice` for compatibility with older builds; the prod
 | Hotkeys and fn key | `Sources/Voice/Services/HotkeyService.swift`, `FnKeyTap.swift` |
 | Audio capture | `Sources/Voice/Services/AudioCaptureService.swift`, `CaptureDSP.swift`, `MicrophoneFailover.swift` |
 | Recording coordination | `Sources/Voice/Services/RecordingCoordinator.swift` |
-| Speech recognition | `TranscriptionService.swift`, `TranscriptionEngine.swift`, `SpeechModelCatalog.swift`, `SpeechModelLoader.swift`, `GraniteTranscriber.swift`, `MoonshineTranscriber.swift` |
+| Speech recognition | `TranscriptionService.swift`, `TranscriptionEngine.swift`, `SpeechModelCatalog.swift`, `SpeechModelLoader.swift`, `CohereWarmServer.swift`, `LiveWords.swift` |
 | Text preparation | `DictationTextPreparation.swift`, `DictationFinalPass.swift`, `Sources/Voice/Utils/TextFormatter.swift`, `DictationParagraphs.swift` |
 | Cleanup models | `Qwen3Polisher.swift`, `S1MiniPolisher.swift`, `WhisperNowTunedPolisher.swift` (DOSE1), `GeneralCleanupModel.swift`, `CerebrasPolisher.swift`, `GroqPolisher.swift`, `HyperbolicPolisher.swift`, `NVIDIAPolisher.swift`, `RemoteCleanup.swift` |
 | Guards and referees | see [DECISION-MODELS.md](DECISION-MODELS.md) |
@@ -33,7 +33,7 @@ The Swift module is called `Voice` for compatibility with older builds; the prod
 6. **Finalise.** `DictationTextPreparation.finalize` runs `DictationFinalPass.apply` (fillers, stutters, list markup), the user's own replacements (`WisprImportService.applyReplacements`), American spelling (`AmericanSpelling.swift`), and restores the case of filenames that appear once in the source.
 7. **Rule repair.** `RecordingCoordinator` runs `RealWordFixer` (homophones such as their/there). `LowConfidenceRecheck` then looks at words the recogniser flagged below confidence 0.6, and `DictationReferee` records the judgement of each check.
 8. **Layout.** `TextFormatter` and `DictationParagraphs` apply list and paragraph layout.
-9. **Paste.** `CursorPaster` sends the text at the cursor and `PasteReadback` reads the field back to decide whether it landed. An unknown result never triggers a second paste.
+9. **Paste.** `CursorPaster` sends the text at the cursor and `PasteReadback` reads the field back to decide whether it landed. An unknown result never triggers a second insertion. When every look shows the field unchanged, short text is typed once and longer text is pasted once more.
 10. **Record.** The run is written to the local run log and the trace, with numbers and labels only in the trace (see [DATA.md](DATA.md)).
 
 ### Deadlines and fallbacks

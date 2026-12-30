@@ -266,8 +266,7 @@ extension PolishHarness {
             hprint("[EVAL] FATAL cannot decode \(casesPath): \(error)")
             return
         }
-        // Replay mode: `-voice.polishReplay FILE` answers each case from a recorded model output
-        // ({"case-id": "raw model text" | null}). No key, no network. null is a failed cloud call.
+        // No key, no network. null is a failed cloud call.
         var replayAnswers: [String: String?]? = nil
         if let replayPath = UserDefaults.standard.string(forKey: "voice.polishReplay"), !replayPath.isEmpty {
             do {

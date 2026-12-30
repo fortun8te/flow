@@ -12,12 +12,12 @@ enum PolishPillWords {
     static let line = "Polished"
 }
 
-/// What a polish changed in the selected text. Shown when "Done. See changes" is clicked.
+/// What a polish changed in the selected text.
 struct PolishDiff: Equatable, Identifiable {
     let id = UUID()
     let original: String
     let polished: String
-    /// True for Wispr's dictation nudge ("Cleaned up! See what's changed") rather than a polish of a selection.
+    var mode: PillPolishMode = .normal
     var autoCleanup = false
     var undoAvailable = true
     /// Who made this edit, in a few plain words ("Ornith 9B", "Basic fixes"). Shown quietly on the card.
@@ -142,98 +142,6 @@ struct PolishDiff: Equatable, Identifiable {
     }
 }
 
-/// A review window for reading both versions without changing the source field.
-@MainActor
-enum PolishDiffWindow {
-    private static var window: NSPanel?
-
-    static func show(_ diff: PolishDiff) {
-        present(diff, reviewDraft: false)
-    }
-
-    static func showDraft(_ diff: PolishDiff) {
-        present(diff, reviewDraft: true)
-    }
-
-    private static func present(_ diff: PolishDiff, reviewDraft: Bool) {
-        window?.close()
-        let pointer = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { $0.frame.contains(pointer) } ?? NSScreen.main
-        let visible = screen?.visibleFrame
-        let width = min(540, (visible?.width ?? 572) - 32)
-        let height = min(reviewDraft ? 380 : 300, (visible?.height ?? 332) - 32)
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
-                            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
-                            backing: .buffered, defer: false)
-        panel.title = reviewDraft ? "Review draft" : "Changes"
-        panel.titleVisibility = .hidden
-        panel.titlebarAppearsTransparent = true
-        panel.contentMinSize = NSSize(width: 380, height: 230)
-        panel.isReleasedWhenClosed = false
-        panel.level = .floating
-        panel.appearance = NSAppearance(named: .darkAqua)
-        panel.contentView = NSHostingView(rootView: PolishDiffView(diff: diff, reviewDraft: reviewDraft) { [weak panel] in
-            panel?.close()
-        }.environment(\.pillSkin, .standard))
-        if let visible {
-            panel.setFrameOrigin(NSPoint(x: visible.midX - panel.frame.width / 2,
-                                         y: visible.midY - panel.frame.height / 2))
-        } else {
-            panel.center()
-        }
-        window = panel
-        NSApp.activate()
-        panel.makeKeyAndOrderFront(nil)
-    }
-}
-
-/// Words and sizes of the Changes view, shared by the inline card and the window.
-enum PolishDiffText {
-    /// "1 fix" or "N fixes": one fix per run of changed words.
-    static func fixesLabel(_ diff: PolishDiff) -> String {
-        let n = diff.fixCount
-        return n == 1 ? "1 fix" : "\(n) fixes"
-    }
-
-    /// Removed words at 38% white with a strikethrough; added words white semibold, underlined at 55%.
-    /// Kept words stay at 86% white. No colour for the changes.
-    static func styled(_ pieces: [PolishDiff.Piece], skin: PillSkin) -> AttributedString {
-        var text = AttributedString()
-        for piece in pieces {
-            var part = AttributedString(piece.text)
-            switch piece.kind {
-            case .same:
-                part.foregroundColor = Color.white.opacity(0.86)
-            case .removed:
-                part.foregroundColor = Color.white.opacity(0.38)
-                part.strikethroughStyle = .single
-            case .added:
-                part.foregroundColor = Color.white
-                part.font = PillCardType.font(skin, 13, .semibold)
-                part.underlineStyle = .single
-                part.appKit.underlineColor = NSColor(white: 1, alpha: 0.55)
-            }
-            text.append(part)
-        }
-        return text
-    }
-
-    /// The text's height in lines, at most `PillCardStyle.changesMaxLines`; longer text scrolls.
-    static func bodyHeight(_ diff: PolishDiff, skin: PillSkin) -> CGFloat {
-        let text = diff.pieces.map(\.text).joined()
-        let lines = PillCardText.lines(text, PillCardType.nsFont(skin, 13, .regular),
-                                       width: PillCardStyle.changesWidth, maximum: PillCardStyle.changesMaxLines)
-        return CGFloat(max(1, lines)) * PillCardStyle.changesLine
-    }
-
-    /// The inline Changes card: 340 of content plus the card padding.
-    static func cardSize(_ diff: PolishDiff, skin: PillSkin) -> CGSize {
-        let header = PillCardStyle.chipHeight
-        let height = PillCardStyle.padding * 2 + header + 8 + bodyHeight(diff, skin: skin)
-        return CGSize(width: PillCardStyle.changesWidth + PillCardStyle.padding * 2, height: ceil(height))
-    }
-}
-
 /// One step of an edit and how much it changed.
 struct PolishPart: Equatable {
     let name: String
@@ -262,9 +170,7 @@ struct PolishPart: Equatable {
     }
 }
 
-/// The short name of whatever edited some text, for the pill card and toasts (25 Nov 2026).
 enum ModelLabel {
-    /// From an engine label ("local:bonsai-9b", "local:t5-v3c240", "rules:…") or a weights file name.
     static func short(_ engine: String?) -> String? {
         guard var name = engine, !name.isEmpty else { return nil }
         if name.hasPrefix("rules") { return "Basic rules" }
@@ -278,6 +184,7 @@ enum ModelLabel {
         if lower.hasPrefix("typing1") { return "Your typing model" }
         if lower.hasPrefix("qwen3.5-9b") { return "Qwen 9B" }
         if lower == "s1-mini" { return "S1-mini" }
+        if lower == "qwen4-mac" { return Qwen4Local.editorName }
         if lower == "qwen3" { return "Qwen3" }
         return GeneralCleanupModel.entry(id: name)?.name ?? name
     }
@@ -306,72 +213,5 @@ extension PolishDiff {
             }
         }
         return count
-    }
-}
-
-/// The Changes window: the same card as the pill, for a diff too long to show inline.
-/// Three chips as on the card (Undo when the polish can be undone, Copy, Done), no mode tabs.
-struct PolishDiffView: View {
-    private let diff: PolishDiff
-    private let reviewDraft: Bool
-    private let close: () -> Void
-    private let pieces: [PolishDiff.Piece]
-    private let layoutOnly: Bool
-    @Environment(\.pillSkin) private var skin
-    @State private var copied = false
-
-    init(diff: PolishDiff, reviewDraft: Bool = false, close: @escaping () -> Void = {}) {
-        self.diff = diff
-        self.reviewDraft = reviewDraft
-        self.close = close
-        pieces = diff.pieces
-        layoutOnly = diff.comparison.layoutOnly
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Text(reviewDraft ? "Review draft" : "Polished").font(PillCardType.title(skin))
-                    .foregroundStyle(skin.palette.ink)
-                if !reviewDraft {
-                    Text(PolishDiffText.fixesLabel(diff)).font(PillCardType.meta(skin))
-                        .foregroundStyle(skin.palette.ink.opacity(0.5))
-                }
-                Spacer(minLength: 8)
-                if diff.canUndo(inDraftReview: reviewDraft) {
-                    PillChip(title: "Undo") { requestUndo(); return true }
-                }
-                PillChip(title: copied ? "Copied" : "Copy") { copyText() }
-                PillChip(title: "Done", primary: true) { close(); return true }
-            }
-            ScrollView {
-                Text(PolishDiffText.styled(pieces, skin: skin))
-                    .lineSpacing(PillCardType.leading(PillCardType.nsFont(skin, 13, .regular), line: PillCardStyle.changesLine))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .frame(maxHeight: .infinity)
-            if let line = PolishPart.line(diff.parts) {
-                Text(line).font(PillCardType.meta(skin)).foregroundStyle(skin.palette.ink.opacity(0.42))
-            }
-            if layoutOnly {
-                Text("Layout only").font(PillCardType.meta(skin)).foregroundStyle(skin.palette.ink.opacity(0.5))
-            }
-        }
-        .padding(.horizontal, 18).padding(.bottom, 16).padding(.top, 30)
-        .frame(minWidth: 380, minHeight: 230)
-        .background(Color(white: 0.092))
-        .onExitCommand(perform: close)
-    }
-
-    private func copyText() -> Bool {
-        NSPasteboard.general.clearContents()
-        copied = NSPasteboard.general.setString(diff.polished, forType: .string)
-        return copied
-    }
-
-    private func requestUndo() {
-        close()
-        NotificationCenter.default.post(name: .flowUndoLastPolish, object: diff.id)
     }
 }

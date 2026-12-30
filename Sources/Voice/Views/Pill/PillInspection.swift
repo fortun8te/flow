@@ -5,6 +5,8 @@ import AppKit
 struct PillInspectionHooks: Equatable {
     var idleExpanded = false
     var tip: String?
+    /// Hands-free just began (the tip that says how to stop).
+    var justLocked = false
     /// The Changes card open, on its Original side, with one change hovered (its tooltip shown).
     var changesOpen = false
     var changesOriginal = false
@@ -14,6 +16,12 @@ struct PillInspectionHooks: Equatable {
     /// The resting pill tucked away, and a top dock hanging under a camera notch.
     var tucked = false
     var underNotch = false
+    var speechWarming = false
+    var livePolishText: String?
+    /// The microphone that is recording, and its name being news.
+    var mic: PillMicKind?
+    var micName: String?
+    var micNews = false
 }
 
 private struct PillInspectionKey: EnvironmentKey {
@@ -30,10 +38,12 @@ extension EnvironmentValues {
 #if DEBUG
 /// `Flow --render-pill-inspection DIR` renders the real `OverlayPillView` on a stand-in screen:
 ///   DIR/<skin>-<dock>/<state>.png   every state on the bottom and left docks, key states elsewhere
-///   DIR/transitions/<skin>-<name>.png   frame strips at 0, 25, 50, 75, 100% of each spring
+///   DIR/transitions/<skin>-<name>.png   frame strips through each change
 /// Glass skins refract a still of the stand-in screen, as they refract the live screen.
 /// FLOW_INSPECTION_SKIN / FLOW_INSPECTION_DOCK narrow the run, FLOW_INSPECTION_WAIT (seconds) lets
 /// content fades finish, FLOW_INSPECTION_STRIPS=0 / FLOW_INSPECTION_STATES=0 skip a part.
+/// FLOW_INSPECTION_SHEET=1 also writes DIR/sheet.png: close-ups of every state it drew, on one page.
+/// The easy way to run all this is `scripts/pill render` and `scripts/pill studio`.
 @MainActor
 func renderPillInspection(to directory: URL) async throws {
     let env = ProcessInfo.processInfo.environment
@@ -41,9 +51,57 @@ func renderPillInspection(to directory: URL) async throws {
     let skins = env["FLOW_INSPECTION_SKIN"].map { id in PillSkin.all.filter { $0.id == id } } ?? PillSkin.all
     let docks: [PillDockEdge] = env["FLOW_INSPECTION_DOCK"].map { [PillDockEdge.from(anchor: $0)] } ?? PillDockEdge.allCases
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    PillTuning.load()
+    var close: [(name: String, picture: CGImage)] = []
     let telemetry = Telemetry.isSuppressed
     Telemetry.isSuppressed = true
     defer { Telemetry.isSuppressed = telemetry }
+
+    if let hold = env["FLOW_INSPECTION_HOLD"], let scene = PillInspectionScene.all.first(where: { $0.name == hold }) {
+        let seconds = Double(env["FLOW_INSPECTION_HOLD_SECONDS"] ?? "") ?? 20
+        let suite = "flow.inspection." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(skins.first?.id ?? "liquid", forKey: "pillSkin")
+        let held = scene.state()
+        let pill = OverlayPillView(state: held, onTap: {}, onPolish: { _ in }, onCancel: {}, onConfirm: {},
+                                   onUndoCancel: {}, onUndoPaste: {}, onStopMeeting: {})
+            .environment(\.pillInspection, scene.hooks)
+            .defaultAppStorage(defaults)
+            .frame(width: PillLayout.panelSize.width, height: PillLayout.panelSize.height)
+        let window = NSWindow(contentRect: CGRect(origin: CGPoint(x: 0, y: 0), size: PillLayout.panelSize),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.backgroundColor = .clear
+        window.isOpaque = false
+        window.ignoresMouseEvents = true
+        window.alphaValue = 0
+        window.level = .normal
+        window.contentView = NSHostingView(rootView: pill)
+        window.orderBack(nil)
+        if let then = env["FLOW_INSPECTION_HOLD_THEN"] {
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(1))
+                var beat = 0.0
+                while then == "voice", !Task.isCancelled {
+                    beat += 1
+                    held.barLevel = Float(0.45 + 0.3 * sin(beat * 0.37) * cos(beat * 0.11))
+                    try? await Task.sleep(for: .milliseconds(33))
+                }
+                if then == "polish" { held.isPolishingSelection = true } else { held.isRecording = false; held.transcribingCount = 1 }
+            }
+        }
+        print("HOLDING \(hold) pid \(ProcessInfo.processInfo.processIdentifier) for \(seconds)s")
+        fflush(stdout)
+        try await Task.sleep(for: .seconds(seconds))
+        window.close()
+        return
+    }
+
+    if let film = env["FLOW_INSPECTION_FILM"] {
+        try await PillFilm.run(film, to: directory, skins: skins, actor: PillFilmPlayer.self)
+        return
+    }
 
     if env["FLOW_INSPECTION_STRIPS"] != "0" && env["FLOW_INSPECTION_ONLY"] == nil {
         let strips = directory.appendingPathComponent("transitions", isDirectory: true)
@@ -58,7 +116,8 @@ func renderPillInspection(to directory: URL) async throws {
     if env["FLOW_INSPECTION_STATES"] == "0" { return }
 
     let keyScenes: Set<String> = ["01-resting", "03-ready", "04-ready-tip", "07-listening", "09-hands-free", "13-polishing",
-                                  "17-pasted", "19-line-error", "25-card-microphone", "27-card-cancelled", "30-meeting", "33-meeting-caught",
+                                  "17-pasted", "19-line-error", "23-mic-news", "10-hands-free-tip", "12-thinking", "14-polished", "16-cancelled", "18-error", "35-changes-medium",
+                                  "25-card-microphone", "27-card-cancelled", "30-meeting", "33-meeting-caught",
                                   "45-tucked"]
     for skin in skins {
         for dock in docks {
@@ -78,11 +137,59 @@ func renderPillInspection(to directory: URL) async throws {
                     let state = scene.state()
                     let image = try await PillInspectionStage.render(state: state, scene: scene, dock: dock,
                                                                      backdrop: backdrop, defaults: defaults, wait: wait)
-                    let suffix = backdrop == scene.backdrop ? "" : "-" + backdrop.rawValue
+                    let suffix = backdrop == scene.backdrop || env["FLOW_INSPECTION_BACKDROP"] != nil ? "" : "-" + backdrop.rawValue
                     try image.write(to: folder.appendingPathComponent(scene.name + suffix + ".png"), options: .atomic)
+                    if env["FLOW_INSPECTION_SHEET"] != nil, let picture = PillInspectionSheet.closeUp(image, dock: dock, scene: scene.name) {
+                        let from = [skins.count > 1 ? skin.name : "", docks.count > 1 ? dock.rawValue : ""].filter { !$0.isEmpty }
+                        close.append((([scene.name + suffix] + from).joined(separator: " · "), picture))
+                    }
                 }
             }
         }
+    }
+    if env["FLOW_INSPECTION_SHEET"] != nil { try PillInspectionSheet.write(close, to: directory.appendingPathComponent("sheet.png")) }
+}
+
+/// Close-ups of many states on one page, to look at them together.
+@MainActor
+enum PillInspectionSheet {
+    /// The part of the stand-in screen the pill is on, in points.
+    static func area(_ dock: PillDockEdge, scene: String) -> CGRect {
+        let screen = PillInspectionStage.screen, tall = ["card", "changes"].contains { scene.contains($0) }
+        guard !dock.isSide else { return CGRect(origin: .zero, size: screen) }
+        let size = CGSize(width: 440, height: tall ? 270 : 96)
+        return CGRect(x: (screen.width - size.width) * dock.pin.x, y: (screen.height - size.height) * dock.pin.y, width: size.width, height: size.height)
+    }
+
+    static func closeUp(_ png: Data, dock: PillDockEdge, scene: String) -> CGImage? {
+        guard let whole = NSBitmapImageRep(data: png)?.cgImage else { return nil }
+        let area = area(dock, scene: scene), k = CGFloat(whole.width) / PillInspectionStage.screen.width
+        return whole.cropping(to: CGRect(x: area.minX * k, y: area.minY * k, width: area.width * k, height: area.height * k))
+    }
+
+    static func write(_ pictures: [(name: String, picture: CGImage)], to url: URL) throws {
+        guard !pictures.isEmpty else { return }
+        let columns = pictures.count > 3 ? 2 : 1
+        let rows = stride(from: 0, to: pictures.count, by: columns).map { Array(pictures[$0..<min($0 + columns, pictures.count)]) }
+        let page = VStack(alignment: .leading, spacing: 14) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                HStack(alignment: .top, spacing: 14) {
+                    ForEach(Array(row.enumerated()), id: \.offset) { _, item in
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(item.name).font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.7))
+                            Image(decorative: item.picture, scale: 2)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(16).background(Color(white: 0.13)).environment(\.colorScheme, .dark)
+        let renderer = ImageRenderer(content: page)
+        renderer.scale = 2
+        guard let image = renderer.cgImage, let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        try data.write(to: url, options: .atomic)
     }
 }
 
@@ -155,7 +262,7 @@ private struct PillInspectionGrid: View {
 }
 
 /// One state to render: how to set up the engine flags, and any pinned hover or tooltip.
-private struct PillInspectionScene {
+struct PillInspectionScene {
     let name: String
     var hooks = PillInspectionHooks()
     var backdrop: PillInspectionBackdrop = .dark
@@ -166,7 +273,9 @@ private struct PillInspectionScene {
 
     /// Glass is shown over all three screens; flat skins over the scene's own.
     func backdrops(glass: Bool) -> [PillInspectionBackdrop] {
-        glass && backdrop == .dark ? [.dark, .light, .busy] : [backdrop]
+        // FLOW_INSPECTION_BACKDROP=light: every scene over that screen instead of its own.
+        if let wanted = PillInspectionBackdrop(rawValue: ProcessInfo.processInfo.environment["FLOW_INSPECTION_BACKDROP"] ?? "") { return [wanted] }
+        return glass && backdrop == .dark ? [.dark, .light, .busy] : [backdrop]
     }
 
     @MainActor static func make(_ configure: (RecordingState) -> Void = { _ in }) -> RecordingState {
@@ -175,6 +284,9 @@ private struct PillInspectionScene {
         configure(state)
         return state
     }
+
+    /// Every kind of microphone sign, with a made-up but typical short name.
+    static let micKinds: [(PillMicKind, String)] = [(.laptop, "MacBook"), (.desk, "AT2040"), (.earbuds, "AirPods"), (.phone, "iPhone"), (.virtual, "Clean Mic")]
 
     @MainActor static var all: [PillInspectionScene] {
         [
@@ -186,10 +298,10 @@ private struct PillInspectionScene {
             .init(name: "04-ready-tip", hooks: .init(idleExpanded: true, tip: "dictate")) { make() },
             .init(name: "05-ready-tip-wand", hooks: .init(idleExpanded: true, tip: "wand")) { make() },
             .init(name: "06-starting") { make { $0.pendingRecordingStart = true } },
-            .init(name: "07-listening") { make { $0.isRecording = true; $0.barLevel = 0.55 } },
-            .init(name: "08-listening-light", backdrop: .light) { make { $0.isRecording = true; $0.barLevel = 0.55 } },
-            .init(name: "09-hands-free") { make { $0.isRecording = true; $0.isLocked = true; $0.barLevel = 0.4 } },
-            .init(name: "10-hands-free-tip", hooks: .init(tip: "handsFree")) {
+            .init(name: "07-listening", hooks: .init(mic: .laptop, micName: "MacBook")) { make { $0.isRecording = true; $0.barLevel = 0.55 } },
+            .init(name: "08-listening-light", hooks: .init(mic: .desk, micName: "AT2040"), backdrop: .light) { make { $0.isRecording = true; $0.barLevel = 0.55 } },
+            .init(name: "09-hands-free", hooks: .init(mic: .laptop, micName: "MacBook")) { make { $0.isRecording = true; $0.isLocked = true; $0.barLevel = 0.4 } },
+            .init(name: "10-hands-free-tip", hooks: .init(tip: "handsFree", mic: .laptop, micName: "MacBook")) {
                 make { $0.isRecording = true; $0.isLocked = true; $0.barLevel = 0.3 }
             },
             .init(name: "12-thinking") { make { $0.transcribingCount = 1 } },
@@ -200,11 +312,27 @@ private struct PillInspectionScene {
                     $0.polishWorkEstimate = .init(stageStartedAt: .now - .seconds(2), finishAt: .now + .seconds(3), range: 0.5...0.9)
                 }
             },
+            .init(name: "13-normal", hooks: .init(glow: .init(fill: 0.68, sheen: 0.45, flash: 0, strength: 1))) { make { $0.isPolishingSelection = true } },
+            .init(name: "13-potato", hooks: .init(glow: .init(fill: 0.68, sheen: 0.45, flash: 0, strength: 1))) { make { $0.polishMode = .potato; $0.isPolishingSelection = true } },
+            .init(name: "14-potato") { make { $0.polishDiff = PolishDiff(original: "a", polished: "b", mode: .potato) } },
             .init(name: "14-polished") { make { $0.polishDiff = PolishDiff(original: "a", polished: "b") } },
             .init(name: "15-cleaned-up") { make { $0.polishDiff = PolishDiff(original: "a", polished: "b", autoCleanup: true) } },
             .init(name: "16-cancelled") { make { $0.showingCancelledToast = true; $0.cancelToastShownAt = Date() } },
             .init(name: "17-pasted") { make { $0.showingUndoPasteToast = true; $0.undoPasteToastShownAt = Date() } },
             .init(name: "18-error") { make { $0.showingErrorPill = true } },
+            .init(name: "18-error-with-reason") {
+                make {
+                    $0.showingErrorPill = true
+                    $0.flowNotice = FlowPillNotice.wispr(forToast: "Couldn't read selected text. Select text to polish.")
+                }
+            },
+            .init(name: "46-warming", hooks: .init(speechWarming: true)) { make { $0.transcribingCount = 1 } },
+            .init(name: "47-live-polish", hooks: .init(livePolishText: "so the plan for tomorrow is to send Ana the draft first, then book the studio")) {
+                make { $0.isRecording = true; $0.barLevel = 0.5 }
+            },
+            .init(name: "48-live-polish-hands-free", hooks: .init(livePolishText: "Send the draft first, then book the studio")) {
+                make { $0.isRecording = true; $0.isLocked = true; $0.barLevel = 0.3 }
+            },
             .init(name: "19-line-error") {
                 make { $0.flowNotice = FlowPillNotice.wispr(forToast: "Couldn't read selected text. Select text to polish.") }
             },
@@ -213,7 +341,7 @@ private struct PillInspectionScene {
                 make { $0.flowNotice = FlowPillNotice.wispr(forToast: "You have <1 minute left before you reach the 20 minute limit!") }
             },
             .init(name: "22-line-preparing") { make { $0.flowNotice = FlowPillNotice.speechNotReady(.loading) } },
-            .init(name: "23-mic-hint") { make { $0.micHint = "Built-in mic" } },
+            .init(name: "23-mic-news", hooks: .init(mic: .desk, micName: "AT2040", micNews: true)) { make { $0.isRecording = true; $0.barLevel = 0.45 } },
             .init(name: "24-polishing-with-line") {
                 make {
                     $0.isPolishingSelection = true
@@ -228,8 +356,8 @@ private struct PillInspectionScene {
             },
             .init(name: "27-card-cancelled") {
                 make {
-                    $0.flowNotice = FlowPillNotice(kind: .cancelled, message: "We noticed you cancelled your transcription",
-                                                   title: "You can recover your cancelled transcript", status: .alert, timeout: 8)
+                    $0.flowNotice = FlowPillNotice(kind: .cancelled, message: "You can still get it back.",
+                                                   title: "Transcript cancelled", status: .alert, timeout: 8)
                 }
             },
             .init(name: "28-card-tip") {
@@ -240,6 +368,10 @@ private struct PillInspectionScene {
             },
             .init(name: "29-card-permission") { make { $0.flowNotice = FlowPillNotice.permission(.accessibility) } },
             .init(name: "30-meeting") { make { $0.isCapturingMeeting = true } },
+            .init(name: "30-meeting-warning") {
+                make { $0.isCapturingMeeting = true; $0.meetingAutoCaught = true; $0.meetingCanDismiss = true
+                    $0.meetingCaptureProblem = MeetingAudioWarnings.Source.both.warning }
+            },
             .init(name: "31-meeting-tip", hooks: .init(tip: "meeting")) { make { $0.isCapturingMeeting = true } },
             .init(name: "33-meeting-caught") { make { $0.isCapturingMeeting = true; $0.meetingAutoCaught = true; $0.meetingCanDismiss = true } },
             .init(name: "32-meeting-and-hands-free") {
@@ -278,17 +410,19 @@ private struct PillInspectionScene {
             .init(name: "39-changes-tooltip-top", hooks: .init(changesOpen: true, changesHover: 0)) { make { $0.polishDiff = Self.realDiff } },
             .init(name: "40-changes-original", hooks: .init(changesOpen: true, changesOriginal: true)) { make { $0.polishDiff = Self.realDiff } },
             .init(name: "41-changes-cleanup", hooks: .init(changesOpen: true)) { make { $0.polishDiff = Self.cleanupDiff } },
-        ]
+        ] + micKinds.flatMap { kind, name in
+            [PillInspectionScene(name: "49-mic-" + kind.rawValue, hooks: .init(mic: kind, micName: name)) { make { $0.isRecording = true; $0.barLevel = 0.55 } },
+             PillInspectionScene(name: "49-news-" + kind.rawValue, hooks: .init(mic: kind, micName: name, micNews: true)) { make { $0.isRecording = true; $0.barLevel = 0.55 } }]
+        }
     }
 
-    // Text for the Changes card. Sample text modelled on a real Opt+1 run.
+    // Text for the Changes card.
     static let shortDiff = PolishDiff(original: "can you send me the file tmrw", polished: "Can you send me the file tomorrow?",
                                       model: "Ornith 9B")
     static let mediumDiff: PolishDiff = {
         var diff = PolishDiff(
             original: "hey so i checked the edit and its looking good but the second clip is to long, can we cut it down abit before friday",
             polished: "Hey, so I checked the edit and it's looking good, but the second clip is too long. Can we cut it down a bit before Friday?")
-        // Shows the "who did what" line.
         diff.parts = [PolishPart("Ornith 9B", 5), PolishPart("rules", 2), PolishPart("held back", 1, held: true)]
         return diff
     }()
@@ -306,13 +440,19 @@ private struct PillInspectionScene {
 /// Draws one scene on a stand-in screen: the panel sits where the panel would sit for that dock,
 /// and a glass skin refracts the part of the screen the panel covers.
 @MainActor
-private enum PillInspectionStage {
+enum PillInspectionStage {
     static let screen = CGSize(width: 620, height: 400)
 
     static let menuBar: CGFloat = 24
 
-    /// A stand-in menu bar, with a camera notch for the top-centre dock.
-    @ViewBuilder static func menuBarView(notch: Bool) -> some View {
+    /// The camera notch in it, above the top-centre dock.
+    static var menuBarNotch: some View {
+        UnevenRoundedRectangle(bottomLeadingRadius: 8, bottomTrailingRadius: 8, style: .continuous)
+            .fill(Color.black).frame(width: 150, height: menuBar)
+    }
+
+    /// A stand-in menu bar.
+    static var menuBarView: some View {
         ZStack(alignment: .top) {
             Rectangle().fill(Color(white: 0.16, opacity: 0.92)).frame(width: screen.width, height: menuBar)
             HStack(spacing: 14) {
@@ -322,23 +462,35 @@ private enum PillInspectionStage {
             }
             .font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.85))
             .padding(.horizontal, 12).frame(width: screen.width, height: menuBar)
-            if notch {
-                UnevenRoundedRectangle(bottomLeadingRadius: 8, bottomTrailingRadius: 8, style: .continuous)
-                    .fill(Color.black).frame(width: 150, height: menuBar)
-            }
         }
         .frame(width: screen.width, height: menuBar)
     }
 
     static func render(state: RecordingState, scene: PillInspectionScene, dock: PillDockEdge,
                        backdrop: PillInspectionBackdrop, defaults: UserDefaults, wait: Double) async throws -> Data {
+        let content = view(state: state, hooks: scene.hooks, dock: dock, backdrop: backdrop, defaults: defaults)
+            .transaction { $0.disablesAnimations = true }
+        return try await snapshot(content, size: screen, wait: wait) { scene.after?(state) }
+    }
+
+    /// The real pill on the stand-in screen (the Studio shows it live, a render takes its picture).
+    static func view(state: RecordingState, hooks shown: PillInspectionHooks, dock: PillDockEdge,
+                     backdrop: PillInspectionBackdrop, defaults: UserDefaults) -> some View {
         let panelSize = PillLayout.panelSize
         // Top docks hang under a stand-in menu bar; top centre also under a camera notch.
         let top = dock.pin.y == 0 && !dock.isSide
         let visible = CGRect(x: 0, y: 0, width: screen.width, height: screen.height - (top ? menuBar : 0))
-        let origin = PillLayout.panelOrigin(dock: dock, sideFraction: 0.5, visible: visible, bottomY: 0)
-        var hooks = scene.hooks
-        if dock == .top { hooks.underNotch = true }
+        var origin = PillLayout.panelOrigin(dock: dock, sideFraction: 0.5, visible: visible, bottomY: 0)
+        var hooks = shown
+        // FLOW_INSPECTION_PLAIN=1: a screen without a notch.
+        let notch = dock == .top && ProcessInfo.processInfo.environment["FLOW_INSPECTION_PLAIN"] != "1"
+        let placement = PillPlacement()
+        if notch {
+            hooks.underNotch = true
+            placement.notchWidth = 150
+            placement.notchRadius = 8
+            origin.y += 8
+        }
         // NS coordinates (bottom-left) to the canvas (top-left).
         let panelRect = CGRect(x: origin.x, y: screen.height - origin.y - panelSize.height,
                                width: panelSize.width, height: panelSize.height)
@@ -346,24 +498,25 @@ private enum PillInspectionStage {
                                                 .frame(width: screen.width, height: screen.height, alignment: .topLeading),
                                             size: panelSize)
         let pill = OverlayPillView(state: state, onTap: {}, onPolish: { _ in }, onCancel: {}, onConfirm: {},
-                                   onUndoCancel: {}, onUndoPaste: {}, onStopMeeting: {})
+                                   onUndoCancel: {}, onUndoPaste: {}, onStopMeeting: {}, placement: placement)
             .environment(\.pillInspection, hooks)
             .environment(\.pillRendersOffscreen, true)
             .environment(\.pillBackdrop, still)
             .defaultAppStorage(defaults)
             .frame(width: panelSize.width, height: panelSize.height)
-        let content = ZStack(alignment: .topLeading) {
+        return ZStack(alignment: .topLeading) {
             backdrop.view(size: screen).frame(width: screen.width, height: screen.height)
+            // The pill's window floats above the menu bar.
+            if top { menuBarView }
             // The window clips the pill at the panel's edges, as the real window does.
             pill.frame(width: panelSize.width, height: panelSize.height).clipped()
                 .offset(x: panelRect.minX, y: panelRect.minY)
-            if top { menuBarView(notch: dock == .top) }
+            // The notch itself has no pixels: whatever the pill draws there is not seen.
+            if notch { menuBarNotch.frame(width: screen.width) }
         }
         .frame(width: screen.width, height: screen.height, alignment: .topLeading)
         .clipped()
         .environment(\.colorScheme, .dark)
-        .transaction { $0.disablesAnimations = true }
-        return try await snapshot(content, size: screen, wait: wait) { scene.after?(state) }
     }
 
     /// Renders with SwiftUI's own renderer (the window snapshot path drops Metal shader effects).
@@ -382,7 +535,7 @@ private enum PillInspectionStage {
         after()
         try await Task.sleep(for: .seconds(wait))
         let renderer = ImageRenderer(content: content.frame(width: size.width, height: size.height))
-        renderer.scale = 2
+        renderer.scale = CGFloat(Double(ProcessInfo.processInfo.environment["FLOW_INSPECTION_SCALE"] ?? "") ?? 2)
         guard let image = renderer.nsImage, let tiff = image.tiffRepresentation,
               let bitmap = NSBitmapImageRep(data: tiff), let data = bitmap.representation(using: .png, properties: [:]) else {
             throw CocoaError(.fileWriteUnknown)
@@ -392,8 +545,7 @@ private enum PillInspectionStage {
     }
 }
 
-/// Frame strips of the key transitions: the one body at 0, 25, 50, 75 and 100% of its spring,
-/// pieces budding off and melting back with their necks, faces cross-fading as they do live.
+/// Frame strips of the key transitions, at 0, 15, 30, 50 and 100% of the time each takes.
 @MainActor
 private struct PillTransitionStrip {
     let name: String
@@ -410,8 +562,8 @@ private struct PillTransitionStrip {
         }
         let selectText = FlowPillNotice.wispr(forToast: "Couldn't read selected text. Select text to polish.")
         let micCard = FlowPillNotice(kind: .microphone, message: "Microphone not responding. Check your microphone and permissions.")
-        let cancelCard = FlowPillNotice(kind: .cancelled, message: "We noticed you cancelled your transcription",
-                                        title: "You can recover your cancelled transcript", status: .alert, timeout: 8)
+        let cancelCard = FlowPillNotice(kind: .cancelled, message: "You can still get it back.",
+                                        title: "Transcript cancelled", status: .alert, timeout: 8)
         return [
             .init(name: "01-resting-ready", from: input(.idle), to: input(.idle) { $0.hovered = true }),
             .init(name: "02-ready-tip", from: input(.idle) { $0.hovered = true },
@@ -426,7 +578,7 @@ private struct PillTransitionStrip {
             .init(name: "10-card-resting", from: input(.idle) { $0.notice = cancelCard }, to: input(.idle)),
             .init(name: "11-resting-line", from: input(.idle), to: input(.idle) { $0.notice = selectText }),
             .init(name: "12-polishing-polished",
-                  from: input(.polishingSelection) { $0.polishProgress = 0.7; $0.polishTitle = "Checking" }, to: input(.polishDone)),
+                  from: input(.polishingSelection) { $0.polishTitle = "Checking" }, to: input(.polishDone)),
             .init(name: "13-left-ready", from: input(.idle, .left), to: input(.idle, .left) { $0.hovered = true }, dock: .left),
             .init(name: "14-left-handsfree-card", from: input(.locked, .left), to: input(.idle, .left) { $0.notice = micCard }, dock: .left),
             .init(name: "15-topright-listening", from: input(.idle, .topRight), to: input(.locked, .topRight), dock: .topRight),
@@ -434,10 +586,16 @@ private struct PillTransitionStrip {
                   to: input(.polishDone) { $0.changes = PillInspectionScene.realDiff }),
             .init(name: "17-changes-polished", from: input(.polishDone) { $0.changes = PillInspectionScene.realDiff },
                   to: input(.idle)),
+            .init(name: "18-listening-warming", from: input(.recording), to: input(.warming)),
+            .init(name: "19-warming-pasted", from: input(.warming), to: input(.undoPaste)),
+            .init(name: "20-listening-livepolish", from: input(.recording),
+                  to: input(.recording) { $0.livePolishText = "Send the draft first, then book the studio" }),
+            .init(name: "21-error-line", from: input(.idle) { $0.showingError = true; $0.notice = selectText },
+                  to: input(.idle) { $0.notice = selectText }),
         ]
     }
 
-    static let fractions: [Double] = [0, 0.25, 0.5, 0.75, 1]
+    static let fractions: [Double] = [0, 0.15, 0.3, 0.5, 1]
 
     static func render(_ strip: PillTransitionStrip, skin: PillSkin) async throws -> Data {
         let bounds = PillLayout.panelSize
@@ -445,10 +603,11 @@ private struct PillTransitionStrip {
         let b = PillLookBuilder.look(strip.to, skin: skin)
         let ga = PillLayoutEngine.geometry(a, dock: strip.dock, in: bounds, skin: skin)
         let gb = PillLayoutEngine.geometry(b, dock: strip.dock, in: bounds, skin: skin)
-        let motion = PillTransitions.motion(from: strip.from.phase, to: strip.to.phase)
-        let s: PillSkin.Motion.Spring = motion == .instant ? skin.motion.quick : motion == .morph ? skin.motion.morph : skin.motion.settle
-        let spring = Spring(response: s.response, dampingRatio: s.damping)
-        let duration = spring.settlingDuration
+        let motion = PillTransitions.spring(from: strip.from.phase, to: strip.to.phase, face: b.face, motion: skin.motion)
+        let motor = PillMotor()
+        motor.aim(a, geometry: ga, dock: strip.dock, spring: motion.spring, at: 0)
+        motor.aim(b, geometry: gb, dock: strip.dock, spring: motion.spring, head: motion.head, at: 1)
+        let duration = motor.settlesAt - 1
         // Each frame shows the part of the panel the pill uses, at full size.
         func area(_ g: PillGeometry) -> CGRect {
             PillSlot.allCases.reduce(CGRect.null) { r, slot in
@@ -460,35 +619,13 @@ private struct PillTransitionStrip {
         let cell = focus.size
         let still = PillBackdropFrame.still(PillInspectionBackdrop.busy.view(size: bounds), size: bounds)
         let live = PillLiveValues(levels: PillInspectionScene.levels, barLevel: 0.45)
-        let m = skin.motion
         let frames = HStack(spacing: 2) {
             ForEach(Array(fractions.enumerated()), id: \.offset) { _, fraction in
-                // Frames at 0, 25, 50, 75 and 100% of the shape's travel; content fades at the
-                // time the spring reaches that point.
-                let p = fraction
-                let time = fraction == 0 ? 0 : fraction == 1 ? duration
-                    : stride(from: 0.0, through: duration, by: 0.002).first { spring.value(target: 1.0, time: $0) >= fraction } ?? duration
-                var g = gb - ga
-                let _ = g.scale(by: p)
-                let geometry = ga + g
-                let same = a.face.key == b.face.key
-                let outOpacity = same ? 0 : max(0, 1 - time / m.fadeOut)
-                // One label at a time: the old one is gone before the new one starts.
-                let inOpacity = same ? 1.0 : min(1, max(0, (time - m.fadeInDelay) / m.fadeIn))
-                let body = geometry.slot(.body)
+                let frame = motor.frame(at: 1 + fraction * duration)
                 ZStack(alignment: .topLeading) {
                     (skin.isGlass ? AnyView(PillInspectionBackdrop.busy.view(size: bounds)) : AnyView(PillInspectionBackdrop.dark.view(size: bounds)))
                         .frame(width: bounds.width, height: bounds.height)
-                    PillBlobView(geometry: geometry, look: b, shownLead: b.lead ?? a.lead, shownTrail: b.trail ?? a.trail,
-                                 shownTip: b.tip ?? a.tip, live: live, actions: PillActions(), pointer: PillPointer(),
-                                 contentOpacity: inOpacity)
-                    if !same {
-                        PillFaceView(face: a.face, size: a.size, live: live, actions: PillActions())
-                            .frame(width: body.rect.width, height: body.rect.height)
-                            .clipShape(PillShape(radius: body.radius))
-                            .offset(x: body.rect.minX, y: body.rect.minY)
-                            .opacity(outOpacity)
-                    }
+                    PillFrameView(frame: frame, live: live, actions: PillActions(), pointer: PillPointer())
                     Text("\(Int(fraction * 100))%").font(.system(size: 10, weight: .semibold, design: .monospaced))
                         .foregroundStyle(.white).padding(3).background(Color.black.opacity(0.55))
                         .offset(x: focus.minX + 4, y: focus.minY + 4)

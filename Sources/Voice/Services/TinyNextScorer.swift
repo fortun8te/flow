@@ -34,7 +34,9 @@ final class TinyNextScorer: @unchecked Sendable {
     }
 
     /// The model, loading it synchronously when `wait` is set (tests, the CLI). Nil while loading.
-    func ready(wait: Bool = false) -> Model? {
+    /// With a deadline, waiting for another thread's load stops at the deadline instead of
+    /// polling up to 2 s past it. Callers without a deadline (tests, harnesses) are unchanged.
+    func ready(wait: Bool = false, deadline: ContinuousClock.Instant? = nil) -> Model? {
         lock.lock()
         if let model { lock.unlock(); return model }
         if failed { lock.unlock(); return nil }
@@ -46,8 +48,11 @@ final class TinyNextScorer: @unchecked Sendable {
         }
         lock.unlock()
         if !wait { prewarm(); return nil }
-        // Another thread is loading: wait for it briefly.
-        for _ in 0..<200 {
+        // Another thread is loading: wait for it briefly (or until the deadline).
+        var polls = 0
+        while polls < 200 {
+            if let deadline, ContinuousClock.now >= deadline { return nil }
+            polls += 1
             usleep(10_000)
             lock.lock(); let m = model; let f = failed; let l = loading; lock.unlock()
             if let m { return m }

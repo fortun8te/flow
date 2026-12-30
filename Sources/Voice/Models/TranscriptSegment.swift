@@ -72,7 +72,6 @@ struct TranscriptSegment: Identifiable, Codable, Sendable {
         self.wordConfidences = wordConfidences
     }
 
-    // Format for display — change to "[HH:MM:SS]" for long meetings
     var formattedTimestamp: String {
         let mins = Int(startTime) / 60
         let secs = Int(startTime) % 60
@@ -112,7 +111,7 @@ struct Meeting: Identifiable, Codable, Sendable {
     var markdownExportPath: String?    // v3: filesystem path of last markdown export, if any
     var tags: [String]                 // v3: free-form tags; persisted as JSON
     var pinnedNote: String?            // v3: a single user-pinned note shown above transcript
-    var sourceApp: String?             // v4: Bundle ID that triggered capture (e.g. "com.hnc.Discord", "com.apple.FaceTime")
+    var sourceApp: String?             // v4: Bundle ID that triggered capture (e.g.
     var participantNames: [String]     // v5: scraped from Meet/Zoom/Teams DOM via Chrome ext
     var speakerEventsJson: String?     // v5: JSON-encoded array of {name, t, active} from MeetBridgeServer
     var finalText: String?             // v8: dictations only. The cleaned text that was pasted; nil when unknown

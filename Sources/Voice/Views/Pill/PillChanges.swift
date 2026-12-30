@@ -3,12 +3,9 @@ import AppKit
 
 // MARK: - The Changes card
 //
-// Clicking "Done. See changes" grows the pill itself into this card: no window, no title bar. The
-// polished text is the main text. Changed words are a touch brighter on a faint soft highlight;
-// hovering one shows what it was in a small tooltip. "Original" swaps in the text as it was. Undo
-// and Copy are two small round icon buttons. Esc, a click anywhere else, or a few seconds after the
-// pointer leaves fold the card back into the pill (22 Nov 2026: "smaller, less width, less empty
-// space, in the style of the pill").
+// The polished text is the main text. Changed words are a touch brighter on a faint soft highlight; hovering one
+// shows what it was in a small tooltip. "Original" swaps in the text as it was. Undo and Copy are two small round
+// icon buttons.
 
 /// Sizes of the Changes card. Corner radius, glass and type come from the card system.
 enum PillChangesStyle {
@@ -20,17 +17,16 @@ enum PillChangesStyle {
     static let bottomPadding: CGFloat = 13
     static let headerHeight: CGFloat = 24
     static let headerGap: CGFloat = 5
-    /// Text: 13 regular, 19 pt lines, scrolls past six lines.
+    /// Text: 13 regular, 19 pt lines, scrolls past five lines.
     static let textSize: CGFloat = 13
     static let line: CGFloat = 19
-    static let maxLines = 6
+    static let maxLines = 5
     /// Room each side of the text for the highlight to reach past a word.
     static let bleed: CGFloat = 3
     /// Where a change's underline sits in its line: just under the baseline.
     static let underline: CGFloat = 16.5
     static let button: CGFloat = 24
     static let tipHeight: CGFloat = 22
-    /// The quiet "who did what" line under the text.
     static let partsHeight: CGFloat = 19
     static let tipSize: CGFloat = 11.5
     /// Seconds after the pointer leaves before the card folds back; and if it is never touched.
@@ -224,7 +220,7 @@ enum PillChangesText {
         let natural = flow(shownWords, font: font, width: limit - s.padding * 2)
         // The header also names the model: fix count, name, Original, Undo and Copy must all fit.
         let header = diff.model.map { name in
-            PillChangesText.width(fixesLabel(diff) + " · " + name, PillCardType.nsFont(skin, 12, .regular)) + 140
+            PillChangesText.width((diff.autoCleanup ? "" : diff.mode.rawValue + " · ") + fixesLabel(diff) + " · " + name, PillCardType.nsFont(skin, 12, .regular)) + 140
         } ?? 0
         let parts = PolishPart.line(diff.parts).map { PillChangesText.width($0, PillCardType.nsFont(skin, 11, .regular)) } ?? 0
         let wanted = max(s.minWidth, ceil(header) + s.padding * 2, ceil(natural.extent) + s.padding * 2,
@@ -303,8 +299,8 @@ struct PillChangesCard: View {
     private func header(_ words: [PillChangeWord]) -> some View {
         let ink = skin.palette.ink
         return HStack(spacing: 2) {
-            (Text(PillChangesText.fixesLabel(diff)).foregroundStyle(ink.opacity(0.5))
-             + Text(diff.parts.isEmpty ? diff.model.map { " · " + $0 } ?? "" : "").foregroundStyle(ink.opacity(0.32)))
+            (Text((diff.autoCleanup ? "" : diff.mode.rawValue + " · ") + PillChangesText.fixesLabel(diff)).foregroundStyle(ink.opacity(0.72))
+             + Text(diff.parts.isEmpty && diff.model != diff.mode.rawValue ? diff.model.map { " · " + $0 } ?? "" : "").foregroundStyle(ink.opacity(0.32)))
                 .font(PillCardType.meta(skin))
                 .lineLimit(1).truncationMode(.tail)
             Spacer(minLength: 8)

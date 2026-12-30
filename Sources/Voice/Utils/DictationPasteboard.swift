@@ -1,8 +1,6 @@
 // Flow: how a dictation is put on the clipboard.
 //
-// Clipboard managers (Maccy, Paste and similar) record everything that is copied. A dictation is
-// a paste, not something Jordan copied on purpose, so it carries the community markers
-// (nspasteboard.org): transient, auto-generated and concealed. Managers that honour them skip it.
+// Clipboard managers (Maccy, Paste and similar) record everything that is copied. Managers that honour them skip it.
 // Paste targets still receive the text as normal.
 
 import AppKit

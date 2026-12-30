@@ -39,9 +39,8 @@ enum InputDeviceClass: String {
 // DSPTuning and the DSP chain itself live in CaptureDSP.swift, shared with
 // the headless `--cleanup-prepare` replay so the two cannot drift.
 
-/// Best-effort human-readable name of the current default input device
-/// (e.g. "AirPods Pro", "MacBook Pro Microphone", "Blue Yeti"). Used for
-/// diagnostics so production logs identify what was actually being used.
+/// Best-effort human-readable name of the current default input device (e.g. Used for diagnostics so production logs
+/// identify what was actually being used.
 fileprivate func currentInputDeviceName(_ deviceID: AudioDeviceID) -> String {
     guard deviceID != 0 else { return "<no device>" }
     var name: Unmanaged<CFString>?
@@ -88,9 +87,8 @@ fileprivate func detectInputDeviceClass(_ deviceID: AudioDeviceID) -> InputDevic
 
 // MARK: - AudioCaptureService
 
-/// Ownership token for one recording's passthrough file. `startWritingToFile` returns it; the owner
-/// closes and inspects only its own writer through it. A newer recording never closes an older
-/// owner's file by URL or by "whatever is current", and an older owner's late close is a no-op.
+/// Ownership token for one recording's passthrough file. `startWritingToFile` returns it; the owner closes and
+/// inspects only its own writer through it.
 struct AudioWriterSession: Hashable, Sendable {
     let id: UUID
     let url: URL
@@ -120,12 +118,6 @@ class AudioCaptureService {
     // ============================================================
     // SPEECH-PRESENCE GATE (VAD) — anti-hallucination
     // ============================================================
-    // Whisper/Parakeet-family models emit phantom phrases ("Thank you.",
-    // "Thanks for watching.", "you", etc.) when fed silence or non-speech
-    // room noise. To guarantee "no speech in → no text out", we measure an
-    // AUDIO-based speech-presence signal during capture (it can't be fooled
-    // by the text the model invents) and expose it to the finalize path,
-    // which drops the transcript to empty when the clip was effectively silent.
     //
     // The signal is the total VOICED DURATION: the wall-clock duration of
     // post-DSP buffers whose RMS exceeded `speechFloorRMS`. We accumulate it
@@ -168,6 +160,8 @@ class AudioCaptureService {
     private(set) var microphoneStatus: String = ""
     /// Name of the microphone the current or last recording uses (after any silent-start failover).
     private(set) var activeMicrophoneName: String?
+    /// The bound microphone left the device list and no other one was chosen. Its name stays, for the messages about it.
+    private(set) var microphoneLost = false
     /// Silent-start failover state. Audio-thread fields are guarded by `probeLock`, read from the main thread.
     private let probeLock = NSLock()
     private var capturedBuffers = 0
@@ -181,16 +175,21 @@ class AudioCaptureService {
     /// Peak |sample| from the last processed buffer (0…1+). Useful for surfacing
     /// limiter activity / clipping in diagnostics.
     var currentPeak: Float = 0
-    /// Normalized 0..1 "is the mic hearing me" level for UI meters. Computed
-    /// with a perceptual curve (sqrt on RMS, scaled so conversational speech
-    /// sits at ~0.4-0.7 and whispers register visibly at ~0.1-0.2) so the
-    /// waveform pill always breathes when the user is making sound — even on
-    /// a quiet built-in MacBook mic. Updated every buffer (~25-256ms).
+    /// Computed with a perceptual curve (sqrt on RMS, scaled so conversational speech sits at ~0.4-0.7 and whispers
+    /// register visibly at ~0.1-0.2) so the waveform pill always breathes when the user is making sound — even on a
+    /// quiet built-in MacBook mic. Updated every buffer (~25-256ms).
     var currentInputLevel: Float = 0
     /// Wispr's pill level: decibels above the quietest sound heard so far, over a 20 dB
     /// range, averaged every 150 ms (main process `Jr` scaler, -60 dB lowest floor).
     var barLevel: Float = 0
     private var barLevelFloorDb: Float = 0          // audio thread only
+
+    /// One 40 ms slice of the pill's level. The floor is the room's noise: it drops at once to anything quieter and
+    /// climbs 4 dB a second, so a silent room reads as zero even after a quieter moment.
+    static func barStep(db: Float, floor: inout Float) -> Float {
+        floor = max(-60, min(-35, min(db, floor + 0.16)))
+        return max(0, min(1, (db - floor - 6) / 20))
+    }
     private var pendingBarLevels: [Float] = []      // main thread only
     private var barLevelTimer: Timer?               // main thread only
     /// The per-buffer DSP chain and all of its state (HPF / pre-emphasis
@@ -208,10 +207,8 @@ class AudioCaptureService {
     /// user's mic is muted / routed wrong / capturing the wrong device.
     private var peakSampleThisSecond: Float = 0
     private var lastPeakLogAt: Date = Date()
-    /// One-shot flag so we log "visualizer using post-DSP samples" exactly once
-    /// per recording, the first time we see a non-silent buffer. Lets us confirm
-    /// from the logs that the visualizer is reading the post-DSP signal (the one
-    /// that has adaptive gain applied) rather than the raw input.
+    /// Lets us confirm from the logs that the visualizer is reading the post-DSP signal (the one that has adaptive
+    /// gain applied) rather than the raw input.
     private var loggedPostDSPVisualizer: Bool = false
 
     // Internal
@@ -236,16 +233,14 @@ class AudioCaptureService {
     /// enough that the mic-in-use indicator clears soon after the user stops.
     private let idleGraceSeconds: TimeInterval = 25.0
 
-    // MARK: Pre-roll ("Catch the first word", 28 Nov 2026)
-    // Between dictations the engine keeps a 1 s ring of mic audio in memory so a word started just before the
-    // hotkey, or during the ~130 ms a cold mic needs to wake, is not cut. Only audio that is still speech at the
-    // moment of the press is prepended, so earlier chatter never leaks in. Nothing is written to disk.
-    // Power: runs only within `standbySeconds` of the last dictation, never on Bluetooth (call-quality audio) or in
-    // Low Power Mode, and stops on lock, display sleep and system sleep. The cost is one ~85 ms tap callback copying
-    // samples into a preallocated buffer. Shows the orange mic dot while it runs, which macOS does not let apps hide.
+    // Only audio that is still speech at the moment of the press is prepended, so earlier chatter never leaks in.
+    // Nothing is written to disk. Power: runs only within `standbySeconds` of the last dictation, never on Bluetooth
+    // (call-quality audio) or in Low Power Mode, and stops on lock, display sleep and system sleep. The cost is one
+    // ~85 ms tap callback copying samples into a preallocated buffer. Shows the orange mic dot while it runs, which
+    // macOS does not let apps hide.
     static let preRollKey = "voice.preRollEnabled"
-    // 30 Nov 2026: 3 minutes, not 10. The open mic cost 12-25% CPU for the whole window; back-to-back dictations
-    // (where the first word matters most) still keep the ring.
+    // The open mic cost 12-25% CPU for the whole window; back-to-back dictations (where the first word matters most)
+    // still keep the ring.
     @ObservationIgnored private let standbySeconds: TimeInterval = 180
     @ObservationIgnored private let preRollLock = NSLock()
     @ObservationIgnored private var preRollRing: [Float] = []
@@ -258,12 +253,56 @@ class AudioCaptureService {
     /// Callback that receives the resampled 16kHz mono PCM buffer
     /// (same buffer written to disk). Used by the live-partials sliding window.
     var onPCMBuffer: ((AVAudioPCMBuffer) -> Void)?
+    @ObservationIgnored private var deviceObserver: AudioObjectPropertyListenerBlock?
+    @ObservationIgnored private var routeWork: DispatchWorkItem?
+
+    private func watchMicrophones() {
+        guard deviceObserver == nil else { return }
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            self.routeWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, let current = self.boundInputDeviceID else { return }
+                let uid = UserDefaults.standard.string(forKey: MicrophonePreference.key) ?? ""
+                let inputs = MicrophonePreference.inputs()
+                self.microphoneLost = !inputs.contains { $0.deviceID == current }
+                guard let replacement = MicrophonePreference.replacement(preferredUID: uid, current: current,
+                    inputs: inputs, priority: MicrophonePreference.savedPriorityUIDs(),
+                    system: MicrophonePreference.defaultDeviceID(), recording: self.isCapturing) else { return }
+                if self.isCapturing {
+                    self.switchInput(to: replacement, automaticRoute: true)
+                } else {
+                    self.releaseEngine(reason: "preferred_input_changed")
+                }
+            }
+            self.routeWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250), execute: work)
+        }
+        if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, listener) == noErr {
+            deviceObserver = listener
+        }
+    }
+
+    private func stopWatchingMicrophones() {
+        routeWork?.cancel()
+        routeWork = nil
+        guard let listener = deviceObserver else { return }
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, listener)
+        deviceObserver = nil
+    }
+
     private var configChangeToken: NSObjectProtocol?
 
     // Optional passthrough writer — when set (via startWritingToFile), every
     // resampled 16kHz mono Float32 buffer is appended to this file. Used by
     // batch transcription to read exactly the PCM retained during capture.
     private var audioFileWriter: AVAudioFile?
+    /// The same recording before any processing, for taking the speakers out of it. Written with the file, under writerLock.
+    @ObservationIgnored private var rawTrack: RawMicTrack?
     private var audioFileWriterID: UUID?
     private var inputTapID: UUID?
     /// Bytes written to the current audio file. Read by MeetingRecorder for
@@ -325,17 +364,13 @@ class AudioCaptureService {
     /// roughly every 10 seconds based on frames written, no Timer needed.
     private var framesSinceLastProgressLog: Int = 0
 
-    /// Wall-clock of the last tap buffer we received, stored as a CFAbsoluteTime
-    /// (Double) so the audio I/O thread can update it without a main-queue hop
-    /// or a Date allocation on every buffer. The 8-byte aligned write is
-    /// naturally atomic on arm64; the watchdog only needs an approximate
-    /// timestamp (3-second tolerance), so a torn read is harmless in practice
-    /// — and on Apple Silicon the read isn't torn anyway.
-    /// Initialised lazily in startMicrophoneCapture.
-    private var lastAudioReceivedAtCF: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
-    /// Periodic timer that fires `.voiceError` if no audio has arrived in
-    /// >3s while we should be capturing. Created in startMicrophoneCapture,
-    /// invalidated in stopCapture.
+    /// Progress means usable PCM, including legitimate quiet frames. A raw callback alone
+    /// does not prove that the converter is still producing samples.
+    @ObservationIgnored private var lastPCMTime: TimeInterval = 0
+    @ObservationIgnored private var lastBlockRMS: Float = 0
+    @ObservationIgnored private var loudestBlockRMS: Float = 0
+    @ObservationIgnored private var signalSinceStart = false
+    @ObservationIgnored private var recovery = MicrophoneRecovery()
     private var silenceWatchdog: Timer?
 
     // MARK: - Public API
@@ -368,6 +403,25 @@ class AudioCaptureService {
         let preRoll = takePreRoll()
         endActiveCapture(stopEngineNow: false)
         writePreRollIntoActiveWriter(preRoll)
+        // A fresh engine works a moment later, so one refusal is never the answer.
+        for (attempt, wait) in Self.startWaits.enumerated() {
+            if wait > 0 { Thread.sleep(forTimeInterval: wait) }
+            do {
+                try openMicrophone()
+                if attempt > 0 { Telemetry.log("audio.start_recovered", properties: ["attempt": attempt + 1]) }
+                return
+            } catch {
+                Telemetry.log("audio.start_refused", properties: ["attempt": attempt + 1, "error": error.localizedDescription])
+                releaseEngine(reason: "start_refused")
+                if attempt == Self.startWaits.count - 1 { throw error }
+            }
+        }
+    }
+
+    /// Seconds to wait before each try at opening the microphone. Short: this runs on the main thread.
+    static let startWaits: [TimeInterval] = [0, 0.04, 0.12, 0.25]
+
+    private func openMicrophone() throws {
         // Cancel any pending idle-grace teardown — we're recording again, so the
         // engine must stay up.
         idleEngineTimer?.invalidate()
@@ -448,16 +502,14 @@ class AudioCaptureService {
                               userInfo: [NSLocalizedDescriptionKey: "Could not verify the microphone. Try again."])
             }
             boundInputDeviceID = verified
+            microphoneLost = false
+            watchMicrophones()
             let name = inputs.first { $0.deviceID == verified }?.name ?? "System microphone"
             activeMicrophoneName = name
             microphoneStatus = !preferredUID.isEmpty && preferred == nil ? "Preferred microphone unavailable. Using \(name)." : "Using \(name)."
             vlog("[VOICE-AC] \(microphoneStatus)")
         }
 
-        // ===== Diagnostic snapshot of input state on hotkey press =====
-        // The user reports "not really getting my audio properly" — these
-        // logs let us see EXACTLY what AVAudioEngine and the OS think the
-        // input device is at the moment recording starts.
         let preFormat = inputNode.inputFormat(forBus: 0)
         vlog("[VOICE-AC] Input format @ start: sr=\(preFormat.sampleRate)Hz channels=\(preFormat.channelCount) interleaved=\(preFormat.isInterleaved)")
 
@@ -483,11 +535,6 @@ class AudioCaptureService {
 
         if preFormat.sampleRate <= 0 || preFormat.channelCount == 0 {
             vlog("[VOICE-AC] ERROR: invalid input format — sample rate or channel count is zero")
-            NotificationCenter.default.post(
-                name: .voiceError,
-                object: nil,
-                userInfo: ["flowKind": "microphone", "message": "Mic unavailable — check input device in System Settings"]
-            )
             throw NSError(domain: "VOICE-AC", code: -100,
                           userInfo: [NSLocalizedDescriptionKey: "Invalid input format from AVAudioEngine"])
         }
@@ -511,6 +558,9 @@ class AudioCaptureService {
         self.recordingPeakRMS = 0
         probeLock.lock()
         capturedBuffers = 0
+        lastBlockRMS = 0
+        loudestBlockRMS = 0
+        signalSinceStart = false
         probeLock.unlock()
         startupPeak = 0
         startupCheckScheduled = false
@@ -625,8 +675,9 @@ class AudioCaptureService {
                 forName: .AVAudioEngineConfigurationChange,
                 object: engine,
                 queue: .main
-            ) { [weak self] _ in
-                guard let self = self, self.isCapturing else { return }
+            ) { [weak self, weak engine] _ in
+                guard let self, let engine, self.audioEngine === engine,
+                      self.isCapturing || self.standbyTapInstalled else { return }
                 self.handleConfigurationChange()
             }
         }
@@ -647,7 +698,20 @@ class AudioCaptureService {
                 Telemetry.log("audio.capture_start_failed", properties: [
                     "error": "\(error.localizedDescription)"
                 ])
-                throw error
+                // A failed start must never leave a tap attached to a stopped graph.
+                // Re-read the hardware format once in case the route changed during startup.
+                engine.stop()
+                do {
+                    try installInputTap(on: inputNode)
+                    try engine.start()
+                    Telemetry.log("audio.engine_lifecycle", properties: ["action": "start_retry"])
+                } catch {
+                    inputNode.removeTap(onBus: 0)
+                    writerLock.withLock { inputTapID = nil }
+                    flushResampler()
+                    releaseEngine(reason: "start_retry_failed")
+                    throw error
+                }
             }
         }
         tapInstalled = true
@@ -678,11 +742,13 @@ class AudioCaptureService {
         // Tell the pill when dictation starts on a different microphone than last time,
         // so it can show "Using <mic>" for a moment, as the reference does.
         let micName = currentInputDeviceName(boundInputDeviceID ?? MicrophonePreference.defaultDeviceID())
-        let lastMic = UserDefaults.standard.string(forKey: "flow.lastMicName")
-        if lastMic != micName {
+        let identity = inputs.first { $0.deviceID == requestedInput }?.uid ?? micName
+        let lastMic = UserDefaults.standard.string(forKey: "flow.lastMicUID")
+        if lastMic != identity {
+            UserDefaults.standard.set(identity, forKey: "flow.lastMicUID")
             UserDefaults.standard.set(micName, forKey: "flow.lastMicName")
             if lastMic != nil {
-                let label = self.inputClass.rawValue == "builtIn" ? "Built-in mic (recommended)" : micName
+                let label = self.inputClass.rawValue == "builtIn" ? "MacBook" : micName
                 DispatchQueue.main.async {
                     NotificationCenter.default.post(name: Notification.Name("flow.micSwitched"), object: nil,
                                                     userInfo: ["label": label])
@@ -690,25 +756,34 @@ class AudioCaptureService {
             }
         }
 
-        // Watchdog: if no audio arrives for 3s while we should be capturing,
-        // assume the mic died (permission revoked, device disconnected, HAL
-        // wedged) and surface a user-visible error so the recording isn't
-        // silently empty. Timer fires on the main run loop.
-        self.lastAudioReceivedAtCF = CFAbsoluteTimeGetCurrent()
-        self.silenceWatchdog?.invalidate()
-        self.silenceWatchdog = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            guard let self = self, self.isCapturing else { return }
-            if CFAbsoluteTimeGetCurrent() - self.lastAudioReceivedAtCF > 3.0 {
-                vlog("[VOICE] No audio received in 3s — likely permission revoked or device disconnected")
-                NotificationCenter.default.post(
-                    name: .voiceError,
-                    object: nil,
-                    userInfo: ["flowKind": "microphone", "message": "Microphone not responding — check permissions"]
-                )
-                self.silenceWatchdog?.invalidate()
+        recovery = MicrophoneRecovery()
+        probeLock.withLock { lastPCMTime = ProcessInfo.processInfo.systemUptime }
+        silenceWatchdog?.invalidate()
+        let watchdog = Timer(timeInterval: 0.5, repeats: true) { [weak self] timer in
+            guard let self, self.silenceWatchdog === timer, self.isCapturing else {
+                timer.invalidate()
+                return
+            }
+            let last = self.probeLock.withLock { self.lastPCMTime }
+            switch self.recovery.poll(now: ProcessInfo.processInfo.systemUptime, lastPCM: last) {
+            case .healthy: break
+            case .recovered:
+                Telemetry.log("audio.tap_recovered", properties: [:])
+            case .rebuild:
+                // Keep the writer and its session intact. Reset the graph in place once,
+                // using the same serialized route-change path as a hardware interruption.
+                Telemetry.log("audio.tap_stalled", properties: ["action": "rebuild"])
+                self.handleConfigurationChange(force: true)
+            case .report:
+                timer.invalidate()
                 self.silenceWatchdog = nil
+                Telemetry.log("audio.tap_stalled", properties: ["action": "report"])
+                NotificationCenter.default.post(name: .voiceError, object: nil,
+                    userInfo: ["flowKind": "microphone", "message": "Microphone still isn’t responding. Check the input device and microphone access."])
             }
         }
+        silenceWatchdog = watchdog
+        RunLoop.main.add(watchdog, forMode: .common)
     }
 
     /// Start capturing system audio (all apps or specific app).
@@ -821,6 +896,7 @@ class AudioCaptureService {
             try? file.write(from: padBuffer)
             self.audioFileBytesWritten = Int64(Self.leadInPadFrames) * 4
         }
+        rawTrack = SpeakerSound.shared.begin(url, leadIn: Self.leadInPadFrames)
         writerLock.unlock()
         return AudioWriterSession(id: writerID, url: url)
     }
@@ -831,15 +907,6 @@ class AudioCaptureService {
         writerLock.lock(); defer { writerLock.unlock() }
         if audioFileWriterID == session.id { return audioFilePartURLs }
         return retiredSessionParts.last(where: { $0.id == session.id })?.parts ?? [session.url]
-    }
-
-    /// All on-disk part URLs for the current/most-recent recording.
-    /// Returns the primary URL plus any `-partN` siblings created by
-    /// the re-open-on-write-failure path. Caller is responsible for
-    /// stitching these together in post-processing.
-    func currentAudioFileParts() -> [URL] {
-        writerLock.lock(); defer { writerLock.unlock() }
-        return audioFilePartURLs
     }
 
     /// Stop the on-disk passthrough writer. Safe to call when no writer is
@@ -917,6 +984,7 @@ class AudioCaptureService {
         audioFileWriter = nil
         audioFileWriterID = nil
         audioFileURL = nil
+        rawTrack = nil
         writerLock.unlock()
         withExtendedLifetime(closing) {}
         return true
@@ -952,6 +1020,7 @@ class AudioCaptureService {
             audioFileWriter = nil
             audioFileWriterID = nil
             audioFileURL = nil
+            rawTrack = nil
         }
         writerLock.unlock()
         withExtendedLifetime(overflow) {}
@@ -985,9 +1054,8 @@ class AudioCaptureService {
         // (RecordingCoordinator) can still read voicedDurationSeconds /
         // recordingPeakRMSValue after this returns, exactly as before.
         let wasCapturing = isCapturing
-        // Already between dictations with the pre-roll ring running: a repeated stop must not end standby
-        // (the dictation path stops twice, which removed the ring and armed the 25 s teardown, 28 Nov 2026).
         if !wasCapturing && standbyTapInstalled { return }
+        if wasCapturing { waitForLastBlock() }
         endActiveCapture(stopEngineNow: false)
 
         if wasCapturing {
@@ -1021,6 +1089,19 @@ class AudioCaptureService {
         // it can finalize the file deterministically after stopCapture()
         // returns, and so a momentary engine restart on
         // AVAudioEngineConfigurationChange doesn't truncate the file.
+    }
+
+    private func waitForLastBlock() {
+        guard Thread.isMainThread, audioEngine?.isRunning == true else { return }
+        let last = probeLock.withLock { (time: lastPCMTime, speaking: Self.stillSpeaking(block: lastBlockRMS, loudest: loudestBlockRMS)) }
+        guard last.speaking else { return }
+        let limit = ProcessInfo.processInfo.systemUptime + 0.11
+        while ProcessInfo.processInfo.systemUptime < limit, probeLock.withLock({ lastPCMTime }) == last.time { usleep(3_000) }
+    }
+
+    /// Within 26 dB of the loudest block of this recording: a word's quiet tail counts, a silent room does not.
+    static func stillSpeaking(block: Float, loudest: Float) -> Bool {
+        loudest > 0 && block >= loudest * 0.05
     }
 
     /// Tear down the *active capture* (tap + watchdog + UI level state) without
@@ -1070,6 +1151,7 @@ class AudioCaptureService {
     /// possible — only after the idle grace window, or on an explicit teardown
     /// (e.g. switching to system-audio capture). Idempotent.
     private func releaseEngine(reason: String) {
+        stopWatchingMicrophones()
         idleEngineTimer?.invalidate()
         idleEngineTimer = nil
         if let token = configChangeToken {
@@ -1104,8 +1186,6 @@ class AudioCaptureService {
     /// Throws if the device reports an invalid format (0 channels / 0 Hz),
     /// which happens when permission was revoked or the device disappeared.
     private func installInputTap(on inputNode: AVAudioInputNode) throws {
-        // Remove any prior tap idempotently — installing twice on the same bus
-        // is a CoreAudio crash ("Cannot install tap on output channels 0..0").
         // A route change replaces the tap: finish the old converter's held tail into its writer first.
         flushResampler()
         inputNode.removeTap(onBus: 0)
@@ -1119,10 +1199,8 @@ class AudioCaptureService {
         let inputFormat = inputNode.inputFormat(forBus: 0)
         vlog("[VOICE-AC] mic input format: sr=\(inputFormat.sampleRate) ch=\(inputFormat.channelCount) interleaved=\(inputFormat.isInterleaved) voiceProcessing=\(inputNode.isVoiceProcessingEnabled)")
 
-        // Guard against the "zero-channel mic" failure mode that happens when
-        // mic permission was just revoked or the input device disappeared
-        // mid-session. AVAudioEngine will install the tap but the closure
-        // never fires — recording silently produces 0 bytes. Surface it.
+        // AVAudioEngine will install the tap but the closure never fires — recording silently produces 0 bytes.
+        // Surface it.
         if inputFormat.channelCount == 0 || inputFormat.sampleRate <= 0 {
             vlog("[VOICE-AC] FATAL: invalid mic input format — permission revoked or device missing")
             throw NSError(domain: "AudioCaptureService", code: 2,
@@ -1137,13 +1215,9 @@ class AudioCaptureService {
             interleaved: false
         )!
 
-        // Audio converter for resampling whatever-the-device-gives-us → 16kHz mono.
-        // Rebuilt on every tap install because the input format may have
-        // changed (e.g. AirPods 16kHz → built-in 48kHz). A stale converter
-        // configured for the old rate silently produces wrong output.
-        // 23 Nov 2026: a multi-channel mic (this MacBook gives 3 channels, no layout) is averaged to mono here first,
-        // then resampled. AVAudioConverter's own 3 -> 1 downmix gave exact zeros, and a channel map kept only ~1/10 of
-        // the level ("microphone is too quiet"). Averaging keeps the full level (measured 0.0036 vs 0.0038 raw).
+        // Audio converter for resampling whatever-the-device-gives-us → 16kHz mono. Rebuilt on every tap install
+        // because the input format may have changed (e.g. AirPods 16kHz → built-in 48kHz). Averaging keeps the full
+        // level (measured 0.0036 vs 0.0038 raw).
         let converterInput = inputFormat.channelCount > 1
             ? AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: inputFormat.sampleRate, channels: 1, interleaved: false)!
             : inputFormat
@@ -1170,17 +1244,12 @@ class AudioCaptureService {
             onBus: 0,
             bufferSize: bufferSize,
             format: inputFormat  // Use native format — required by AVAudioEngine
-        ) { [weak self] buffer, _ in
+        ) { [weak self] buffer, when in
             guard let self = self else { return }
             // Accept buffers only for the live tap, or for a tap that is draining after stop.
             // Anything else is a stale frame from a torn-down tap.
             guard self.tapMayDeliver(tapID) else { return }
-            // Update the watchdog timestamp in-place — CFAbsoluteTime is a
-            // single 8-byte aligned Double, naturally atomic on arm64. No
-            // main-queue hop, no Date allocation, no closure capture cost per
-            // buffer (this fires every ~85ms during recording).
-            self.lastAudioReceivedAtCF = CFAbsoluteTimeGetCurrent()
-            self.resampleAndProcess(buffer, tapID: tapID)
+            self.resampleAndProcess(buffer, tapID: tapID, at: when.isHostTimeValid ? AVAudioTime.seconds(forHostTime: when.hostTime) : nil)
         }
     }
 
@@ -1195,12 +1264,22 @@ class AudioCaptureService {
 
     /// Resample one tap buffer and hand it to the writer. Holds resampleLock so the flush cannot
     /// interleave with it. Buffers from a replaced tap are dropped.
-    private func resampleAndProcess(_ buffer: AVAudioPCMBuffer, tapID: UUID) {
+    private func resampleAndProcess(_ buffer: AVAudioPCMBuffer, tapID: UUID, at time: Double?) {
         resampleLock.lock()
         defer { resampleLock.unlock() }
         guard let active = activeResampler, active.tapID == tapID,
               let converted = Self.resample(buffer, with: active.converter, to: active.target) else { return }
-        processAudioBuffer(converted, writerID: active.writerID)
+        // A drained converter tail at stop or reconfiguration is not a new mic callback.
+        if converted.frameLength > 0 {
+            var rms: Float = 0
+            if let samples = converted.floatChannelData?[0] { vDSP_rmsqv(samples, 1, &rms, vDSP_Length(converted.frameLength)) }
+            probeLock.withLock {
+                lastPCMTime = ProcessInfo.processInfo.systemUptime
+                lastBlockRMS = rms
+                loudestBlockRMS = max(loudestBlockRMS, rms)
+            }
+        }
+        processAudioBuffer(converted, writerID: active.writerID, at: time)
     }
 
     /// Drain the live resampler: feed end-of-stream so the converter emits its held tail, write that
@@ -1236,11 +1315,6 @@ class AudioCaptureService {
     /// Sample rate and channels the current tap was built for.
     private var tapInputFormat: (sampleRate: Double, channels: AVAudioChannelCount)?
 
-    /// A route change that leaves the engine running on the same kind of device at the same
-    /// format needs nothing. macOS posts one ~90 ms after every cold engine start
-    /// (events.jsonl 21 Nov 2026: `audio.device` builtIn → builtIn right after
-    /// `audio.engine_lifecycle started`); rebuilding then stopped the engine on the main
-    /// thread mid-press and dropped the first audio of the dictation.
     static func routeChangeNeedsRebuild(engineRunning: Bool, oldClass: String, newClass: String,
                                         oldFormat: (sampleRate: Double, channels: AVAudioChannelCount)?,
                                         newFormat: (sampleRate: Double, channels: AVAudioChannelCount)) -> Bool {
@@ -1335,9 +1409,8 @@ class AudioCaptureService {
 
         do {
             try engine.start()
-            // Reset the watchdog clock so we don't immediately fire the
-            // "no audio in 3s" alarm during the brief device-switch gap.
-            self.lastAudioReceivedAtCF = CFAbsoluteTimeGetCurrent()
+            // Starting the engine does not count as a successful PCM delivery.
+            recovery.graphStarted(at: ProcessInfo.processInfo.systemUptime)
             let newFormat = inputNode.inputFormat(forBus: 0)
             vlog("[VOICE-AC] Post-reconfigure format: sr=\(newFormat.sampleRate)Hz channels=\(newFormat.channelCount)")
             vlog("[VOICE-AC] route change complete — engine restarted (running=\(engine.isRunning))")
@@ -1358,13 +1431,21 @@ class AudioCaptureService {
         }
     }
 
-    /// Main thread, once per recording, 300 ms after the first buffer. A near-silent selected microphone is
-    /// probed against the other connected microphones; the first one with signal takes over for the rest of
-    /// the recording and is remembered for later recordings. Nothing changes when no other mic is audible.
-    private func startupSilenceCheck(peak: Float) {
-        guard isCapturing, !failedOverThisRecording, MicrophoneFailover.isSilent(peak: peak) else { return }
+    /// Discard delayed probes after a route change, a later recording, or the user's first audible syllable.
+    private func maySwitchInput(for tap: UUID) -> Bool {
+        guard isCapturing else { return false }
+        let current = writerLock.withLock { inputTapID }
+        let audible = probeLock.withLock { signalSinceStart }
+        return MicrophoneRecovery.acceptsProbe(source: tap, current: current, audible: audible)
+    }
+
+    private func startupSilenceCheck(peak: Float, tap: UUID) {
+        guard maySwitchInput(for: tap), !failedOverThisRecording, MicrophoneFailover.isSilent(peak: peak) else { return }
         let current = boundInputDeviceID ?? 0
-        let candidates = Array(MicrophoneFailover.candidates(current: current, inputs: MicrophonePreference.inputs()).prefix(3))
+        let inputs = MicrophonePreference.inputs()
+        let preferred = UserDefaults.standard.string(forKey: MicrophonePreference.key) ?? ""
+        guard MicrophonePreference.shouldProbeAlternative(preferredUID: preferred, current: current, inputs: inputs) else { return }
+        let candidates = Array(MicrophoneFailover.candidates(current: current, inputs: inputs).prefix(3))
         guard !candidates.isEmpty else {
             vlog("[VOICE-AC] startup silence on \(activeMicrophoneName ?? "mic"), no other microphone connected")
             return
@@ -1380,29 +1461,41 @@ class AudioCaptureService {
             }
             let found = MicrophoneFailover.firstAudibleCandidate(probes)
             await MainActor.run { [weak self] in
-                guard let self, let found, self.isCapturing else {
+                guard let self, let found, self.maySwitchInput(for: tap) else {
                     vlog("[VOICE-AC] failover: no other microphone showed signal — keeping the selected one")
                     return
                 }
+                // A preference can change while the probe is running.
+                let saved = UserDefaults.standard.string(forKey: MicrophonePreference.key) ?? ""
+                if !saved.isEmpty && MicrophonePreference.inputs().contains(where: { $0.uid == saved }) { return }
                 self.switchInput(to: found)
             }
         }
     }
 
     /// Rebinds the running recording to another input device, then rebuilds the tap exactly as a route change does.
-    private func switchInput(to input: MicrophonePreference.Input) {
+    private func switchInput(to input: MicrophonePreference.Input, automaticRoute: Bool = false) {
         guard let engine = audioEngine, let unit = engine.inputNode.audioUnit else { return }
         engine.stop()
         var device = input.deviceID
         let status = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
                                           &device, UInt32(MemoryLayout<AudioDeviceID>.size))
-        guard status == noErr else {
+        var actual = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard status == noErr, AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global,
+              0, &actual, &size) == noErr, actual == input.deviceID else {
             vlog("[VOICE-AC] failover: could not bind \(input.name) (status \(status)) — keeping the selected one")
             handleConfigurationChange(force: true)
             return
         }
         boundInputDeviceID = input.deviceID
+        microphoneLost = false
         activeMicrophoneName = input.name
+        if automaticRoute {
+            microphoneStatus = "Using \(input.name)."
+            handleConfigurationChange(force: true)
+            return
+        }
         microphoneStatus = "Using \(input.name) (the selected microphone was silent)."
         MicrophoneFailover.remember(uid: input.uid)
         vlog("[VOICE-AC] failover: switched to \(input.name) for the rest of this recording and remembered it")
@@ -1436,12 +1529,13 @@ class AudioCaptureService {
         barLevelTimer = timer
     }
 
-    private func processAudioBuffer(_ resampled: AVAudioPCMBuffer, writerID: UUID?) {
+    private func processAudioBuffer(_ resampled: AVAudioPCMBuffer, writerID: UUID?, at time: Double? = nil) {
         // Audio already comes from the tap's converter or the 16 kHz system stream.
         guard Self.isRecognitionFormat(resampled.format), writerID == currentAudioWriterID() else { return }
         guard let channelData = resampled.floatChannelData?[0] else { return }
         let frameCount = Int(resampled.frameLength)
         guard frameCount > 0 else { return }
+        let raw = writerLock.withLock { rawTrack != nil } ? Array(UnsafeBufferPointer(start: channelData, count: frameCount)) : nil
 
         // ====================================================================
         // DSP CHAIN (operates in-place on the resampled buffer so the on-disk
@@ -1464,8 +1558,7 @@ class AudioCaptureService {
             var sliceRMS: Float = 0
             vDSP_rmsqv(channelData + start, 1, &sliceRMS, vDSP_Length(count))
             let db = 20 * log10(max(sliceRMS, 1e-7))
-            if db < barLevelFloorDb { barLevelFloorDb = max(-60, db) }
-            sliceLevels.append(max(0, min(1, (db - barLevelFloorDb) / 20)))
+            sliceLevels.append(Self.barStep(db: db, floor: &barLevelFloorDb))
             start += count
         }
         DispatchQueue.main.async { [weak self] in self?.enqueueBarLevels(sliceLevels) }
@@ -1492,6 +1585,7 @@ class AudioCaptureService {
 
         probeLock.lock()
         capturedBuffers += 1
+        if !MicrophoneFailover.isSilent(peak: peak) { signalSinceStart = true }
         probeLock.unlock()
         if capturedDurationSec - bufferSeconds < MicrophoneFailover.probeSeconds {
             startupPeak = max(startupPeak, peak)
@@ -1499,7 +1593,9 @@ class AudioCaptureService {
         if !startupCheckScheduled, capturedDurationSec >= MicrophoneFailover.probeSeconds {
             startupCheckScheduled = true
             let windowPeak = startupPeak
-            DispatchQueue.main.async { [weak self] in self?.startupSilenceCheck(peak: windowPeak) }
+            if let tap = writerLock.withLock({ inputTapID }) {
+                DispatchQueue.main.async { [weak self] in self?.startupSilenceCheck(peak: windowPeak, tap: tap) }
+            }
         }
 
         // Per-second peak diagnostic — surfaces silent-capture failures
@@ -1540,12 +1636,9 @@ class AudioCaptureService {
         }
         let newLevels = computeVisualizerLevels(overallRMS: rms, isRecording: isCapturing)
 
-        // Perceptual level for the UI meter. RMS of typical speech sits in
-        // ~0.02-0.15; a sqrt + scale lifts that to ~0.2-0.85 so the bars
-        // actually move. We apply a minimum visible floor while recording is
-        // active (0.02) so the waveform shows a faint pulse even on genuine
-        // room-silence — prevents the pill from looking "dead / not recording".
-        // When not recording (idle state) we return 0 so the waveform rests cleanly.
+        // Perceptual level for the UI meter. RMS of typical speech sits in ~0.02-0.15; a sqrt + scale lifts that to
+        // ~0.2-0.85 so the bars actually move. When not recording (idle state) we return 0 so the waveform rests
+        // cleanly.
         let perceptual: Float
         if rms < silenceFloorRMS {
             perceptual = isCapturing ? 0.02 : 0.0
@@ -1569,7 +1662,7 @@ class AudioCaptureService {
         // the on-disk file is byte-faithful to what got transcribed live.
         // Errors here are swallowed — a write failure mid-meeting must not
         // kill the recording. The lock is uncontended in steady state.
-        writeCapturedBuffer(resampled, forWriter: writerID)
+        writeCapturedBuffer(resampled, forWriter: writerID, raw: raw, at: time)
 
         // Long-running engine sanity check: emit a single warning once
         // we cross 2h on the same AVAudioEngine instance so we can spot
@@ -1585,13 +1678,14 @@ class AudioCaptureService {
 
     /// Associates each completed tap buffer with the writer it started with.
     /// Starting a new dictation may replace the writer while resampling runs.
-    func writeCapturedBuffer(_ resampled: AVAudioPCMBuffer, forWriter writerID: UUID?) {
+    func writeCapturedBuffer(_ resampled: AVAudioPCMBuffer, forWriter writerID: UUID?, raw: [Float]? = nil, at time: Double? = nil) {
         guard let writerID, Self.isRecognitionFormat(resampled.format), resampled.frameLength > 0 else { return }
         let frameCount = Int(resampled.frameLength)
         writerLock.lock()
         if writerID == audioFileWriterID, let writer = audioFileWriter {
             do {
                 try writer.write(from: resampled)
+                if let raw { raw.withUnsafeBufferPointer { rawTrack?.append($0, at: time, tuning: dsp.tuning) } } else { rawTrack?.stop() }
                 // Each frame is 1 channel * 4 bytes. Approx — exact size on
                 // disk depends on the .caf header but this is fine for a
                 // heartbeat sanity check.
@@ -1608,6 +1702,7 @@ class AudioCaptureService {
                 // Failure recovery: drop the broken handle, open a new
                 // `-partN` file next to the original, and try once more.
                 // Stitching across parts is handled in post-processing.
+                rawTrack?.stop()
                 if let originalURL = audioFileURL, let settings = audioFileSettings {
                     audioFileWriter = nil
                     // Bail out if we've already hit the part cap — runaway
@@ -1616,7 +1711,8 @@ class AudioCaptureService {
                     if audioFilePartURLs.count >= maxAudioFileParts {
                         vlog("[VOICE] audio file reopen aborted: hit maxAudioFileParts=\(maxAudioFileParts)")
                         writerLock.unlock()
-                        stopCapture()
+                        // Not from here: this is the tap's own thread, and stopping removes the tap and touches UI state.
+                        DispatchQueue.main.async { [weak self] in self?.stopCapture() }
                         NotificationCenter.default.post(
                             name: .voiceError,
                             object: nil,
@@ -1643,6 +1739,11 @@ class AudioCaptureService {
                         vlog("[VOICE] audio file reopened at \(partURL.lastPathComponent)")
                     } catch {
                         vlog("[VOICE] audio file reopen failed: \(error.localizedDescription)")
+                        NotificationCenter.default.post(
+                            name: .voiceError,
+                            object: nil,
+                            userInfo: ["flowKind": "microphone", "message": "Can't save audio. Stop and check free disk space."]
+                        )
                     }
                 }
             }
@@ -1670,7 +1771,7 @@ class AudioCaptureService {
     }
 
     /// Each native tap uses its own converter throughout its lifetime.
-    private static func resample(_ buffer: AVAudioPCMBuffer, with converter: AVAudioConverter,
+    static func resample(_ buffer: AVAudioPCMBuffer, with converter: AVAudioConverter,
                                  to target: AVAudioFormat) -> AVAudioPCMBuffer? {
         let buffer = Self.monoMix(buffer) ?? buffer
 
@@ -1714,12 +1815,6 @@ class AudioCaptureService {
     /// Scratch buffer for the EMA-smoothed result returned to the UI. Same
     /// length as fftBinCount; reused across calls.
     private var visualizerResultScratch: [Float] = []
-
-    /// Reset the I/O-thread smoothing buffer. Call from the same thread that
-    /// owns the audio tap (I/O) or before installing the tap.
-    fileprivate func resetVisualizerSmoothing() {
-        visualizerPriorBins = Array(repeating: 0, count: fftBinCount)
-    }
 
     /// Compute visualizer bar levels from the full, post-DSP buffer's RMS.
     ///
@@ -1798,8 +1893,6 @@ class AudioCaptureService {
         return visualizerResultScratch
     }
 }
-
-// MARK: - Pre-roll ring ("Catch the first word")
 
 extension AudioCaptureService {
     /// PURE › Voice › Sound › Catch the first word: Off, 1, 1.5 (default) or 2 s. 1.5 s covers a sentence started
@@ -1939,6 +2032,7 @@ extension AudioCaptureService {
         let wrote: Bool = writerLock.withLock {
             guard let file = audioFileWriter, audioFileBytesWritten == Int64(Self.leadInPadFrames) * 4 else { return false }
             do { try file.write(from: buffer) } catch { return false }
+            samples.withUnsafeBufferPointer { rawTrack?.append($0, at: nil, tuning: dsp.tuning) }
             audioFileBytesWritten += Int64(samples.count) * 4
             return true
         }
@@ -1967,7 +2061,6 @@ extension AudioCaptureService {
         }
     }
 }
-
 
 // MARK: - SCStream Audio Handler
 // Bridges ScreenCaptureKit's CMSampleBuffer output to AVAudioPCMBuffer.
@@ -2001,5 +2094,33 @@ private class AudioStreamHandler: NSObject, SCStreamOutput {
         }
 
         onBuffer(pcmBuffer)
+    }
+}
+
+/// One bounded restart per outage. Only actual converter output rearms the watchdog.
+struct MicrophoneRecovery {
+    enum Action: Equatable { case healthy, rebuild, recovered, report }
+    private var restartedAt: TimeInterval?
+    private var graceUntil: TimeInterval = 0
+
+    mutating func graphStarted(at now: TimeInterval) {
+        if restartedAt == nil { graceUntil = now + 1.5 }
+    }
+
+    mutating func poll(now: TimeInterval, lastPCM: TimeInterval) -> Action {
+        if let attempt = restartedAt {
+            if lastPCM > attempt {
+                restartedAt = nil
+                return .recovered
+            }
+            return now - attempt >= 2 ? .report : .healthy
+        }
+        guard now >= graceUntil, now - lastPCM >= 1.5 else { return .healthy }
+        restartedAt = now
+        return .rebuild
+    }
+
+    static func acceptsProbe(source: UUID, current: UUID?, audible: Bool) -> Bool {
+        source == current && !audible
     }
 }

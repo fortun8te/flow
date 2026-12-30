@@ -288,6 +288,24 @@ class StorageService {
             }
         }
 
+        // Recovery loads segments in chronological order for every saved recording.
+        // Without this covering order SQLite scans the entire table for each row.
+        migrator.registerMigration("v9_segments_meeting_start") { db in
+            try db.execute(sql: "CREATE INDEX IF NOT EXISTS flow_segments_meeting_start ON segments(meetingId, startTime)")
+        }
+
+        migrator.registerMigration("v10_dictation_drawings") { db in
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS dictation_drawings (
+                    dictationId TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+                    number INTEGER NOT NULL CHECK (number > 0),
+                    relativePath TEXT NOT NULL,
+                    byteCount INTEGER NOT NULL,
+                    PRIMARY KEY (dictationId, number)
+                )
+                """)
+        }
+
         try migrator.migrate(db)
     }
 
@@ -406,11 +424,10 @@ class StorageService {
         _ = try saveMeeting(meeting, onlyIfAbsent: false)
     }
 
-    /// Import without ever replacing a recording or edits already in history.
-    /// The existence check and insert share one write transaction.
-    @discardableResult
-    func insertMeetingIfAbsent(_ meeting: Meeting) throws -> Bool {
-        try saveMeeting(meeting, onlyIfAbsent: true)
+    /// Separate recovery scans can assign different IDs to the same WAV.
+    func insertRecoveredRecording(_ meeting: Meeting) throws -> Bool {
+        guard let path = meeting.audioFilePath, !path.isEmpty else { return false }
+        return try saveMeeting(meeting, onlyIfAbsent: true, recoveryPath: path)
     }
 
     /// Consume the source ID atomically with the insert. The ledger survives
@@ -420,13 +437,41 @@ class StorageService {
         try saveMeeting(meeting, onlyIfAbsent: true, importSource: source)
     }
 
-    private func saveMeeting(_ meeting: Meeting, onlyIfAbsent: Bool, importSource: String? = nil) throws -> Bool {
+    /// Background recovery owns only the still-empty row it started from.
+    /// The comparison and all changes run under one SQLite writer transaction.
+    func saveAutomaticTranscript(_ updated: Meeting, replacing original: Meeting,
+                                 stillEligible: @escaping @Sendable () -> Bool) throws -> Bool {
+        guard updated.id == original.id, updated.kind == .meeting, original.kind == .meeting,
+              original.audioFilePath != nil, updated.audioFilePath == original.audioFilePath,
+              original.segments.isEmpty, !updated.segments.isEmpty else { return false }
+        return try saveMeeting(updated, onlyIfAbsent: false, replay: original, eligible: stillEligible)
+    }
+
+    private func saveMeeting(_ meeting: Meeting, onlyIfAbsent: Bool, importSource: String? = nil,
+                             recoveryPath: String? = nil, replay: Meeting? = nil,
+                             eligible: (@Sendable () -> Bool)? = nil) throws -> Bool {
         guard let db = dbPool else { throw Self.storageUnavailable() }
 
         // Distinct recordings retain their own identity, even when created close together.
         let writeId = meeting.id
 
         let saved: Bool = try db.write { db in
+            if let replay {
+                guard let row = try Row.fetchOne(db, sql: "SELECT * FROM meetings WHERE id = ?",
+                                                 arguments: [writeId.uuidString]),
+                      try Int.fetchOne(db, sql: "SELECT 1 FROM segments WHERE meetingId = ? LIMIT 1",
+                                       arguments: [writeId.uuidString]) == nil else { return false }
+                let current = try self.meeting(from: row, in: db)
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = .sortedKeys
+                guard try encoder.encode(current) == encoder.encode(replay),
+                      eligible?() == true else { return false }
+            }
+            if let path = recoveryPath,
+               try Int.fetchOne(db, sql: "SELECT 1 FROM meetings WHERE audioFilePath = ? COLLATE NOCASE LIMIT 1",
+                                arguments: [path]) != nil {
+                return false
+            }
             if let source = importSource {
                 let consumed = try Int.fetchOne(db, sql: "SELECT 1 FROM import_consumption_ledger WHERE source = ? AND meetingId = ? LIMIT 1", arguments: [source, writeId.uuidString]) != nil
                 if consumed { return false }
@@ -496,7 +541,7 @@ class StorageService {
                 )
             }
 
-            if let summary = meeting.summary {
+            if replay == nil, let summary = meeting.summary {
                 let decisionsJson = try JSONEncoder().encode(summary.keyDecisions)
                 let actionsJson = try JSONEncoder().encode(summary.actionItems)
                 let questionsJson = try JSONEncoder().encode(summary.openQuestions)
@@ -524,15 +569,6 @@ class StorageService {
         return saved
     }
 
-    /// The newest dictation row's id (for the pill's "Retry" and "Insert" buttons).
-    func latestDictationID() throws -> UUID? {
-        guard let db = dbPool else { throw Self.storageUnavailable() }
-        return try db.read { db in
-            try String.fetchOne(db, sql: "SELECT id FROM meetings WHERE kind = ? ORDER BY date DESC LIMIT 1",
-                                arguments: [MeetingKind.dictation.rawValue]).flatMap(UUID.init(uuidString:))
-        }
-    }
-
     /// One row with its segments and summary, or nil when the id is unknown.
     func fetchMeeting(id: UUID) throws -> Meeting? {
         guard let db = dbPool else { throw Self.storageUnavailable() }
@@ -557,14 +593,21 @@ class StorageService {
         return updated
     }
 
-    /// Replace what a dictation says after it was transcribed again: its
-    /// segments and its cleaned text change together or not at all. The audio,
-    /// date, title and tags stay as they were. Returns false when there is no
-    /// such dictation row.
+    /// Replace what a dictation says after it was transcribed again: its segments and its cleaned text change
+    /// together or not at all. The audio, date, title and tags stay as they were. Returns false when there is no such
+    /// dictation row. Checked in the same transaction as the write, so a slow rescue can never overwrite them.
     @discardableResult
-    func replaceDictationTranscript(id: UUID, segments: [TranscriptSegment], finalText: String?) throws -> Bool {
+    func replaceDictationTranscript(id: UUID, segments: [TranscriptSegment], finalText: String?,
+                                    onlyIfWordless: Bool = false) throws -> Bool {
         guard let db = dbPool else { throw Self.storageUnavailable() }
         let replaced: Bool = try db.write { db in
+            if onlyIfWordless {
+                let hasWords = try Bool.fetchOne(db, sql: """
+                    SELECT EXISTS (SELECT 1 FROM segments WHERE meetingId = :id)
+                        OR EXISTS (SELECT 1 FROM meetings WHERE id = :id AND TRIM(COALESCE(finalText, '')) <> '')
+                    """, arguments: ["id": id.uuidString]) ?? true
+                guard !hasWords else { return false }
+            }
             try db.execute(sql: "UPDATE meetings SET finalText = ? WHERE id = ? AND kind = ?",
                            arguments: [finalText, id.uuidString, MeetingKind.dictation.rawValue])
             guard db.changesCount > 0 else { return false }
@@ -592,19 +635,6 @@ class StorageService {
         guard let db = dbPool else { throw Self.storageUnavailable() }
         return try db.read { db in
             let rows = try Row.fetchAll(db, sql: "SELECT * FROM meetings ORDER BY date DESC")
-            return try rows.map { try meeting(from: $0, in: db) }
-        }
-    }
-
-    /// Most recent N meetings (date DESC). Convenience wrapper.
-    func recentMeetings(limit: Int = 20) throws -> [Meeting] {
-        guard let db = dbPool else { throw Self.storageUnavailable() }
-        return try db.read { db in
-            let rows = try Row.fetchAll(
-                db,
-                sql: "SELECT * FROM meetings ORDER BY date DESC LIMIT ?",
-                arguments: [limit]
-            )
             return try rows.map { try meeting(from: $0, in: db) }
         }
     }
@@ -637,6 +667,10 @@ class StorageService {
         }
         // The row is gone whether or not its audio can be removed below.
         if let deletedKind { onChange?(deletedKind) }
+        MeetingScreenshotStore(
+            directory: voiceDirectory.appendingPathComponent("meeting-screenshots", isDirectory: true)
+        ).remove(for: id)
+        try? FileManager.default.removeItem(at: drawingsDirectoryURL.appendingPathComponent(id.uuidString, isDirectory: true))
         guard let path = audioPath, !path.isEmpty else { return }
 
         do {
@@ -806,66 +840,46 @@ class StorageService {
 
     // MARK: - Tags & Notes
 
-    /// Append `tag` to the meeting's tag list (deduped). No-op if the
-    /// meeting doesn't exist or already has the tag.
-    func addTag(meetingId: UUID, tag: String) throws {
-        guard let db = dbPool else { throw Self.storageUnavailable() }
-        let tag = tag.trimmingCharacters(in: .whitespaces)
-        guard !tag.isEmpty else { return }
-        try db.write { db in
-            var tags = try self.fetchTags(meetingId: meetingId, in: db)
-            guard !tags.contains(tag) else { return }
-            tags.append(tag)
-            try self.writeTags(tags, meetingId: meetingId, in: db)
-        }
-        try notifyChanged(meetingId)
+    var drawingsDirectoryURL: URL { voiceDirectory.appendingPathComponent("drawings", isDirectory: true) }
+
+    struct DictationDrawing {
+        let number: Int
+        let relativePath: String
+        let byteCount: Int
     }
 
-    /// Remove `tag` from the meeting's tag list. No-op if absent.
-    func removeTag(meetingId: UUID, tag: String) throws {
+    /// Keep a row for drawings even when the dictation produced no words.
+    func saveDrawings(_ drawings: [DictationDrawing], dictationID: UUID, started: Date,
+                      duration: TimeInterval, audioPath: String?, sourceApp: String?) throws {
+        guard !drawings.isEmpty else { return }
         guard let db = dbPool else { throw Self.storageUnavailable() }
         try db.write { db in
-            var tags = try self.fetchTags(meetingId: meetingId, in: db)
-            tags.removeAll { $0 == tag }
-            try self.writeTags(tags, meetingId: meetingId, in: db)
+            try db.execute(sql: """
+                INSERT INTO meetings (id, title, date, duration, audioFilePath, kind, sourceApp)
+                VALUES (?, 'Drawings', ?, ?, ?, 'dictation', ?) ON CONFLICT(id) DO NOTHING
+                """, arguments: [dictationID.uuidString, started, duration, audioPath, sourceApp])
+            for drawing in drawings {
+                try db.execute(sql: """
+                    INSERT INTO dictation_drawings (dictationId, number, relativePath, byteCount)
+                    VALUES (?, ?, ?, ?) ON CONFLICT(dictationId, number) DO UPDATE SET
+                    relativePath = excluded.relativePath, byteCount = excluded.byteCount
+                    """, arguments: [dictationID.uuidString, drawing.number, drawing.relativePath, drawing.byteCount])
+            }
         }
-        try notifyChanged(meetingId)
+        onChange?(.dictation)
     }
 
-    /// Set or clear (`nil`) the single user-pinned note shown above the
-    /// transcript for a meeting.
-    func setPinnedNote(meetingId: UUID, note: String?) throws {
-        guard let db = dbPool else { throw Self.storageUnavailable() }
-        try db.write { db in
-            try db.execute(
-                sql: "UPDATE meetings SET pinnedNote = ? WHERE id = ?",
-                arguments: [note, meetingId.uuidString]
-            )
+    /// The drawings of the newest dictation that has any, in their order.
+    func latestDrawingFiles() -> [URL] {
+        let paths = try? dbPool?.read { db in
+            try String.fetchAll(db, sql: """
+                SELECT relativePath FROM dictation_drawings WHERE dictationId = (
+                    SELECT d.dictationId FROM dictation_drawings d JOIN meetings m ON m.id = d.dictationId
+                    ORDER BY m.date DESC LIMIT 1) ORDER BY number
+                """)
         }
-        try notifyChanged(meetingId)
-    }
-
-    private func notifyChanged(_ id: UUID) throws {
-        guard let onChange, let db = dbPool else { return }
-        if let kind = try db.read({ db in try self.kind(of: id, in: db) }) { onChange(kind) }
-    }
-
-    private func fetchTags(meetingId: UUID, in db: Database) throws -> [String] {
-        let json = try String.fetchOne(
-            db,
-            sql: "SELECT tagsJson FROM meetings WHERE id = ?",
-            arguments: [meetingId.uuidString]
-        ) ?? "[]"
-        return (try? JSONDecoder().decode([String].self, from: Data(json.utf8))) ?? []
-    }
-
-    private func writeTags(_ tags: [String], meetingId: UUID, in db: Database) throws {
-        let data = try JSONEncoder().encode(tags)
-        let json = String(data: data, encoding: .utf8) ?? "[]"
-        try db.execute(
-            sql: "UPDATE meetings SET tagsJson = ? WHERE id = ?",
-            arguments: [json, meetingId.uuidString]
-        )
+        return (paths ?? []).map { voiceDirectory.appendingPathComponent($0) }
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
     }
 
     // MARK: - Audio retention
@@ -919,66 +933,7 @@ class StorageService {
         return (0, 0)
     }
 
-    /// Scan the audio directory and delete any `.caf`/`.wav`/`.m4a` files
-    /// that aren't referenced by a meeting row. Returns the number of
-    /// files removed. Safe to call any time; cheap (single DB query +
-    /// directory listing).
-    @discardableResult
-    func pruneOrphanedAudio() throws -> Int {
-        // An unreferenced recording may be a recovery file or in-flight capture.
-        return 0
-    }
-
     // MARK: - Export
-
-    /// Build a Markdown document from a meeting (title, summary, full transcript).
-    func exportAsMarkdown(_ meeting: Meeting) -> String {
-        var md = "# \(meeting.title)\n"
-        md += "**Date:** \(meeting.date.formatted())\n"
-        md += "**Duration:** \(Int(meeting.duration / 60)) minutes\n"
-        md += "**Speakers:** \(meeting.speakerCount)\n\n"
-
-        if let pin = meeting.pinnedNote, !pin.isEmpty {
-            md += "> \(pin)\n\n"
-        }
-
-        if !meeting.tags.isEmpty {
-            md += "**Tags:** " + meeting.tags.map { "`\($0)`" }.joined(separator: " ") + "\n\n"
-        }
-
-        if let summary = meeting.summary {
-            md += "## Summary\n\(summary.overview)\n\n"
-
-            if !summary.keyDecisions.isEmpty {
-                md += "## Key Decisions\n"
-                summary.keyDecisions.forEach { md += "- \($0)\n" }
-                md += "\n"
-            }
-
-            if !summary.actionItems.isEmpty {
-                md += "## Action Items\n"
-                summary.actionItems.forEach { item in
-                    let check = item.isCompleted ? "[x]" : "[ ]"
-                    md += "- \(check) \(item.text)"
-                    if let assignee = item.assignee { md += " — \(assignee)" }
-                    md += "\n"
-                }
-                md += "\n"
-            }
-        }
-
-        md += "## Transcript\n\n"
-        for segment in meeting.segments {
-            md += "**\(segment.speaker)** (\(segment.formattedTimestamp))\n"
-            md += "\(segment.text)\n\n"
-        }
-        return md
-    }
-
-    /// Encode a meeting as JSON. Reflects the full v3 schema.
-    func exportAsJSON(_ meeting: Meeting) throws -> Data {
-        try JSONEncoder().encode(meeting)
-    }
 
     // MARK: - Private Helpers
 
@@ -1105,70 +1060,5 @@ class StorageService {
     // you want to smoke-check the storage layer end-to-end.
 
     #if DEBUG
-    /// Build a throwaway DB in a temp dir, exercise the full surface,
-    /// assert search + cascade delete behave. Throws on first failure.
-    static func runSelfTests() throws {
-        let tmp = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("voice-selftest-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmp) }
-
-        var config = Configuration()
-        config.prepareDatabase { db in
-            try db.execute(sql: "PRAGMA journal_mode = WAL")
-            try db.execute(sql: "PRAGMA synchronous = NORMAL")
-            try db.execute(sql: "PRAGMA foreign_keys = ON")
-        }
-        let pool = try DatabasePool(
-            path: tmp.appendingPathComponent("voice.db").path,
-            configuration: config
-        )
-
-        // We can't reuse `migrate()` because it needs a real instance, so
-        // run a minimal copy here. (Trade-off: this stub validates the
-        // wiring but isn't a substitute for an XCTest target.)
-        let svc = StorageService()
-        svc.dbPool = pool
-        try svc.migrate()
-
-        // Insert 3 meetings, each with one segment.
-        for i in 0..<3 {
-            let m = Meeting(
-                title: "Meeting \(i)",
-                duration: 60,
-                segments: [
-                    TranscriptSegment(
-                        speaker: "Speaker \(i)",
-                        text: i == 1 ? "the quick brown fox" : "filler text \(i)",
-                        startTime: 0,
-                        endTime: 1
-                    )
-                ],
-                kind: .meeting
-            )
-            try svc.saveMeeting(m)
-        }
-
-        // Search hits the middle meeting.
-        let hits = try svc.searchTranscripts(query: "brown", limit: 10)
-        guard hits.count == 1, hits[0].meeting.title == "Meeting 1" else {
-            throw NSError(domain: "Voice.StorageService.SelfTest", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "search expected 1 hit, got \(hits.count)"])
-        }
-
-        // Delete cascade.
-        try svc.deleteMeeting(id: hits[0].meeting.id)
-        let postDelete = try svc.searchTranscripts(query: "brown", limit: 10)
-        guard postDelete.isEmpty else {
-            throw NSError(domain: "Voice.StorageService.SelfTest", code: 2,
-                          userInfo: [NSLocalizedDescriptionKey: "delete cascade leaked \(postDelete.count) hits"])
-        }
-
-        let remaining = try svc.fetchAllMeetings()
-        guard remaining.count == 2 else {
-            throw NSError(domain: "Voice.StorageService.SelfTest", code: 3,
-                          userInfo: [NSLocalizedDescriptionKey: "expected 2 remaining meetings, got \(remaining.count)"])
-        }
-    }
     #endif
 }

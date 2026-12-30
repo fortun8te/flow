@@ -40,6 +40,9 @@ final class SoundCuePlaybackQueue<Cue> {
     private let duration: (Cue) -> TimeInterval
     private let scheduleTimeout: (TimeInterval, @escaping () -> Void) -> Void
     private let failed: (Error) -> Void
+    private let restAfter: TimeInterval
+    private let rest: () -> Void
+    private var restToken: UInt64 = 0
     private var pending: [Cue] = []
     private var activeToken: UInt64?
     private var nextToken: UInt64 = 0
@@ -48,9 +51,24 @@ final class SoundCuePlaybackQueue<Cue> {
          play: @escaping (Cue, @escaping () -> Void) -> Void, rebuild: @escaping () -> Void,
          duration: @escaping (Cue) -> TimeInterval,
          scheduleTimeout: @escaping (TimeInterval, @escaping () -> Void) -> Void,
-         failed: @escaping (Error) -> Void = { _ in }) {
+         failed: @escaping (Error) -> Void = { _ in },
+         restAfter: TimeInterval = 90, rest: @escaping () -> Void = {}) {
         self.isRunning = isRunning; self.start = start; self.play = play; self.rebuild = rebuild
         self.duration = duration; self.scheduleTimeout = scheduleTimeout; self.failed = failed
+        self.restAfter = restAfter; self.rest = rest
+    }
+
+    /// Lets the output go after a while without a cue. An open output that plays nothing still
+    /// keeps the Mac's sound system and Siri's listener working all day. The next cue starts it again.
+    func restWhenQuiet() {
+        guard activeToken == nil, pending.isEmpty else { return }
+        restToken &+= 1
+        let token = restToken
+        scheduleTimeout(restAfter) { [weak self] in
+            guard let self, self.restToken == token, self.activeToken == nil, self.pending.isEmpty,
+                  self.isRunning() else { return }
+            self.rest()
+        }
     }
 
     func enqueue(_ cue: Cue) {
@@ -72,7 +90,9 @@ final class SoundCuePlaybackQueue<Cue> {
     }
 
     private func playNext() {
-        guard activeToken == nil, !pending.isEmpty else { return }
+        guard activeToken == nil else { return }
+        guard !pending.isEmpty else { restWhenQuiet(); return }
+        restToken &+= 1
         do {
             if !isRunning() { try start() }
         } catch {
@@ -163,10 +183,26 @@ enum SoundEffects {
             let now = CFAbsoluteTimeGetCurrent()
             recentPlayLatenciesMs.append((now - requestedAt) * 1000)
             if recentPlayLatenciesMs.count > 50 { recentPlayLatenciesMs.removeFirst() }
+            // Skip the cue instead.
+            guard engine.isRunning, playerAttached,
+                  buffer.format.sampleRate == sampleRate,
+                  buffer.format.channelCount == 2 else {
+                soundQueue.async { completion() }
+                return
+            }
             player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { _ in
                 soundQueue.async { completion() }
             }
-            player.play()
+            do {
+                if #available(macOS 27, *) {
+                    try player.playAudio()
+                } else {
+                    player.play()
+                }
+            } catch {
+                Telemetry.log("sound.play_failed", properties: ["code": (error as NSError).code])
+                soundQueue.async { completion() }
+            }
         },
         rebuild: {
             if let observer = configurationObserver {
@@ -182,7 +218,9 @@ enum SoundEffects {
         },
         duration: { Double($0.frameLength) / $0.format.sampleRate },
         scheduleTimeout: { seconds, action in soundQueue.asyncAfter(deadline: .now() + seconds, execute: action) },
-        failed: { error in Telemetry.log("sound.output_failed", properties: ["code": (error as NSError).code]) }
+        failed: { error in Telemetry.log("sound.output_failed", properties: ["code": (error as NSError).code]) },
+        // Pause, never stop: after stop() the player loses the next cue.
+        rest: { engine.pause() }
     )
 
     /// Optional local default-theme reference assets, imported from the installed
@@ -357,12 +395,6 @@ enum SoundEffects {
 
     private enum NoiseColor { case high, mid, low }
 
-    /// Single-pole noise shaping state per call.
-    private final class NoiseState {
-        var lp: Double = 0  // low-pass state
-        var hp: Double = 0  // high-pass state
-    }
-
     /// Filtered noise burst with fast exponential decay.
     /// Used as the percussive transient ("tssst") at the head of each sound.
     /// NOTE: Returns shaped noise per-call sample; deterministic decay envelope.
@@ -535,6 +567,7 @@ enum SoundEffects {
             prewarming = false
             for name in ["error", "alert", "success"] { _ = noticeCue(name) }
             try? startEngine()
+            playback.restWhenQuiet()
         }
     }
 }

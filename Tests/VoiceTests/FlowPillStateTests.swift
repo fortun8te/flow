@@ -52,7 +52,7 @@ final class FlowPillStateTests: XCTestCase {
         _ = machine.send(.pointerEntered)
         _ = machine.send(.collapseElapsed(1))
         XCTAssertEqual(machine.send(.clicked), [.startHandsFree])
-        XCTAssertEqual(FlowPillPresentation.forState(.handsFree, side: true).height, 102.5)
+        XCTAssertEqual(FlowPillPresentation.forState(.handsFree, side: true).height, PillToken.workWidth.now)
         XCTAssertEqual(FlowPillPresentation.forState(.meeting(.active)).waveformBars, 5)
         XCTAssertEqual(FlowPillPresentation.forState(.pushToTalk).waveformBars, 10)
     }

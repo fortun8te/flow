@@ -106,11 +106,8 @@ final class VideoTranscriptionCoordinator {
 
     // MARK: - Redo flows
 
-    /// Re-run ONLY summarization on a video's EXISTING stored transcript — no
-    /// re-download, no re-transcribe. Cheap path for "the summary was bad, try
-    /// again." Updates the stored row in place (by id) through
-    /// `.summarizing → .done`, or `.failed` on error. If the transcript is empty
-    /// there is nothing to summarize, so we fall back to a full `reprocess`.
+    /// Re-run ONLY summarization on a video's EXISTING stored transcript — no re-download, no re-transcribe. If the
+    /// transcript is empty there is nothing to summarize, so we fall back to a full `reprocess`.
     func redoSummary(_ video: TranscribedVideo) async {
         let transcript = video.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !transcript.isEmpty else {

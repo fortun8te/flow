@@ -29,9 +29,15 @@ import AppKit
 @MainActor
 final class MeetingExporter {
 
+    private let screenshotStore: MeetingScreenshotStore
+
+    init(screenshotStore: MeetingScreenshotStore = MeetingScreenshotStore()) {
+        self.screenshotStore = screenshotStore
+    }
+
     // MARK: - Public API
 
-    /// Build the markdown body for `meeting`. Pure function — no I/O.
+    /// Build the markdown body for `meeting`, including locally saved screenshots.
     func renderMarkdown(_ meeting: Meeting) -> String {
         var out = ""
 
@@ -144,6 +150,9 @@ final class MeetingExporter {
             out += "\n"
         }
 
+        // ---- Screenshots captured during the meeting ----
+        out += screenshotStore.markdownSection(for: meeting.id)
+
         // ---- Transcript ----
         out += "## Transcript\n\n"
         let segs = meeting.segments
@@ -170,7 +179,7 @@ final class MeetingExporter {
     func exportToFile(_ meeting: Meeting, storage: StorageService) async -> URL? {
         let panel = NSSavePanel()
         panel.title = "Export Meeting"
-        panel.message = "Save the meeting transcript as Markdown."
+        panel.message = "Save the meeting notes and screenshots as Markdown."
         panel.allowedContentTypes = [.init(filenameExtension: "md") ?? .plainText]
         panel.canCreateDirectories = true
         panel.nameFieldStringValue = Self.sanitizedFilename(meeting.title) + ".md"
@@ -354,9 +363,7 @@ final class MeetingExporter {
         return "\(s) sec"
     }
 
-    /// "Monday, May 26, 2026 · 2:34 PM" — locale-aware human date for the
-    /// header block. Uses the user's current locale for weekday/month names
-    /// and AM/PM, but always uses a middle dot separator.
+    /// Uses the user's current locale for weekday/month names and AM/PM, but always uses a middle dot separator.
     static func formatHumanDate(_ date: Date) -> String {
         let day = humanDateFormatter.string(from: date)
         let time = humanTimeFormatter.string(from: date)

@@ -2,10 +2,8 @@
 //
 // Summary-first output for transcribed video/YouTube content.
 //
-// Product insight: every other tool dumps a transcript wall. The useful thing
-// is a tight TLDR + the thesis ("what is this video actually trying to say")
-// + concrete action items, with the full transcript secondary. This service
-// turns a raw transcript into that structured VideoSummary.
+// Product insight: every other tool dumps a transcript wall. This service turns a raw transcript into that structured
+// VideoSummary.
 //
 // It talks to the same NVIDIA NIM endpoint the app already uses for polish
 // (mistralai/mistral-small-4-119b-2603, OpenAI-compatible /v1/chat/completions). It MIRRORS the
@@ -31,9 +29,8 @@ import Foundation
 // deterministically in code. This extension lives here and is reused by
 // VideoChatService.swift (same module). Regular hyphens "-" are untouched.
 extension String {
-    /// Replace em-dashes (—) and en-dashes (–), with or without surrounding
-    /// spaces, with ", ", then tidy up the resulting spacing/punctuation.
-    /// Example: "mind—emotions, identity—and energy" -> "mind, emotions, identity, and energy".
+    /// Replace em-dashes (—) and en-dashes (–), with or without surrounding spaces, with ", ", then tidy up the
+    /// resulting spacing/punctuation.
     func strippingDashes() -> String {
         var s = self
         // Collapse a dash plus any surrounding spaces into a single ", ".

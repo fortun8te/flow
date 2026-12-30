@@ -3,16 +3,6 @@
 //   Flow --cleanup-prepare CONFIG.json   saved audio → exact S1 inputs (prepared.jsonl)
 //   Flow --cleanup-run     CONFIG.json   stored S1 inputs → Flow's final text (stock.jsonl)
 //
-// Spec and runbook: docs/WISPR-LIKE-CLEANUP-PLAN.md ("Spec for the Swift side",
-// B and C). Both modes run Flow's own production code, not a port:
-//   capture DSP      CaptureDSP (the struct AudioCaptureService runs per tap buffer)
-//   .caf + sizes     same settings and lead/trail padding as startWritingToFile /
-//                    stopWritingToFile; the 20,000 / 36,000-byte rules of stopRecording
-//   ASR              TranscriptionService.transcribeFile (own 14.5 s chunker), selected model
-//   presence gate    SpeechPresenceGate (media playing = false)
-//   text prep        DictationTextPreparation.prepare (TextFormatter, stop word, press enter)
-//   cleanup          Qwen3Polisher.polish with the live finish task's parameters, observed
-//                    through ShadowCleanupObserver, then DictationTextPreparation.finalize
 //
 // No UI, pill, sounds, paste, clipboard, history rows or event log. Cloud cleanup is
 // forced off and privacy mode on for the process (volatile argument domain). Runs
@@ -628,6 +618,7 @@ enum CleanupReplayHarness {
         finalText = T2CleanupOptions.finalizedTranscript(candidate: finalText, preparedASR: formatted,
             level: level, recognizedT2: usesModelTranscript)
             ?? DictationTextPreparation.finalize(polished: finalText, formatted: formatted)
+        let cleaned = finalText
         finalText = DictationFinalPass.apply(finalText)
         if polishEnabled && level != "none" {
             finalText = DictationReferee.dictationPass(finalText, isCode: parameters.polishContext == .code)
@@ -650,9 +641,8 @@ enum CleanupReplayHarness {
         if polishEnabled && level != "none" && parameters.polishContext != .code {
             finalText = DictationTextPreparation.repairT3Terms(finalText, targetBundleID: bundleID)
         }
-        if !DictationTextPreparation.preservesT3ProjectNames(finalText, original: formatted, targetBundleID: bundleID) {
-            finalText = formatted
-        }
+        finalText = DictationTextPreparation.lastCheck(finalText, cleaned: cleaned, reference: formatted, rules: formatted,
+                                                       bySection: route == "sections", targetBundleID: bundleID).text
         return (outcome(finalText), log.results)
     }
 

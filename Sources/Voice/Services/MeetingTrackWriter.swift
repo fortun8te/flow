@@ -1,18 +1,17 @@
 import AVFoundation
 import Foundation
 
-/// Keeps the two sides of a meeting apart: the user's microphone on the left, the call's sound on the right, aligned on the
-/// same clock as the mixed recording. Written as `Audio/tracks-<stamp>-<id>.wav` beside `meeting-<stamp>-<id>.wav`,
-/// 16 kHz 16-bit stereo (~230 MB an hour). The notes worker uses it to label "You" and "Others" reliably.
+/// Written as `Audio/tracks-<stamp>-<id>.wav` beside `meeting-<stamp>-<id>.wav`, 16 kHz 16-bit stereo (~230 MB an
+/// hour). The notes worker uses it to label "You" and "Others" reliably.
 ///
 /// Best effort by design: any failure here stops this file only and never touches the mixed recording.
-/// The name does not start with "meeting-", so orphan recovery never imports it as a second meeting. 30 Nov 2026.
 final class MeetingTrackWriter {
     private let queue = DispatchQueue(label: "voice.meeting.trackwrite", qos: .utility)
     private let lock = NSLock()
     private let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 2, interleaved: false)!
     private var file: AVAudioFile?
     private var pendingBlocks = 0
+    private var expectedFrames: Int64 = 0
     private let blockLimit = 256
     private(set) var url: URL?
 
@@ -36,7 +35,7 @@ final class MeetingTrackWriter {
         ]
         do {
             let f = try AVAudioFile(forWriting: target, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
-            lock.lock(); file = f; url = target; pendingBlocks = 0; lock.unlock()
+            lock.lock(); file = f; url = target; pendingBlocks = 0; expectedFrames = 0; lock.unlock()
             print("[AUDIO-PERSIST] meeting tracks writer opened → \(target.lastPathComponent)")
         } catch {
             print("[AUDIO-PERSIST] tracks writer failed to open (mixed recording unaffected): \(error.localizedDescription)")
@@ -46,9 +45,13 @@ final class MeetingTrackWriter {
 
     /// `mic` and `system` are the aligned, unprocessed timeline frames (same length from the mixer).
     func append(mic: [Float], system: [Float]) {
-        let count = min(mic.count, system.count)
-        guard count > 0 else { return }
+        let count = mic.count
         lock.lock()
+        guard url != nil else { lock.unlock(); return }
+        // Never shorten one side and shift every subsequent speaker timestamp.
+        guard count == system.count else { file = nil; lock.unlock(); return }
+        guard count > 0 else { lock.unlock(); return }
+        expectedFrames += Int64(count)
         guard file != nil, pendingBlocks < blockLimit else {
             if file != nil {
                 print("[AUDIO-PERSIST] tracks writer is behind; closing it (mixed recording unaffected)")
@@ -57,14 +60,18 @@ final class MeetingTrackWriter {
             lock.unlock()
             return
         }
+        // Publish the queued write before close can start draining.
         pendingBlocks += 1
-        lock.unlock()
+        defer { lock.unlock() }
         let format = self.format
         queue.async { [weak self] in
             guard let self else { return }
             defer { self.lock.lock(); self.pendingBlocks -= 1; self.lock.unlock() }
             guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)),
-                  let channels = buffer.floatChannelData else { return }
+                  let channels = buffer.floatChannelData else {
+                self.lock.lock(); self.file = nil; self.lock.unlock()
+                return
+            }
             buffer.frameLength = AVAudioFrameCount(count)
             mic.withUnsafeBufferPointer { src in
                 for i in 0..<count { channels[0][i] = max(-1, min(1, src[i])) }
@@ -80,15 +87,23 @@ final class MeetingTrackWriter {
         }
     }
 
-    /// Flush and close. Returns the file when it holds audio.
+    /// Flush and close. A partial recording must never be offered as complete.
     @discardableResult
     func close() -> URL? {
+        lock.lock()
+        let candidate = url
+        let expected = expectedFrames
+        url = nil
+        lock.unlock()
         queue.sync { }
         lock.lock()
-        let target = url
+        let target = file == nil ? nil : candidate
         file = nil
         lock.unlock()
-        guard let target, let size = (try? target.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > 4096 else { return nil }
+        guard let target, expected > 0,
+              let saved = try? AVAudioFile(forReading: target),
+              saved.processingFormat.channelCount == 2, saved.processingFormat.sampleRate == 16_000,
+              saved.length == expected else { return nil }
         return target
     }
 }

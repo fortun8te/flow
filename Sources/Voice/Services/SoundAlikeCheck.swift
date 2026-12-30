@@ -1,17 +1,12 @@
 import Foundation
 
-/// Sound-alike words in dictation, read in context (22 Nov 2026): whether/weather, their/there/they're,
-/// your/you're, its/it's, to/too, then/than, affect/effect, lose/loose. The recogniser hears the sound and
-/// picks a spelling; tinynext scores the sentence with each spelling and the word changes only when another
-/// spelling reads clearly better (`margin`, in nats). It runs after tinyfix (RealWordFixer), on what tinyfix
-/// left.
+/// The recogniser hears the sound and picks a spelling; tinynext scores the sentence with each spelling and the word
+/// changes only when another spelling reads clearly better (`margin`, in nats). It runs after tinyfix
+/// (RealWordFixer), on what tinyfix left.
 ///
 /// Never touched: "two" (a number is never made or removed), names and capitalised words mid-sentence,
 /// ALL CAPS, links, code, the user's dictionary, and sentences that are not clearly English. "to" is only
 /// judged where "too" is plausible at all: before a clause ends or before much/many/late/... .
-///
-/// Learning: when Jordan fixes one of these himself (AutoDictionary, kind `.soundAlike`) and the same fix
-/// went live, that one direction needs only `learnedMargin`.
 enum SoundAlikeCheck {
     struct Config: Equatable, Sendable {
         var margin: Float = 5.5

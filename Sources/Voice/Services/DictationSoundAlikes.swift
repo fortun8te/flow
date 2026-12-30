@@ -1,22 +1,69 @@
 import Foundation
 
-/// Words the recognizer commonly hears wrong in dictation, fixed from the words around them.
-/// Dictation only: Opt+1 keeps what was typed.
-///
-/// - "property" for "properly": fixed when a verb or "-ing" word follows ("all property working");
-///   a real property ("the property", "her property tax") keeps its word.
-/// - "Loki" for "lowkey": fixed from the words around it; the show or the logging tool keeps a
-///   real "Loki".
-/// - "quality laws" for "quality loss": air/water/food quality laws stay laws.
 enum DictationSoundAlikes {
     static func apply(_ text: String) -> String {
         guard !text.isEmpty else { return text }
-        var out = text
+        var out = PauseMarks.tidy(HeardNames.apply(applyModelNames(text)))
         // Cheap substring prefilter, then the guarded regex pass per rule.
         if out.range(of: "propert", options: .caseInsensitive) != nil { out = applyProperly(out) }
         if out.range(of: "oki", options: .caseInsensitive) != nil { out = applyLowkey(out) }
+        if out.range(of: "low", options: .caseInsensitive) != nil { out = joinLowkey(out) }
         if out.range(of: "uality", options: .caseInsensitive) != nil { out = applyQualityLoss(out) }
+        if out.range(of: "zefer", options: .caseInsensitive) != nil { out = applyZephyr(out) }
+        if out.range(of: "oop", options: .caseInsensitive) != nil { out = applyWhoop(out) }
+        if out.range(of: "uenchmarc", options: .caseInsensitive) != nil { out = applyQuenchmark(out) }
         return out
+    }
+
+    // Product aliases need local evidence, never just a tech word elsewhere in a long dictation.
+    private static let modelNames = try! NSRegularExpression(pattern:
+        #"(?i)(?<![\w./@-])(nan[ \t]+beige|nanbage|qwen[ \t]+435b|mini[ \t]+c[ \t]*p[ \t]*m(?:[ \t]*5)?|mini[ \t]*cam|open[ \t]+code)(?![\w/@-]|\.\w)"#)
+    private static let modelCue = try! NSRegularExpression(pattern:
+        #"(?i)\b(?:qwen|inkling|inference|llm|language models?|nan[ \t]*beige|mini[ \t]*cpm|mlx|llama|quant|hill[ \t]+climb|fine[ -]?tune)\b"#)
+    private static let toolCue = try! NSRegularExpression(pattern:
+        #"(?i)\b(?:qwen|inkling|harness|codex|claude code|t3|free tier|muse|provider)\b"#)
+
+    private static func applyModelNames(_ text: String) -> String {
+        let ns = text as NSString
+        let matches = modelNames.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return text }
+        let protected = DictationFinalPass.protectedRanges(ns)
+        let out = NSMutableString(string: text)
+        for m in matches.reversed() where !protected.contains(where: { NSIntersectionRange($0, m.range).length > 0 }) {
+            let alias = ns.substring(with: m.range).lowercased().filter { !$0.isWhitespace }
+            let start = max(0, m.range.location - 70)
+            let end = min(ns.length, NSMaxRange(m.range) + 70)
+            let boundary = CharacterSet(charactersIn: ".?!;\r\n")
+            let left = ns.substring(with: NSRange(location: start, length: m.range.location - start))
+                .components(separatedBy: boundary).last ?? ""
+            let right = ns.substring(with: NSRange(location: NSMaxRange(m.range), length: end - NSMaxRange(m.range)))
+                .components(separatedBy: boundary).first ?? ""
+            let nearby = left + " " + right
+            let range = NSRange(nearby.startIndex..., in: nearby)
+            let name: String
+            switch alias {
+            case "qwen435b":
+                name = "Qwen 4 35B"
+            case "nanbage":
+                guard nearby.range(of: #"(?i)\b(pc|mac|model|mlx|llm)\b"#, options: .regularExpression) != nil else { continue }
+                name = "Nanbeige"
+            case "nanbeige", "minicam":
+                guard modelCue.firstMatch(in: nearby, range: range) != nil else { continue }
+                if alias == "minicam", nearby.range(of: #"(?i)\b(camera|webcam|video|footage|record|lens|photo|security|filmen|foto|opnemen|beveiliging)\b"#, options: .regularExpression) != nil { continue }
+                name = alias == "nanbeige" ? "Nanbeige" : "MiniCPM"
+            case "opencode":
+                guard right.range(of: #"(?i)^\s+(?:in|with|from|on|for|using|files?|editor|voor|met|van|uit|op|bestanden)\b"#, options: .regularExpression) == nil,
+                      toolCue.firstMatch(in: nearby, range: range) != nil ||
+                      left.range(of: #"(?i)\bvia\s+$"#, options: .regularExpression) != nil ||
+                      (ns.substring(with: m.range) == "Open Code" &&
+                          right.range(of: #"(?i)^\s+(?:thing|actually works)\b"#, options: .regularExpression) != nil) ||
+                      right.range(of: #"(?i)^\s+(?:free|harness|provider|plugin|agent)\b"#, options: .regularExpression) != nil else { continue }
+                name = "OpenCode"
+            default: name = alias == "minicpm5" ? "MiniCPM5" : "MiniCPM"
+            }
+            out.replaceCharacters(in: m.range, with: name)
+        }
+        return out as String
     }
 
     // MARK: - property → properly
@@ -56,72 +103,91 @@ enum DictationSoundAlikes {
         "management", "manager", "line", "market", "price", "prices", "law", "rights", "of", "in", "on", "for", "is"
     ]
 
+    // MARK: - low key → lowkey
+
+    private static let lowKey = try! NSRegularExpression(pattern:
+        #"(?i)(?<!\b(?:a|an|the|very|pretty|quite|fairly|more|so|it|this|that|things|something|stay|be|was|is)[ \t])\b(l)ow[- ]key\b(?=[ \t]+\w)"#)
+
+    private static func joinLowkey(_ text: String) -> String {
+        lowKey.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "$1owkey")
+    }
+
     // MARK: - loki → lowkey
 
-    /// The recognizer often hears the adverb "lowkey" as the name Loki. Fixed when the words around it read as the adverb: a lowkey-style word follows ("Loki fire",
-    /// "Loki hate it", "Loki be"), or a speaker word comes before and no name-style verb follows
-    /// ("I Loki can't", "it's Loki fine"). The show or the logging tool anywhere in the dictation
-    /// keeps every "Loki" ("the TVA", "Grafana Loki"), as do determiners, causatives and "Loki's".
-    /// Mid-sentence the replacement is lowercase "lowkey"; a sentence start keeps its capital.
+    /// The recognizer hears "lowkey" as the name Loki. Mid-sentence the replacement is lowercase "lowkey"; a sentence
+    /// start keeps its capital.
     private static func applyLowkey(_ text: String) -> String {
-        let lower = text.lowercased()
-        if lokiNameTopics.contains(where: { lower.contains($0) }) { return text }
+        // Whole words: "author" and "authority" are not Thor.
+        let said = Set(text.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init))
+        guard said.isDisjoint(with: lokiNameTopics) else { return text }
         let ns = text as NSString
         let out = NSMutableString(string: text)
         for m in lokiPattern.matches(in: text, range: NSRange(location: 0, length: ns.length)).reversed() {
-            guard m.range(at: 3).location == NSNotFound else { continue }          // "Loki's": the name
-            let before = m.range(at: 1).location == NSNotFound ? "" : ns.substring(with: m.range(at: 1)).lowercased()
-            let after = m.range(at: 4).location == NSNotFound ? "" : ns.substring(with: m.range(at: 4)).lowercased()
+            func word(_ group: Int) -> String {
+                m.range(at: group).location == NSNotFound ? "" : ns.substring(with: m.range(at: group)).lowercased()
+                    .replacingOccurrences(of: "’", with: "'")
+            }
+            let before = word(1), after = word(4), next = word(5)
             guard !lokiNameGuards.contains(before) else { continue }
-            let adverb = lokiLowkeyFollowers.contains(after)
-                || (lokiSpeakerBefore.contains(before) && !lokiNameFollowers.contains(after))
-            guard adverb else { continue }
+            let contracted = m.range(at: 3).location != NSNotFound
+            if contracted {
+                guard lokiIsFollowers.contains(after) else { continue }
+            } else if after.isEmpty {
+                let rest = ns.substring(from: NSMaxRange(m.range(at: 2)))
+                guard lokiSpeakerBefore.contains(before) || rest.hasPrefix(",") && before.isEmpty else { continue }
+            } else {
+                guard !lokiNameFollowers.contains(after) else { continue }
+                if ["is", "was"].contains(after), lokiNameComplements.contains(next) { continue }
+            }
             let prefix = ns.substring(to: m.range(at: 2).location).trimmingCharacters(in: .whitespacesAndNewlines)
             let atSentenceStart = prefix.isEmpty || prefix.hasSuffix(".") || prefix.hasSuffix("!") || prefix.hasSuffix("?")
-            out.replaceCharacters(in: m.range(at: 2), with: atSentenceStart ? "Lowkey" : "lowkey")
+            let whole = contracted ? NSUnionRange(m.range(at: 2), m.range(at: 3)) : m.range(at: 2)
+            out.replaceCharacters(in: whole, with: atSentenceStart ? "Lowkey" : "lowkey")
         }
         return out as String
     }
 
+    /// Never learned as names (AutoDictionary): "Loki" was one sighting on its way to being protected as somebody's
+    /// name.
+    static let misheardNames: Set<String> = ["loki"]
+
     private static let lokiPattern = try! NSRegularExpression(
-        pattern: #"(?:([\p{L}'’]+)[ \t]+)?\b([Ll]oki)\b(['’]s\b)?(?:[ \t]+([\p{L}'’]+))?"#)
-    /// Words that only follow the adverb "lowkey" in speech, never the name Loki.
-    private static let lokiLowkeyFollowers: Set<String> = [
-        "be", "want", "need", "wanna", "gonna", "gotta", "love", "hate", "like", "think", "feel", "miss",
-        "wish", "hope", "prefer", "regret", "enjoy", "agree", "can't", "can’t", "don't", "don’t", "didn't",
-        "didn’t", "fire", "cool", "good", "great", "nice", "funny", "crazy", "insane", "wild", "sick",
-        "scary", "scared", "sad", "tired", "hungry", "obsessed", "annoying", "annoyed", "mid", "bad",
-        "kinda", "sorta", "pretty", "so", "really", "just"
+        pattern: #"(?:([\p{L}'’]+)[ \t]+)?\b([Ll]oki)\b(['’]s\b)?(?:[ \t]+([\p{L}'’]+))?(?:[ \t]+([\p{L}'’]+))?"#)
+    private static let lokiIsFollowers: Set<String> = [
+        "already", "pretty", "so", "really", "not", "kinda", "kind", "sort", "sorta", "actually", "getting", "just",
+        "very", "too", "still", "like", "good", "bad", "cool", "great", "fire", "crazy", "insane", "annoying",
+        "better", "worse", "fine", "nice", "sick", "wild", "always", "been", "gonna", "going"
     ]
-    /// Speaker words before "Loki" that make it the adverb ("I Loki", "that's Loki").
     private static let lokiSpeakerBefore: Set<String> = [
-        "i", "i'm", "i’m", "im", "we", "you", "they", "it's", "it’s", "its", "that's", "that’s", "thats",
-        "is", "was", "so", "also", "just", "really", "kinda", "honestly", "ngl"
+        "i", "i'm", "im", "we", "you", "they", "it's", "its", "that's", "thats",
+        "is", "was", "are", "so", "also", "just", "really", "kinda", "honestly", "ngl", "but", "actually"
     ]
-    /// Verbs and links that follow the name ("Loki is", "Loki met", "Loki does").
+    /// What only a person (or the logging tool) does or is joined to.
     private static let lokiNameFollowers: Set<String> = [
-        "is", "was", "has", "had", "and", "or", "said", "says", "met", "meets", "told", "tells", "tried",
-        "tries", "wants", "needs", "went", "goes", "does", "did", "will", "would", "could", "should",
-        "can", "gets", "got", "makes", "made", "from", "of", "in", "at", "on", "with", "to", "the", "a",
-        "an", "who", "which", "realized", "escaped", "returns", "returned", "cloud", "logs", "query"
+        "and", "or", "said", "says", "met", "meets", "told", "tells", "tried", "tries", "went", "goes",
+        "from", "of", "who", "whose", "realized", "realised", "escaped", "returns", "returned", "fights", "fought",
+        "died", "dies", "killed", "kills", "asked", "asks", "logs", "query", "queries"
+    ]
+    private static let lokiNameComplements: Set<String> = [
+        "my", "his", "her", "our", "your", "the", "a", "an", "in", "from", "dead", "alive", "back", "called", "played"
     ]
     /// The show or the logging tool anywhere in the dictation: every Loki is the name.
-    private static let lokiNameTopics: [String] = [
-        "marvel", "mcu", "tva", "thor", "odin", "asgard", "sylvie", "mobius", "avengers", "hiddleston",
-        "laufeyson", "variant", "season", "episode", "grafana", "promtail", "god of mischief"
+    private static let lokiNameTopics: Set<String> = [
+        "marvel", "mcu", "tva", "thor", "thanos", "tesseract", "odin", "asgard", "sylvie", "mobius", "avengers",
+        "hiddleston", "laufeyson", "variant", "season", "episode", "grafana", "promtail", "mischief"
     ]
-    /// Preceding words that make "Loki" the name: determiners, possessives and causatives.
+    /// Preceding words that make "Loki" the name: determiners, possessives, causatives, and talk about the word.
     private static let lokiNameGuards: Set<String> = [
         "the", "a", "an", "his", "her", "my", "our", "your", "its", "this", "that", "these", "those",
         "make", "makes", "made", "making", "let", "lets", "letting", "get", "gets", "got", "getting",
         "help", "helps", "helped", "helping", "see", "sees", "saw", "seen", "watch", "watches", "watched",
-        "keep", "keeps", "kept", "keeping"
+        "keep", "keeps", "kept", "keeping", "did", "do", "word", "write", "wrote", "writes", "written", "type",
+        "typed", "hear", "heard", "hears", "spell", "spelled", "called", "named", "say", "says", "said", "as", "to"
     ]
 
     // MARK: - quality laws → quality loss
 
-    /// "without any quality laws" is nearly always "quality loss". Real laws keep their word:
-    /// "air quality laws", "water quality law". The first word keeps its case.
+    /// The first word keeps its case.
     private static func applyQualityLoss(_ text: String) -> String {
         let ns = text as NSString
         let out = NSMutableString(string: text)
@@ -138,4 +204,44 @@ enum DictationSoundAlikes {
     private static let qualityLawSubjects: Set<String> = [
         "air", "water", "food", "data", "environmental", "product", "drinking", "safety", "housing", "soil"
     ]
+
+    private static func applyZephyr(_ text: String) -> String {
+        let ns = text as NSString
+        let out = NSMutableString(string: text)
+        for m in zeferPattern.matches(in: text, range: NSRange(location: 0, length: ns.length)).reversed() {
+            let after = m.range(at: 2).location == NSNotFound ? "" : ns.substring(with: m.range(at: 2)).lowercased()
+            guard !zeferOtherWords.contains(after) else { continue }
+            let word = ns.substring(with: m.range(at: 1))
+            out.replaceCharacters(in: m.range(at: 1), with: word.first?.isUppercase == true ? "Zephyr" : "zephyr")
+        }
+        return out as String
+    }
+    private static let zeferPattern = try! NSRegularExpression(pattern: #"\b([Zz]efer)\b(?:[ \t]+([\p{L}]+))?"#)
+    private static let zeferOtherWords: Set<String> = [
+        "metabolic", "metabolism", "rate", "insulin", "cell", "cells", "ganglia", "ganglion", "body",
+        "temperature", "temp", "thermometer", "layer", "dose", "area", "joint", "lamina", "membrane"
+    ]
+
+    private static func applyWhoop(_ text: String) -> String {
+        replaceWordMatches(in: text, pattern: woopPattern) { _ in "WHOOP" }
+    }
+    private static let woopPattern = try! NSRegularExpression(pattern: #"\b[Ww]oop\b"#)
+
+    private static func applyQuenchmark(_ text: String) -> String {
+        replaceWordMatches(in: text, pattern: quenchmarcPattern) { word in
+            word.first?.isUppercase == true ? "Quenchmark" : "quenchmark"
+        }
+    }
+    private static let quenchmarcPattern = try! NSRegularExpression(pattern: #"\b[Qq]uenchmarc\b"#)
+
+    private static func replaceWordMatches(in text: String, pattern: NSRegularExpression,
+                                           replacement: (String) -> String) -> String {
+        let ns = text as NSString
+        let out = NSMutableString(string: text)
+        for m in pattern.matches(in: text, range: NSRange(location: 0, length: ns.length)).reversed() {
+            let word = ns.substring(with: m.range)
+            out.replaceCharacters(in: m.range, with: replacement(word))
+        }
+        return out as String
+    }
 }

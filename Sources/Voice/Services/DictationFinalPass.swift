@@ -1,29 +1,16 @@
 import Foundation
 
-/// The last, deterministic word pass on every dictation, after the cleanup model (DOSE1, WhisperNow,
-/// S1-mini, rules). Models sometimes leave hesitations in, or fail and fall back to the transcript
-/// ("cleanup.whispernow trip failure:cancelled" on 21 Nov 2026 pasted "Uh meetings tab can be ...").
+/// The last, deterministic word pass on every dictation, after the cleanup model (DOSE1, WhisperNow, S1-mini, rules).
 /// This pass makes the result fail-proof:
 ///
-/// - um / uh / uhm / erm / ah, and Dutch eh / ehm / euh, always go, except when the words are being
-///   talked about ("remove the ums and uhs", "the word um", "talking about ums and uh's").
-/// - Framed fillers go. Mid-sentence "you know" can carry meaning even when surrounded by commas.
-/// - Stutters go: "Why why is it" -> "Why is it", "I I'd" -> "I'd", a phrase said twice in a row.
-/// - Model list markup (<ul><li>) becomes plain lines.
-/// - Grammar-aware word fixes (4 Dec 2026): always-wrong phrases ("could of" -> "could have",
-///   "alot" -> "a lot"), missing apostrophes ("dont" -> "don't"), pronoun agreement ("they was" ->
-///   "they were", "I is" -> "I am") and the wrong verb form after have ("have went" -> "have gone").
-///   Only combinations that are never correct: wording, slang, register and negations stay, and the
-///   subjunctive "if he were" and "I were" are never touched.
 ///
 /// URLs, emails, paths and `code` are never touched. Numbers, names and negations are never removed:
 /// only the listed filler tokens and exact repeats are dropped.
 enum DictationFinalPass {
 
-    /// The one shared final pass. Every path that produces dictated or polished text calls this, last:
-    /// the cleanup model, the WhisperNow and rules fallbacks, the raw/rules-only text, the deadline partial,
-    /// Option+1 and undo-after-cancel. Dictation that is only hesitations returns "" (nothing to paste, so
-    /// the caller reports no speech); a hesitation is never pasted (22 Nov 2026).
+    /// The one shared final pass. Every path that produces dictated or polished text calls this, last: the cleanup
+    /// model, the WhisperNow and rules fallbacks, the raw/rules-only text, the deadline partial, Option+1 and undo-
+    /// after-cancel.
     static func apply(_ text: String, contextualHesitations: Bool = false) -> String {
         guard !text.isEmpty else { return text }
         var result = plainLists(text)
@@ -43,9 +30,41 @@ enum DictationFinalPass {
         return preservingCode(in: result) { grammarWordPasses(strayLowercaseStarts(joinDottedAcronyms($0))) }
     }
 
-    // MARK: - Small grammar touches (30 Nov 2026)
+    private static let imageLink = try! NSRegularExpression(pattern: #"!?\[[^\]\n]*\]\([^)\n]*\)"#)
 
-    /// "E.T.A." and "E. T. A." are written "ETA" (Wispr does the same). "U.S." stays: "US" reads as "us".
+    /// Ranges keep a hyphen or "to", other long dashes become a comma or full stop, a dash that starts a line in a
+    /// list becomes "- ". Hyphens, code, links and file paths stay as they are.
+    static func plainDashes(_ text: String) -> String {
+        guard text.unicodeScalars.contains(where: { PolishNormalizer.dashLike.contains($0) }) else { return text }
+        let ns = text as NSString
+        let links = imageLink.matches(in: text, range: NSRange(location: 0, length: ns.length)).map(\.range)
+        // A link can sit inside a span that is already protected: keep the outermost of each.
+        var spans: [NSRange] = []
+        for range in (protectedRanges(ns) + links).sorted(by: { ($0.location, -$0.length) < ($1.location, -$1.length) }) {
+            if let last = spans.last, range.location < NSMaxRange(last) {
+                spans[spans.count - 1] = NSUnionRange(last, range)
+            } else { spans.append(range) }
+        }
+        let masked = NSMutableString(string: text)
+        for (i, range) in spans.enumerated().reversed() { masked.replaceCharacters(in: range, with: "\u{E000}\(i)\u{E001}") }
+        let lines = (masked as String).components(separatedBy: "\n")
+        var result = lines.map { line -> String in
+            let indent = line.prefix { $0 == " " || $0 == "\t" }
+            var rest = String(line.dropFirst(indent.count))
+            var bullet = ""
+            if lines.count > 1, let r = rest.range(of: "^[\u{2012}-\u{2015}][ \\t]+", options: .regularExpression) {
+                rest.removeSubrange(r)
+                bullet = "- "
+            }
+            return indent + bullet + PolishNormalizer.normalizeDashes(rest)
+        }.joined(separator: "\n")
+        for (i, range) in spans.enumerated() {
+            result = result.replacingOccurrences(of: "\u{E000}\(i)\u{E001}", with: ns.substring(with: range))
+        }
+        return result
+    }
+
+    /// "U.S." stays: "US" reads as "us".
     static func joinDottedAcronyms(_ text: String) -> String {
         let rx = try! NSRegularExpression(pattern: #"(?<![\p{L}.])((?:\p{Lu}\.){2,5}|(?:\p{Lu}\. ){2,4}\p{Lu}\.)(?![\p{L}])"#)
         let ns = text as NSString
@@ -54,7 +73,6 @@ enum DictationFinalPass {
             let found = ns.substring(with: m.range)
             if found == "U.S." { continue }
             let letters = found.filter { $0.isLetter }
-            // The full stop that also ended the sentence stays: "the E.T.A." at the end keeps its period.
             let after = m.range.location + m.range.length
             let atEnd = after >= ns.length || ns.substring(with: NSRange(location: after, length: 1)) == "\n"
             let keepStop = atEnd && text.trimmingCharacters(in: .whitespacesAndNewlines) != found
@@ -63,8 +81,7 @@ enum DictationFinalPass {
         return out as String
     }
 
-    /// A lowercase word right after ". " in text that otherwise starts its sentences with capitals
-    /// ("the menu bar. you bar up top"). All-lowercase styles stay as they are.
+    /// All-lowercase styles stay as they are.
     static func strayLowercaseStarts(_ text: String) -> String {
         guard let first = text.first(where: { $0.isLetter }), first.isUppercase else { return text }
         let rx = try! NSRegularExpression(pattern: #"([\p{L}.']+)([.!?])([ \t]+)(\p{Ll})"#)
@@ -73,7 +90,6 @@ enum DictationFinalPass {
         for m in rx.matches(in: text, range: NSRange(location: 0, length: ns.length)).reversed() {
             let before = ns.substring(with: m.range(at: 1)).lowercased()
             let stop = ns.substring(with: m.range(at: 2))
-            // "e.g. this", "5 p.m. today", "etc. and": the dot belongs to an abbreviation.
             if stop == ".", before.contains(".") || PolishPostprocessor.lowercaseAbbreviations.contains(before + ".") { continue }
             out.replaceCharacters(in: m.range(at: 4), with: ns.substring(with: m.range(at: 4)).uppercased())
         }
@@ -114,17 +130,12 @@ enum DictationFinalPass {
     private static let mentionForm = try! NSRegularExpression(pattern:
         #"(?<![\w-])(?:u+m+s|u+h+s|u+h+m+s|e+h+m+s|a+h+s|u+m+['’]s|u+h+['’]s|e+r+s)(?![\w-])"#, options: [.caseInsensitive])
 
-    /// "the word um", "say uh": always a mention.
     private static let strongLead: Set<String> = ["word", "words", "say", "says", "saying", "said", "woord", "zeg"]
-    /// After "say/said/saying", a filler followed by a new clause is a hesitation: "I'm just saying um I already
-    /// have it" (22 Nov 2026 replay), unlike "when I say um on purpose".
     private static let sayLead: Set<String> = ["say", "says", "saying", "said", "zeg"]
     private static let clauseStart: Set<String> = [
         "i", "i'm", "i’m", "i've", "i’ve", "i'd", "i’d", "we", "you", "he", "she", "they", "it", "it's", "it’s",
         "so", "and", "but", "like", "well", "yeah", "okay", "ok", "that", "this", "there", "ik", "je", "dat"
     ]
-    /// "remove the um", "talking about uh": a mention only when no ordinary word follows
-    /// ("the uh dictation history" is a hesitation).
     private static let weakLead: Set<String> = [
         "the", "an", "a", "no", "any", "those", "these", "remove", "removes", "removing", "drop", "strip",
         "keep", "filler", "fillers", "about", "de", "het", "geen"
@@ -143,7 +154,6 @@ enum DictationFinalPass {
         return output as String
     }
 
-    /// Filler words that are being talked about ("the word um", "remove the ums"), lower-cased, in order.
     /// A cleanup that drops or changes one of these has changed what was said.
     static func fillerMentions(_ text: String) -> [String] {
         let ns = text as NSString
@@ -210,7 +220,6 @@ enum DictationFinalPass {
             if sayLead.contains(lead), !quoted(tokens[i].range),
                let next = nextWord(after: tokens[i].range), clauseStart.contains(next) { continue }
             // A comma can be the recognizer marking a hesitation inside a noun phrase.
-            // Keep literal filler mentions, including "remove the um, please".
             if contextual, ["the", "a", "an"].contains(lead), !quoted(tokens[i].range),
                let next = nextWord(after: tokens[i].range),
                !["please", "then", "and", "or", "as", "before", "after"].contains(next) {
@@ -226,7 +235,6 @@ enum DictationFinalPass {
                 tokens[i].mention = true
             }
         }
-        // "the um and uh", "ums, uhs and ehms": a filler joined to a mentioned one is a mention too.
         let connector = try! NSRegularExpression(pattern: #"^[ \t]*(?:,[ \t]*)?(?:(?:and|or|en|of|plus)[ \t]+)?$"#,
                                                  options: [.caseInsensitive])
         func joined(_ a: NSRange, _ b: NSRange) -> Bool {
@@ -250,8 +258,6 @@ enum DictationFinalPass {
         return tokens
     }
 
-    /// Removes the word at `r` with the punctuation and spacing it carried, keeping the sentence intact:
-    /// "Uh, the slider" -> "The slider", "so, um, we" -> "so, we", "okay um the" -> "okay the".
     private static func removeToken(_ r: NSRange, in s: NSMutableString) {
         let length = s.length
         func char(_ i: Int) -> String { i >= 0 && i < length ? s.substring(with: NSRange(location: i, length: 1)) : "" }
@@ -278,9 +284,7 @@ enum DictationFinalPass {
             start = r.location
             while end < length, char(end) == " " { end += 1 }
         } else if trailingComma, char(start - 1) == "," {
-            // "so, um, we" -> "so, we": keep the first comma, drop " um,".
         } else if trailingComma {
-            // "and um, we" -> "and we"
         } else if end < length, ".!?".contains(char(end)) {
             // "then um." -> "then."
         }
@@ -302,8 +306,6 @@ enum DictationFinalPass {
         (try! NSRegularExpression(pattern: #",[ \t]+like[ \t]*,[ \t]+"#, options: [.caseInsensitive]), " "),
         (try! NSRegularExpression(pattern: #"[ \t]*,[ \t]+(?:you know|yk)(?=[.!?]|$)"#, options: [.caseInsensitive]), ""),
         (try! NSRegularExpression(pattern: #"(?m)(^|[.!?][ \t]+)(?:Like|You know|So like)[ \t]*,[ \t]+(\p{Ll})"#, options: []), "$1$2"),
-        // Wispr-style closers (28 Nov 2026, dev2 panel): "So yeah, now we..." -> "Now we...",
-        // "...and stuff, so yeah." -> "...and stuff.", a closing "But yeah." sentence goes.
         // A question tag ("but yeah?") is kept: it asks something.
         (try! NSRegularExpression(pattern: #"(?m)(^|[.!?][ \t]+)(?:So|But|And)[ \t]+yeah[ \t]*,[ \t]+(\p{L})"#, options: [.caseInsensitive]), "$1$2"),
         (try! NSRegularExpression(pattern: #"(?m)[ \t]*,[ \t]+(?:so|but)[ \t]+yeah(?=[.!]?[ \t]*$)"#, options: [.caseInsensitive]), ""),
@@ -362,7 +364,6 @@ enum DictationFinalPass {
 
     private static let doubledWord = try! NSRegularExpression(pattern:
         #"(?<![\w'’-])([\p{L}]+)([ \t]+)\1(?![\w'’-])"#, options: [.caseInsensitive])
-    /// "I I'd", "we we're", "it it's": a pronoun said, then said again as a contraction.
     private static let pronounRestart = try! NSRegularExpression(pattern:
         #"(?<![\w'’-])(i|you|we|they|he|she|it|there)[ \t]+(\1['’][\p{L}]+)(?![\w'’-])"#, options: [.caseInsensitive])
 
@@ -382,7 +383,6 @@ enum DictationFinalPass {
             }
             result = out as String
         }
-        // Single repeated words; run twice for "the the the".
         for _ in 0..<2 {
             let ns = result as NSString
             let protected = protectedRanges(ns)
@@ -402,9 +402,6 @@ enum DictationFinalPass {
         return removeRepeatedPhrases(result)
     }
 
-    /// "when are you gonna kill when are you gonna kill run" -> "when are you gonna kill run".
-    /// Only an exact phrase of 3-6 different words said twice in a row inside one sentence, with no
-    /// pause mark between ("this and this and this" and "those icons: those icons" stay).
     static func removeRepeatedPhrases(_ text: String) -> String {
         guard !text.contains("`") else { return text }
         var lines: [String] = []
@@ -451,8 +448,7 @@ enum DictationFinalPass {
     private static let listBlock = try! NSRegularExpression(pattern: #"(?is)<(ul|ol)\b[^>]*>(.*?)</\1>"#)
     private static let listItem = try! NSRegularExpression(pattern: #"(?is)<li\b[^>]*>(.*?)</li>"#)
 
-    /// `<ul><li>a</li><li>b</li></ul>` -> "- a\n- b"; `<ol>` -> "1. a\n2. b". Text pasted into a plain
-    /// field must never show tags.
+    /// Text pasted into a plain field must never show tags.
     static func plainLists(_ text: String) -> String {
         guard text.range(of: "<li", options: .caseInsensitive) != nil
             || text.range(of: "<br", options: .caseInsensitive) != nil else { return text }
@@ -484,8 +480,6 @@ enum DictationFinalPass {
         return result
     }
 
-    // MARK: - Grammar-aware word fixes (4 Dec 2026)
-
     /// The grammar-aware word passes every result ends with. Both paths share them: dictation pastes
     /// through `apply`, and the Opt+1 result goes through `apply` too (VoiceApp's replacement step).
     /// Order matters: apostrophes first, so agreement sees "doesn't" rather than "doesnt".
@@ -494,6 +488,7 @@ enum DictationFinalPass {
         out = grammarPhraseFixes(out)
         out = pronounAgreement(out)
         out = haveParticipleFixes(out)
+        out = auxiliaryVerbFixes(out)
         return out
     }
 
@@ -529,21 +524,27 @@ enum DictationFinalPass {
         let ns = text as NSString
         let protected = protectedRanges(ns)
         let bounds = NSRange(location: 0, length: ns.length)
-        let out = NSMutableString(string: text)
+        // Both regexes refer to the original UTF-16 offsets.
+        var edits: [(NSRange, String)] = []
         for m in modalOfPattern.matches(in: text, range: bounds).reversed() where !overlaps(m.range, protected) {
-            out.replaceCharacters(in: m.range(at: 3), with: "have")
+            edits.append((m.range(at: 3), "have"))
         }
         for m in joinedWordPattern.matches(in: text, range: bounds).reversed() where !overlaps(m.range, protected) {
             let typed = ns.substring(with: m.range)
             guard let fixed = joinedWordFixes[typed.lowercased()] else { continue }
-            out.replaceCharacters(in: m.range, with: typed.first?.isUppercase == true
-                ? fixed.prefix(1).uppercased() + fixed.dropFirst() : fixed)
+            edits.append((m.range, typed.first?.isUppercase == true
+                ? fixed.prefix(1).uppercased() + fixed.dropFirst() : fixed))
+        }
+        guard !edits.isEmpty else { return text }
+        let out = NSMutableString(string: text)
+        for (range, value) in edits.sorted(by: { $0.0.location > $1.0.location }) {
+            out.replaceCharacters(in: range, with: value)
         }
         return out as String
     }
 
     private static let modalOfPattern = try! NSRegularExpression(
-        pattern: #"(?i)\b(could|would|should|might|must)([ \t]+)(of)\b"#)
+        pattern: #"(?i)\b(could|would|should|might|must)([ \t]+)(of)\b(?![ \t]+(?:course|necessity|itself|all|his|her|their|our|my|your|its|the|a|an)\b)"#)
     private static let joinedWordFixes: [String: String] = [
         "alot": "a lot", "eachother": "each other", "aswell": "as well", "atleast": "at least",
         "infront": "in front", "noone": "no one", "thankyou": "thank you",
@@ -551,10 +552,7 @@ enum DictationFinalPass {
     private static let joinedWordPattern = try! NSRegularExpression(
         pattern: #"(?i)\b(alot|eachother|aswell|atleast|infront|noone|thankyou)\b"#)
 
-    /// Subject pronoun -> { never-correct verb form: correct form }, normalised (lowercase, apostrophes
-    /// as '). Only pronouns, only combinations that are never correct in standard English: the
-    /// subjunctive "if he were" and "I were" are not here, negations stay negations, and names or
-    /// other subjects are never touched.
+    /// Subject pronoun -> { never-correct verb form: correct form }, normalised (lowercase, apostrophes as ').
     static let agreementFixes: [String: [String: String]] = [
         "i": ["is": "am", "are": "am", "has": "have", "doesnt": "dont", "doesn't": "don't"],
         "he": singularAgreement, "she": singularAgreement, "it": singularAgreement,
@@ -572,17 +570,13 @@ enum DictationFinalPass {
         "hasnt": "havent", "hasn't": "haven't",
     ]
 
-    /// Pronoun + verb agreement: "they was" -> "they were", "I is" -> "I am", "he don't" -> "he doesn't".
     static func pronounAgreement(_ text: String) -> String {
-        fixingWordPairs(in: text) { first, second in
-            guard let fixes = agreementFixes[normalizedWord(first)] else { return nil }
+        fixingWordPairsInContext(in: text) { before, first, second in
+            guard let fixes = agreementFixes[normalizedWord(first)], !objectBefore(before) else { return nil }
             return fixes[normalizedWord(second)]
         }
     }
 
-    /// The wrong verb form after have/has/had (and their contractions): "I have went" was never the
-    /// intent. Only these common irregulars; the correct form is untouched, and "have" followed by a
-    /// noun ("I have a saw") is not a pair.
     static let pastParticiples: [String: String] = [
         "went": "gone", "saw": "seen", "ate": "eaten", "did": "done", "wrote": "written",
         "spoke": "spoken", "took": "taken", "gave": "given", "knew": "known", "came": "come",
@@ -599,14 +593,37 @@ enum DictationFinalPass {
         }
     }
 
+    private static let auxiliaryVerb = try! NSRegularExpression(pattern:
+        #"(?i)\b(?:i|you|he|she|it|we|they|this|that)[ \t]+(?:should|would|could|can|must|might|will|shouldn['’]t|wouldn['’]t|couldn['’]t|can['’]t|won['’]t|doesn['’]t|don['’]t|didn['’]t)(?:[ \t]+(?:never|not|really|always|just|still|actually|even|also)){0,2}[ \t]+(happens|works|makes|looks|does|has|seems|gets|goes|needs|runs|takes|says|wants|means|knows|feels|keeps|comes|gives|shows|uses|tries|helps|changes|starts|stops|lets|saves|loads|fails)\b(?![-./_][\p{L}\p{N}])"#)
+
+    static func auxiliaryVerbFixes(_ text: String) -> String {
+        let ns = text as NSString
+        let matches = auxiliaryVerb.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return text }
+        let protected = protectedRanges(ns)
+        let out = NSMutableString(string: text)
+        let irregular = ["does": "do", "has": "have", "goes": "go", "tries": "try"]
+        for m in matches.reversed() where !overlaps(m.range, protected) {
+            let word = ns.substring(with: m.range(at: 1))
+            guard word == word.lowercased() else { continue }
+            out.replaceCharacters(in: m.range(at: 1), with: irregular[word] ?? String(word.dropLast()))
+        }
+        return out as String
+    }
+
     private static let grammarWordPattern = try! NSRegularExpression(
         pattern: #"[\p{L}\p{N}]+(?:['’][\p{L}]+)*"#)
 
     /// Scans adjacent word pairs and replaces the second where `judge` returns a fix. Protected spans
     /// (code, links, emails, paths) are never touched, a pair must be adjacent (only whitespace or a
     /// line break between), ALL CAPS words stay, and case is kept.
-    private static func fixingWordPairs(in text: String,
-                                        _ judge: (_ first: String, _ second: String) -> String?) -> String {
+    private static let prepositions: Set<String> = ["for", "to", "of", "with", "from", "about", "between", "by", "like", "than"]
+    private static func objectBefore(_ word: String) -> Bool { prepositions.contains(word) }
+    private static func fixingWordPairs(in text: String, _ judge: (String, String) -> String?) -> String {
+        fixingWordPairsInContext(in: text) { judge($1, $2) }
+    }
+    private static func fixingWordPairsInContext(in text: String,
+                                        _ judge: (_ before: String, _ first: String, _ second: String) -> String?) -> String {
         let ns = text as NSString
         let bounds = NSRange(location: 0, length: ns.length)
         let protected = protectedRanges(ns)
@@ -619,7 +636,8 @@ enum DictationFinalPass {
                                                  length: matches[i + 1].range.location - NSMaxRange(matches[i].range)))
             guard gap.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
             let first = ns.substring(with: matches[i].range)
-            guard let fixed = judge(first, second), !overlaps(matches[i + 1].range, protected) else { continue }
+            let before = i > 0 ? normalizedWord(ns.substring(with: matches[i - 1].range)) : ""
+            guard let fixed = judge(before, first, second), !overlaps(NSUnionRange(matches[i].range, matches[i + 1].range), protected) else { continue }
             // Keep the typed apostrophe style: a text typed with ’ does not come back with a mix.
             let surfaceFixed = second.contains("’") ? fixed.replacingOccurrences(of: "'", with: "’") : fixed
             let surface = second.first?.isUppercase == true
@@ -676,9 +694,8 @@ enum DictationFinalPass {
     private static let brokenStop = try! NSRegularExpression(pattern:
         #"(?<![\d.]|\b(?:etc|vs|e\.g|i\.e|mr|mrs|ms|dr|st|no|approx|a\.m|p\.m|inc|ltd|jr|sr))\.[ \t]+(?=\p{Ll})(?![\p{Ll}\p{M}\p{N}]*\p{Lu})"#)
 
-    /// Parakeet sometimes puts a full stop inside a phrase ("four experiments. at once",
-    /// "the dictation thing. perfected"). A stop followed by a lowercase function word is joined
-    /// back before the formatter capitalises it. Runs on the raw transcript.
+    /// A stop followed by a lowercase function word is joined back before the formatter capitalises it. Runs on the
+    /// raw transcript.
     static func joinBrokenSentences(_ raw: String) -> String {
         let ns = raw as NSString
         let protected = protectedRanges(ns)

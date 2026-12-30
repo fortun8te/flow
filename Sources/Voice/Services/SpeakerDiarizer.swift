@@ -28,15 +28,6 @@
 //   string ID is a known persisted participant, we surface its
 //   name in logs and reserve its int slot first.
 //
-// Clustering semantics (READ THIS — it's a foot-gun):
-//   FluidAudio's `clusteringThreshold` / `speakerThreshold` is a
-//   COSINE DISTANCE, not similarity:
-//     - distance < threshold  → same speaker
-//     - LOWER threshold = STRICTER = more distinct speakers
-//     - HIGHER threshold = LOOSER  = more merging
-//   So "tighten the threshold to 0.72" colloquially means tighten
-//   similarity, which here means LOWER the distance threshold from
-//   the 0.7 default to 0.62. We tune accordingly below.
 //
 // Failure mode:
 //   diarize() catches every internal error and returns []. The
@@ -88,10 +79,7 @@ actor SpeakerDiarizer {
     /// split, bump this back up by 0.03 at a time.
     private static let clusteringThreshold: Float = 0.62
 
-    /// Minimum seconds of speech before we'll consider a segment "worth a
-    /// speaker assignment." Default 1.0 is fine — sub-second utterances are
-    /// where misassignment lives, but discarding them all means the transcript
-    /// loses interjections ("yeah", "right"). We accept the noise.
+    /// We accept the noise.
     private static let minSpeechDuration: Float = 1.0
 
     /// Minimum seconds of speech a segment must contribute before its embedding
@@ -152,15 +140,6 @@ actor SpeakerDiarizer {
     }
 
     // MARK: - Public configuration
-
-    /// Tell the diarizer this session has only one human speaker (e.g. a
-    /// mic-only recording with no system-audio mix). When true, `diarize()`
-    /// returns a single voice-0 turn covering the whole audio and skips the
-    /// embedding + clustering pipeline entirely. Saves ~200ms/chunk.
-    func setSoloMode(_ solo: Bool) {
-        soloMode = solo
-        print("[VOICE-DIAR] solo-mode \(solo ? "ENABLED" : "disabled") — diarization \(solo ? "bypassed" : "active")")
-    }
 
     /// Reset all per-session state. Call between meetings so voice IDs
     /// from a previous call don't carry over.
@@ -415,10 +394,7 @@ actor SpeakerDiarizer {
         let totalSpeech = speakers.reduce(Float(0)) { $0 + $1.duration }
         guard totalSpeech > 0 else { return }
 
-        // findMergeablePairs uses cosine distance and returns pairs under the
-        // threshold. We use the AGGRESSIVE 0.4 distance here (much tighter
-        // than the session-level 0.62) so we only merge clusters that are
-        // genuinely similar — not just "in the same neighborhood."
+        // findMergeablePairs uses cosine distance and returns pairs under the threshold.
         let pairs = await manager.speakerManager.findMergeablePairs(speakerThreshold: Self.minMergeDistance)
         guard !pairs.isEmpty else { return }
 

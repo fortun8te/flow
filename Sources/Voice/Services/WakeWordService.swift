@@ -72,12 +72,6 @@ import AVFoundation
 //    • Highest control, weeks of work to train + tune. Out of scope
 //      for a 1-2 day improvement.
 //
-// 5. Stay with SFSpeechRecognizer, optimized
-//    • Lower mic gain (we currently 4× pre-amp every buffer), drop
-//      the contextual-strings list (large list re-uploaded on every
-//      restart), longer restart spacing, smaller buffer. Probably
-//      shaves 1-2% CPU but doesn't change the fundamental "always-on
-//      recognizer" cost.
 //
 // IMPORTANT — mic indicator reality:
 //    On macOS 14+ the orange mic indicator is shown whenever ANY
@@ -229,10 +223,8 @@ final class WakeWordService: NSObject {
         stop()
     }
 
-    /// Arm the listener for `voice.wakeWordWindowMinutes` (default 5).
-    /// If a window is already active, the timer is RESET to full duration —
-    /// useful for "I'm still going to use it, give me another 5".
-    /// At expiry, fires `disable()` and logs `window expired`.
+    /// Arm the listener for `voice.wakeWordWindowMinutes` (default 5). At expiry, fires `disable()` and logs `window
+    /// expired`.
     func activateForWindow() {
         // Force-enable the listener for the window regardless of the legacy
         // `voice.wakeWordEnabled` toggle — activated-window mode is itself

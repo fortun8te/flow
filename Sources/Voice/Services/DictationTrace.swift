@@ -16,8 +16,7 @@ struct DictationTrace: Codable, Equatable {
     var engine: String
     /// Whether that engine was installed and ready when the dictation started.
     var engineReady: Bool
-    /// nil when the engine answered and its answer was used. Otherwise a short code:
-    /// "deadline", "engine-not-ready", "model-failed", "level-off", "short-clip", "empty-answer".
+    /// nil when the engine answered and its answer was used.
     var fallbackReason: String?
     var level: String
     var style: String
@@ -81,8 +80,6 @@ enum DictationTraceLog {
 }
 
 enum DictationDeadline {
-    /// Base cap counted from key release, for short dictation. 25 Nov 2026: 1.5 -> 1.8 s and 12 -> 15 ms a word:
-    /// 19 of 78 recorded dictations had pasted rules-only text because cleanup ran right up to the cap.
     static let totalSeconds: Double = 1.8
     /// Extra time per word for longer dictation: a 100-word text gets about 3.3 s.
     static let secondsPerWord: Double = 0.015
@@ -93,8 +90,6 @@ enum DictationDeadline {
 
     /// Cap counted from key release for a dictation of `words` words: 1.8 s plus 15 ms per word, at most 6 s.
     static func budgetSeconds(words: Int) -> Double {
-        // A general model chosen in PURE gets its own time on top, so DOSE1 still has the usual budget when it
-        // fails or is too slow (24 Nov 2026).
         min(maxTotalSeconds, totalSeconds + secondsPerWord * Double(max(0, words)))
             + GeneralCleanupModel.liveExtraSeconds(words: words)
     }
@@ -136,10 +131,7 @@ enum DictationDeadline {
     }
 }
 
-/// When the short-dictation cleanup must be finished (CFAbsoluteTime), visible to everything it calls. Lets the
-/// chosen general model leave DOSE1 enough time to answer after it: the deadline counts from key release, but the
-/// general model's own timeout counted from cleanup start, so a slow Bonsai ate DOSE1's share and rules text was
-/// pasted (26 Nov 2026: 4 of the last 5 misses on the current build).
+/// When the short-dictation cleanup must be finished (CFAbsoluteTime), visible to everything it calls.
 enum CleanupClock {
     @TaskLocal static var endsAt: CFAbsoluteTime?
 
@@ -165,10 +157,8 @@ enum GeneralModelBudget {
     }
 }
 
-/// How long a request may wait for a model that is still loading. A load takes 8 to 13 s, so waiting a fixed
-/// 1.5 to 2.5 s on a load that has only just begun only added that time to the dictation or Opt+1 before the
-/// rules answered anyway (26 Nov 2026: five cold Opt+1 fallbacks took 2.7 to 4.3 s). Wait only when the load
-/// should finish inside the cap; otherwise answer from the rules at once and let the load carry on.
+/// How long a request may wait for a model that is still loading. Wait only when the load should finish inside the
+/// cap; otherwise answer from the rules at once and let the load carry on.
 enum ColdLoadWait {
     /// 0 means do not wait. `loadElapsed` is seconds since the load began (nil = not begun), `expectedLoad` is
     /// the last observed load time. A load that is already past its expected time may finish any moment, so it
@@ -216,13 +206,10 @@ final class DeliverySlot: @unchecked Sendable {
 
 // MARK: - Training record (text included)
 
-/// One line per dictation with everything needed to train cleanup later: the recording, what the
-/// recogniser heard, the rules text, what the model proposed, what was pasted, the app, and the
-/// outcome. A later "edit" line holds the field after Jordan changed the pasted text.
-/// voice.db keeps raw ASR, final text, app and audio path too; this file adds the model output and
-/// labels, and it is never trimmed (recent_dictations.json keeps 100 items and drops raw text after
-/// 7 days). About 1-3 KB a dictation, so roughly 40 MB a year at 50 dictations a day.
-/// File: ~/Library/Application Support/VOICE/training/dictations.jsonl (folder 0700, file 0600).
+/// One line per dictation with everything needed to train cleanup later: the recording, what the recogniser heard,
+/// the rules text, what the model proposed, what was pasted, the app, and the outcome. About 1-3 KB a dictation, so
+/// roughly 40 MB a year at 50 dictations a day. File: ~/Library/Application Support/VOICE/training/dictations.jsonl
+/// (folder 0700, file 0600).
 struct DictationTrainingRecord: Codable, Equatable {
     enum CorrectionEvidence: String, Codable {
         case boundedUTF16

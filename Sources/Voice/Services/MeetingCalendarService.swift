@@ -66,6 +66,7 @@ final class MeetingCalendarService: ObservableObject {
         guard enabled else { return }
         guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else {
             upcoming = []
+            inProgress = []
             status = "Calendar access unavailable. Check System Settings."
             removeReminders()
             return
@@ -74,33 +75,43 @@ final class MeetingCalendarService: ObservableObject {
         let end = now.addingTimeInterval(7 * 24 * 60 * 60)
         let predicate = store.predicateForEvents(withStart: now, end: end, calendars: nil)
         let calls = store.events(matching: predicate).filter { event in
-            event.startDate > now && !event.isAllDay && Self.isVideoCall(
-                [event.url?.absoluteString, event.location, event.notes].compactMap { $0 }.joined(separator: " ")
+            event.startDate > now && !event.isAllDay && event.status != .canceled && Self.isVideoCall(
+                [event.url?.absoluteString, event.location, event.notes, event.title].compactMap { $0 }.joined(separator: " ")
             )
         }.sorted { $0.startDate < $1.startDate }
         upcoming = calls.map { UpcomingCall(id: "\($0.eventIdentifier ?? "event")-\(Int($0.startDate.timeIntervalSince1970))", title: $0.title ?? "Meeting", start: $0.startDate) }
         let live = store.events(matching: store.predicateForEvents(withStart: now.addingTimeInterval(-12 * 60 * 60), end: now.addingTimeInterval(5 * 60), calendars: nil))
-            .filter { !$0.isAllDay && $0.endDate > now && $0.startDate <= now.addingTimeInterval(5 * 60)
-                && Self.isVideoCall([$0.url?.absoluteString, $0.location, $0.notes].compactMap { $0 }.joined(separator: " ")) }
+            .filter { !$0.isAllDay && $0.status != .canceled && $0.endDate > now && $0.startDate <= now.addingTimeInterval(5 * 60)
+                && Self.isVideoCall([$0.url?.absoluteString, $0.location, $0.notes, $0.title].compactMap { $0 }.joined(separator: " ")) }
             .sorted { $0.startDate > $1.startDate }
         inProgress = live.map { (UpcomingCall(id: "\($0.eventIdentifier ?? "event")-\(Int($0.startDate.timeIntervalSince1970))", title: $0.title ?? "Meeting", start: $0.startDate), $0.endDate) }
         status = "Calendar connected"
         scheduleReminders()
     }
 
-    /// The video call on the user's calendar right now, if any (calendar must be connected in Settings).
     var currentCall: UpcomingCall? {
         let now = Date()
         return inProgress.first { $0.end > now && $0.call.start <= now.addingTimeInterval(5 * 60) }?.call
     }
 
+    private static let linkDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+
     static func isVideoCall(_ text: String) -> Bool {
-        // Require a real HTTPS link and a recognised meeting host, not a keyword in a title.
-        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return false }
+        // A course page, recording, or Discord invite is not a live meeting.
+        guard let detector = linkDetector else { return false }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         return detector.matches(in: text, range: range).contains { match in
             guard let url = match.url, url.scheme?.lowercased() == "https", let host = url.host?.lowercased() else { return false }
-            let domains = ["meet.google.com", "zoom.us", "teams.microsoft.com", "teams.live.com", "webex.com", "whereby.com"]
+            guard url.user == nil, url.password == nil else { return false }
+            let path = url.path.lowercased()
+            guard path.count > 1 else { return false }
+            if host == "zoom.us" || host.hasSuffix(".zoom.us") {
+                return ["/j/", "/my/", "/s/", "/wc/", "/w/", "/join/"].contains { path.hasPrefix($0) }
+            }
+            if host == "meet.google.com" {
+                return path != "/landing" && !path.hasPrefix("/about")
+            }
+            let domains = ["teams.microsoft.com", "teams.live.com", "teams.cloud.microsoft", "webex.com", "whereby.com", "meet.jit.si"]
             return domains.contains { host == $0 || host.hasSuffix("." + $0) }
         }
     }

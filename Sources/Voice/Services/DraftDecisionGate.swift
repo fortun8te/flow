@@ -6,9 +6,8 @@ enum DraftDecisionGate {
     static let preference = "voice.draftDecisionModelEnabled"
     static let timeout: Duration = .milliseconds(150)
     static let riskyTimeout: Duration = .milliseconds(450)
-    /// Off unless Jordan turns it on. The model loaded up to 23 times (about 2 GB each) and vetoed nothing (Nov 2026).
     private static var enabled: Bool {
-        (UserDefaults.standard.object(forKey: preference) as? Bool ?? false) && !BackgroundActivityGate.privacyMode
+        !Qwen4Local.enabled && (UserDefaults.standard.object(forKey: preference) as? Bool ?? false) && !BackgroundActivityGate.privacyMode
     }
 
     static func prewarmIfEnabled() async {
@@ -40,8 +39,8 @@ enum DraftDecisionGate {
     }
 
     /// Only edits that could change what was meant: different numbers, a changed "not", or more than a quarter of the
-    /// words replaced. On 32 ordinary edits the model never objected, so the rest is not worth its time (25 Nov 2026).
-    /// Spelled-out numbers and ordinals. "three" changed to "two" changes a fact just as a digit does.
+    /// words replaced. Spelled-out numbers and ordinals. "three" changed to "two" changes a fact just as a digit
+    /// does.
     static let spelledNumbers: Set<String> = [
         "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
         "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
@@ -57,8 +56,7 @@ enum DraftDecisionGate {
         }
         let negations: Set<String> = ["not", "no", "never", "without", "niet", "geen", "nooit"]
         func negated(_ w: [String]) -> Int { w.filter { negations.contains($0) || $0.hasSuffix("n't") }.count }
-        // Word tokens drop the apostrophe, so "don't" and "can't" were never counted (26 Nov 2026). Count
-        // contractions on the raw text too.
+        // Count contractions on the raw text too.
         func contractions(_ text: String) -> Int {
             let rx = try? NSRegularExpression(pattern: #"(?i)\b\w+n['\u2019]t\b|\b(?:cannot|wont|dont|cant|didnt|doesnt|isnt|arent|wasnt|werent|shouldnt|wouldnt|couldnt|havent|hasnt)\b"#)
             return rx?.numberOfMatches(in: text, range: NSRange(text.startIndex..., in: text)) ?? 0

@@ -32,11 +32,9 @@ extension Notification.Name {
     static let voiceAudioPlayerPosition = Notification.Name("voice.audioPlayerPosition")
 }
 
-/// Process-wide coordinator that keeps at most one `MeetingAudioPlayer`
-/// playing at a time. Each row owns its own `@State` player (so scrub state
-/// and load cache survive collapse/expand), but as soon as one starts
-/// playing it registers as the active one — and any other active player
-/// pauses itself. This is the "only one meeting plays at a time" guarantee.
+/// Process-wide coordinator that keeps at most one `MeetingAudioPlayer` playing at a time. Each row owns its own
+/// `@State` player (so scrub state and load cache survive collapse/expand), but as soon as one starts playing it
+/// registers as the active one — and any other active player pauses itself.
 @MainActor
 final class MeetingAudioCoordinator {
     static let shared = MeetingAudioCoordinator()
