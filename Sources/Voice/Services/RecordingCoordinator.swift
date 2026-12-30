@@ -58,6 +58,7 @@
 // the transcript. The helper `sessTag()` formats this.
 // ============================================================
 
+import UserNotifications
 import Foundation
 import AppKit
 import FluidAudio
@@ -86,6 +87,11 @@ class RecordingCoordinator {
 
     // State (shared with UI via RecordingState)
     var state: RecordingState
+
+    private var livePreviewPostedAt = Date.distantPast
+    private var livePreviewPostedText = ""
+    /// Where the part of the live text starts that still goes through the rules.
+    private var livePreviewFrom = 0
 
     // Internal
     private var recordingStartTime: Date?
@@ -129,7 +135,7 @@ class RecordingCoordinator {
     /// `<AppSupport>/Voice/audio/dictation-<id>.caf` is reachable from
     /// the transcript row via `Meeting.audioFilePath`.
     private var currentSessionId: UUID?
-    private var currentPasteTarget: CursorPaster.PasteTargetSnapshot?
+    private(set) var currentPasteTarget: CursorPaster.PasteTargetSnapshot?
     private var lastReportedMicFallback: String?
 
     /// Monotonic counter bumped on each new `startRecording()`. Used to
@@ -191,6 +197,7 @@ class RecordingCoordinator {
         observeSpeechModelActivity()
         // Undo a mute left behind if the app quit or crashed mid-dictation.
         dictationAudioDucker.recoverInterruptedMute()
+        DispatchQueue.global(qos: .utility).async { SpeakerTap.checkAllowed() }
     }
 
     deinit {
@@ -292,7 +299,6 @@ class RecordingCoordinator {
                 } catch { vlog("[VOICE-IMPORT] saved meeting import unavailable") }
             }
 
-
             // Disk safety: prune audio folder if it's over the 5GB cap.
             // Non-blocking background pass on the main actor (storage is
             // not Sendable; the prune itself is cheap I/O).
@@ -372,7 +378,7 @@ class RecordingCoordinator {
         }
 
         vlog("[VOICE-RC] isRecording: false → true at \(Date()) (SYNC, before any Task)")
-        RealWordFixer.shared.prewarm()   // tinyfix weights load once, off the main thread, while he speaks
+        RealWordFixer.shared.prewarm()
         transcription.rewarmIfIdle()     // the recognizer too, when it has sat idle for a couple of minutes
         currentPasteTarget = CursorPaster().captureTargetSnapshot()
         state.isRecording = true
@@ -405,6 +411,8 @@ class RecordingCoordinator {
         do {
             let session = try audioCapture.startWritingToFile(url: audioURL)
             // Second opinion: use Whisper while Unified is unavailable or loading.
+            DispatchQueue.global(qos: .userInitiated).async { CohereWarmServer.shared.prewarm() }
+            keepSpeechWarm(counter: currentRecordingSessionId)
             if !UnifiedSecondOpinion.shared.prewarm(primary: transcription.activeModelID) {
                 WhisperWarmServer.shared.prewarm()
             }
@@ -413,6 +421,10 @@ class RecordingCoordinator {
             // nothing to track or leak.
             self.currentAudioFileURL = audioURL
             self.currentWriterSession = session
+            // The editor only gets parts early when it will be used at the end.
+            WorkAhead.shared.begin(audioURL, cleaning: Qwen4Local.backend == .mac && CleanupLevel.current != .none
+                && UserDefaults.standard.object(forKey: "polishEnabled") as? Bool ?? true
+                && CursorPaster.polishContext(forBundleID: currentPasteTarget?.bundleId) != .code)
             vlog("[VOICE-RC] \(sessTag(sessionId)) phase=writer-open → \(audioURL.lastPathComponent)")
         } catch {
             // Not fatal — dictation can run without retained audio,
@@ -432,10 +444,7 @@ class RecordingCoordinator {
             }
         }
 
-        // Update visualizer levels from audio capture at 30fps. We also track
-        // a perceptual `inputLevel` (0..1) and flip `noInputDetected` once we
-        // see >2s of effectively-zero input — that's the user-visible "mic
-        // isn't picking anything up" hint on the pill.
+        // Update visualizer levels from audio capture at 30fps.
         levelsTimer?.invalidate()
         var quietTicks = 0
         let quietThreshold: Float = 0.01  // perceptual scale
@@ -494,9 +503,10 @@ class RecordingCoordinator {
                 let micStatus = audioCapture.microphoneStatus
                 if micStatus.hasPrefix("Preferred microphone unavailable.") {
                     if lastReportedMicFallback != micStatus {
+                        // Capture already succeeded, and the pill names the new microphone once by itself
+                        // (AudioCaptureService, `flow.lastMicUID`), so this only goes to the log.
                         lastReportedMicFallback = micStatus
-                        NotificationCenter.default.post(name: .voiceError, object: nil,
-                            userInfo: ["message": micStatus])
+                        vlog("[VOICE-RC] \(micStatus)")
                     }
                 } else {
                     // Warn again if the preferred mic disconnects later.
@@ -508,17 +518,14 @@ class RecordingCoordinator {
                 vlog("[VOICE-TIMING] AVAudioEngine.start() done at \(Date())")
             } catch {
                 vlog("[VOICE-RC] Microphone capture ERROR: \(error.localizedDescription)")
-                // NO SILENT FAILURE: startMicrophoneCapture posts a .voiceError
-                // for the known invalid-format / permission cases, but a generic
-                // engine.start() throw rethrows with no user-facing signal. Post a
-                // toast here so the user always learns the recording didn't start
-                // (the pill would otherwise just silently flip back to idle).
                 NotificationCenter.default.post(
                     name: .voiceError,
                     object: nil,
-                    userInfo: ["message": "Couldn't start recording — check microphone access"]
+                    userInfo: ["flowKind": "microphone", "message": "The microphone didn't start, so nothing was recorded. Try again."]
                 )
-                Task { @MainActor in _ = await self.stopRecording() }
+                // Claimed now, so `isRecording` is false before a second tap can lock hands-free onto nothing.
+                let claim = claimRecordingSync()
+                Task { @MainActor in _ = await self.stopRecording(claiming: claim) }
                 return
             }
         }
@@ -594,6 +601,7 @@ class RecordingCoordinator {
         let capturedSeconds: Double
         let mediaPlaying: Bool
         let pasteTarget: CursorPaster.PasteTargetSnapshot?
+        let startedTarget: CursorPaster.PasteTargetSnapshot?
         /// Writer ownership for this recording's file. Nil when the file never opened.
         var writerSession: AudioWriterSession? = nil
     }
@@ -661,6 +669,7 @@ class RecordingCoordinator {
         let startTime = recordingStartTime
         let task      = startupTask
         let session   = currentWriterSession
+        let startedTarget = currentPasteTarget
         let pasteTarget = CursorPaster.targetForDelivery(started: currentPasteTarget,
                                                          stopped: CursorPaster().captureTargetSnapshot())
         currentPasteTarget = nil
@@ -681,8 +690,41 @@ class RecordingCoordinator {
             capturedSeconds:    claimedCaptured,
             mediaPlaying:       claimedMediaPlaying,
             pasteTarget:        pasteTarget,
+            startedTarget:      startedTarget,
             writerSession:      session
         )
+    }
+
+    func discardUnconfirmedShortcut() {
+        guard let claim = claimRecordingSync() else { return }
+        stopLivePartials()
+        // A stray tap or another shortcut, never a dictation: its file (under a second) goes, as before.
+        // The start is left to finish by itself: cancelling it would report a speech engine failure.
+        Task { [audioCapture, transcription, state] in
+            _ = await claim.startupTask?.value
+            if !state.isRecording { _ = await transcription.stop() }
+            if let writer = claim.writerSession { audioCapture.stopWritingToFile(writer) }
+            let parts = claim.writerSession.map { audioCapture.audioFileParts(for: $0) } ?? claim.audioURL.map { [$0] } ?? []
+            for part in parts { try? FileManager.default.removeItem(at: part) }
+        }
+    }
+
+    /// Keeps the recogniser awake while this recording runs. Not past ten minutes: the pieces heard along the way
+    /// (WorkAhead) do that by then.
+    private func keepSpeechWarm(counter: UInt64) {
+        let began = Date()
+        Task { [weak self] in
+            while let self, self.currentRecordingSessionId == counter, self.state.isRecording,
+                  Date().timeIntervalSince(began) < 600 {
+                if !self.state.isPaused {
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        CohereWarmServer.shared.keepWarm()
+                        SpeakerSound.shared.follow()
+                    }
+                }
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
     }
 
     /// Stop recording and return the final transcript. Awaiting this gives
@@ -878,7 +920,9 @@ class RecordingCoordinator {
             vlog("[VOICE-RC] \(tag) phase=transcribe-begin file=\(audioURL.lastPathComponent) bytes=\(fileSize) skipPolish=\(willSkipPolish) active=\(isStillActive())")
             do {
                 let asrStart = Date()
-                var fileSegments = try await transcribeAudioParts(parts)
+                var fileSegments = try await DictationRecoveryRules.trying(waits: [0.25]) {
+                    try await self.transcribeAudioParts(parts)
+                }
                 var discardedForLowInput = false
                 let recognitionConfidence = fileSegments.compactMap(\.confidence).min()
                 // Weakest single word in the decode. A mean can look fine while one word collapsed.
@@ -886,13 +930,10 @@ class RecordingCoordinator {
                 tParakeetDone = Date()
                 let parakeetMs = Int(Date().timeIntervalSince(asrStart) * 1000)
 
-                // ANTI-HALLUCINATION GATE (audio-based, can't be fooled by text).
-                // Whisper/Parakeet-family models emit phantom phrases ("Thank
-                // you.", "Thanks for watching.", "you", ".", "♪") on silence /
-                // room noise. If the capture carried essentially no voiced audio,
-                // OR the entire decoded text is a known hallucination phrase on a
-                // low-energy clip, drop it to empty so nothing gets pasted. Real
-                // short utterances ("yes", "ok") have real speech energy and pass.
+                // ANTI-HALLUCINATION GATE (audio-based, can't be fooled by text). If the capture carried essentially
+                // no voiced audio, OR the entire decoded text is a known hallucination phrase on a low-energy clip,
+                // drop it to empty so nothing gets pasted. Real short utterances ("yes", "ok") have real speech
+                // energy and pass.
                 if !fileSegments.isEmpty {
                     let joined = fileSegments.map { $0.text }
                         .joined(separator: " ")
@@ -912,6 +953,7 @@ class RecordingCoordinator {
                         discardedForLowInput = capturedSeconds >= 1 && peakRMS > 0 &&
                             (voicedSeconds < SpeechPresenceGate.minVoicedSeconds || peakRMS < SpeechPresenceGate.minPeakRMS)
                         vlog("[VOICE-VAD] dropped silent/hallucinated capture — \(reason)")
+                        RecordingMarks.mark(audioURL, as: .rejected)
                         DictationTrainingLog.append(DictationTrainingRecord(kind: "dropped", id: sessionId.uuidString,
                             recordedAt: Date(), audioPath: audioURL.path, durationSeconds: Int(capturedSeconds),
                             asrRaw: joined, fallbackReason: "vad"))
@@ -940,6 +982,7 @@ class RecordingCoordinator {
                         tokenConfidenceFloor: tokenConfidenceFloor
                     ) {
                         vlog("[VOICE-VAD] dropped media-leak transcript — \(reason)")
+                        RecordingMarks.mark(audioURL, as: .rejected)
                         // Keep what was heard: a real sentence said over music must stay recoverable.
                         DictationTrainingLog.append(DictationTrainingRecord(kind: "dropped", id: sessionId.uuidString,
                             recordedAt: Date(), audioPath: audioURL.path, durationSeconds: Int(capturedSeconds),
@@ -1018,6 +1061,9 @@ class RecordingCoordinator {
                         )
                     }
                 }
+            } catch where error is CancellationError || Task.isCancelled {
+                RecordingMarks.mark(audioURL, as: .cancelled)
+                vlog("[VOICE-RC] transcription cancelled; audio kept")
             } catch {
                 vlog("[VOICE-RC] transcribeFile FAILED: \(error.localizedDescription)")
                 Telemetry.signal("transcribe.failure", "exception", [
@@ -1025,11 +1071,12 @@ class RecordingCoordinator {
                     "error": error.localizedDescription,
                     "bytes": fileSize
                 ])
-                // KEEP audio on disk so the user can retry. Size-pruner
-                // will eventually reap it if nothing else does.
+                // The audio stays on disk and Flow keeps trying by itself. If it is quit first, the launch pass does.
+                unfinished.insert(sessionId)
+                rescue(sessionId, parts: parts, recordedAt: tCaptureStart)
                 let notice: (kind: FlowPillNotice.Kind, message: String)
                 if transcription.isReady {
-                    notice = (.transcription, "Something went wrong while transcribing. Your audio is kept, so try again.")
+                    notice = (.transcription, "Your recording is saved. Flow is trying the words again.")
                 } else {
                     let notReady = FlowPillNotice.speechNotReady(transcription.modelState)
                     notice = (notReady.kind, notReady.message)
@@ -1066,6 +1113,10 @@ class RecordingCoordinator {
         // the segments via the return value either way.
         if !segments.isEmpty && isStillActive() {
             state.currentTranscript = segments
+        }
+
+        if !segments.isEmpty {
+            SpeakerSound.shared.askOnce(busy: { [state] in state.isRecording || state.isTranscribing })
         }
 
         // Save meeting record + auto-export.
@@ -1118,14 +1169,10 @@ class RecordingCoordinator {
         // BUGFIX (double-paste race — root cause): return THIS session's own
         // locally-transcribed `segments`, NOT the shared `state.currentTranscript`.
         //
-        // The double-paste: with recordings A then B overlapping, A's finish
-        // task can pass VoiceApp's session guard (its body started before B's
-        // press) and then call stopRecording(claiming: A). A transcribes A's
-        // audio into the local `segments`, but if B's stopRecording wrote
-        // `state.currentTranscript = segmentsB` first (B is the active session),
-        // returning the shared field handed A's finish task B's TEXT. A then
-        // pasted B's text and B pasted it again → the same message twice, and
-        // A's real transcript was silently dropped ("forgets the first").
+        // The double-paste: with recordings A then B overlapping, A's finish task can pass VoiceApp's session guard
+        // (its body started before B's press) and then call stopRecording(claiming: A). A transcribes A's audio into
+        // the local `segments`, but if B's stopRecording wrote `state.currentTranscript = segmentsB` first (B is the
+        // active session), returning the shared field handed A's finish task B's TEXT.
         //
         // The local `segments` is always exactly this audio file's transcript,
         // immune to any concurrent session's state mutation. Shared-state
@@ -1143,18 +1190,10 @@ class RecordingCoordinator {
         dictationAudioDucker.restore()
     }
 
-    func togglePause() {
-        state.isPaused.toggle()
-    }
-
     // MARK: - Fetch & Search
 
     func fetchAllMeetings() -> [Meeting] {
         (try? storage.fetchAllMeetings()) ?? []
-    }
-
-    func searchMeetings(query: String) -> [Meeting] {
-        (try? storage.searchTranscripts(query: query)) ?? []
     }
 
     /// Persist a Meeting created outside of the coordinator (e.g. from MeetingCaptureService).
@@ -1166,7 +1205,7 @@ class RecordingCoordinator {
 
     /// Transcribes a recording's parts in order and returns one timeline. Each part is decoded on its own,
     /// and its segments are shifted by the length of the parts before it. A part that is unreadable or
-    /// too short is skipped and the rest still count. The error is rethrown only when no part decoded.
+    /// too short is skipped and the rest still count. The error is rethrown when no usable segments survived.
     func transcribeAudioParts(_ parts: [URL]) async throws -> [TranscriptSegment] {
         guard let first = parts.first else { return [] }
         if !transcription.isReady {
@@ -1176,7 +1215,6 @@ class RecordingCoordinator {
         if parts.count == 1 { return try await transcription.transcribeFile(url: first) }
         var merged: [TranscriptSegment] = []
         var offset: TimeInterval = 0
-        var decodedAny = false
         var lastError: Error?
         for part in parts {
             let partOffset = offset
@@ -1188,13 +1226,12 @@ class RecordingCoordinator {
                     segments[index].endTime += partOffset
                 }
                 merged.append(contentsOf: segments)
-                decodedAny = true
             } catch {
                 lastError = error
                 vlog("[VOICE-RC] part \(part.lastPathComponent) did not transcribe: \(error.localizedDescription) — keeping the other parts")
             }
         }
-        if !decodedAny, let lastError { throw lastError }
+        if merged.isEmpty, let lastError { throw lastError }
         return merged
     }
 
@@ -1231,24 +1268,7 @@ class RecordingCoordinator {
     // Meeting row. The size-based pruner (`StorageService.pruneAudioBySize`)
     // handles long-term disk pressure on app launch.
 
-    /// Eagerly drop the retained dictation audio. Optional — the 30s deferred
-    /// cleanup catches the common case. Callers (e.g. a privacy-mode toggle)
-    /// can call this to delete sooner.
-    func releaseLastDictationAudio() {
-        lastDictationCleanupTask?.cancel()
-        lastDictationCleanupTask = nil
-        if let url = lastDictationAudioURL {
-            try? FileManager.default.removeItem(at: url)
-            lastDictationAudioURL = nil
-            vlog("[VOICE-RC] released dictation audio early: \(url.lastPathComponent)")
-        }
-    }
-
-    /// Auto-generate a meeting title from the first 5 content words of the
-    /// transcript. Filler words at the start ("um", "uh", "so", "like", "I",
-    /// "you know", "basically", "actually", "okay", "right", "well") are
-    /// stripped before picking the first 5 words so recordings don't end up
-    /// titled "Um so I was thinking".
+    /// Auto-generate a meeting title from the first 5 content words of the transcript.
     private func generateMeetingTitle() -> String {
         if let firstSegment = state.currentTranscript.first {
             let contentWords = stripFillerPrefix(firstSegment.text)
@@ -1312,11 +1332,12 @@ class RecordingCoordinator {
         }
 
         // Build the set of audio file paths referenced by existing meetings.
-        let referencedPaths: Set<String> = {
-            let meetings = (try? storage.fetchAllMeetings()) ?? []
-            return Set(meetings.compactMap { $0.audioFilePath })
-        }()
-
+        guard let meetings = try? storage.fetchAllMeetings() else {
+            vlog("[VOICE-RC] history unavailable, leaving all audio untouched")
+            return
+        }
+        await recoverWordlessEntries(meetings)
+        let referencedPaths = Set(meetings.compactMap { $0.audioFilePath })
         let referencedNames = Set(referencedPaths.map { URL(fileURLWithPath: $0).lastPathComponent.lowercased() })
         let audioDir = storage.audioDirectoryURL
         guard let entries = try? FileManager.default.contentsOfDirectory(
@@ -1330,10 +1351,10 @@ class RecordingCoordinator {
         // Pre-filter bounds (Fix 1):
         //   minSize: 9 KB  ≈ ~280ms @ 16kHz 16-bit mono — below Parakeet's
         //   ~300ms minimum; transcribeFile would throw `invalidAudioData`.
-        //   maxSize: 50 MB — anything bigger is likely corrupt/runaway and
-        //   not worth burning model time on at startup.
+        //   maxSize: 512 MB, over two hours of 32-bit 16 kHz audio. It was 50 MB,
+        //   which left any dictation past 13.6 minutes unrecovered.
         let minSize = 9 * 1024
-        let maxSize = 50 * 1024 * 1024
+        let maxSize = 512 * 1024 * 1024
         // Quarantine root + age threshold for Fix 2.
         let quarantineRoot = audioDir.appendingPathComponent("quarantine", isDirectory: true)
         let staleThreshold: TimeInterval = 7 * 24 * 60 * 60 // 7 days
@@ -1395,7 +1416,7 @@ class RecordingCoordinator {
         var quarantinedStale = 0
         var quarantinedOverflow = 0
         var orphans: [OrphanCandidate] = []
-        for (idx, candidate) in candidates.enumerated() {
+        for candidate in candidates {
             let age = now.timeIntervalSince(candidate.mtime)
             if age > staleThreshold {
                 let dayDir = quarantineRoot.appendingPathComponent(dateFormatter.string(from: candidate.mtime), isDirectory: true)
@@ -1404,7 +1425,9 @@ class RecordingCoordinator {
                 }
                 continue
             }
-            if idx >= recoveryCap {
+            // Flow heard this one and threw it out as noise. It is not a crash, so it does not come back.
+            if RecordingMarks.has(candidate.url, .rejected) { continue }
+            if orphans.count >= recoveryCap {
                 let dayDir = quarantineRoot.appendingPathComponent(dateFormatter.string(from: candidate.mtime), isDirectory: true)
                 if candidate.parts.map({ moveToQuarantine($0, dest: dayDir) }).allSatisfy({ $0 }) {
                     quarantinedOverflow += 1
@@ -1424,6 +1447,7 @@ class RecordingCoordinator {
         }
         vlog("[VOICE-RC] orphan recovery: found \(orphans.count) crashed recording(s) — transcribing")
 
+        var clipboardVersion: Int? = NSPasteboard.general.changeCount
         for orphan in orphans {
             let url = orphan.url
             // Defer per-file when the user starts using the app.
@@ -1456,8 +1480,7 @@ class RecordingCoordinator {
                     }
                     continue
                 }
-                let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
-                let modDate = (attrs?[.modificationDate] as? Date) ?? Date()
+                let modDate = orphan.mtime
                 let rawFirst = segments.first?.text ?? ""
                 let firstWords = stripFillerPrefix(rawFirst).split(separator: " ").prefix(5).joined(separator: " ")
                 let title = firstWords.isEmpty ? "Recovered dictation" : firstWords + "…"
@@ -1470,13 +1493,120 @@ class RecordingCoordinator {
                     audioFilePath: url.path,
                     kind: .dictation
                 )
-                try storage.saveMeeting(meeting)
+                guard try storage.insertRecoveredRecording(meeting) else { continue }
                 vlog("[VOICE-RC] orphan recovery: saved \(url.lastPathComponent) (\(segments.count) segments)")
+                let words = segments.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !words.isEmpty {
+                    RecentDictations.add(raw: words, polished: words, durationSeconds: Int(meeting.duration), audioFilePath: url.path)
+                    Telemetry.signal("recording.recovered", "orphan", ["words": words.split(separator: " ").count, "seconds": Int(meeting.duration)])
+                    // Newest first. Never overwrite a newer copy or a prior recovery.
+                    if Date().timeIntervalSince(modDate) < 30 * 60, !RecordingMarks.has(url, .cancelled),
+                       let version = clipboardVersion, NSPasteboard.general.changeCount == version,
+                       !state.isRecording, !state.isTranscribing {
+                        clipboardVersion = nil
+                        NSPasteboard.general.clearContents()
+                        guard NSPasteboard.general.setString(words, forType: .string) else { continue }
+                        let note = UNMutableNotificationContent()
+                        note.title = "Dictation recovered"
+                        note.body = "What you said before it stopped is on the clipboard. Paste it."
+                        try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "recovered-" + recoveredId.uuidString, content: note, trigger: nil))
+                    }
+                }
             } catch {
                 vlog("[VOICE-RC] orphan recovery: \(url.lastPathComponent) FAILED: \(error.localizedDescription) — leaving on disk")
             }
         }
         vlog("[VOICE-RC] orphan recovery: pass complete")
+    }
+
+    /// Recordings whose words could not be read yet. `VoiceApp` asks, so it never calls one of these silence.
+    private(set) var unfinished: Set<UUID> = []
+
+    private func rescue(_ id: UUID, parts: [URL], recordedAt: Date) {
+        Task { @MainActor [weak self] in
+            for wait in [5.0, 30, 120] {
+                try? await Task.sleep(for: .seconds(wait))
+                guard let self else { return }
+                while self.state.isRecording || self.state.isTranscribing { try? await Task.sleep(for: .seconds(2)) }
+                let clipboard = NSPasteboard.general.changeCount
+                let words: String
+                switch await self.recoverWords(id, parts: parts, recordedAt: recordedAt) {
+                case .words(let found): words = found
+                case .alreadyFilled: self.unfinished.remove(id); return
+                case .failed: continue
+                }
+                self.unfinished.remove(id)
+                Telemetry.signal("recording.recovered", "retry", ["words": words.split(separator: " ").count])
+                await self.offerRecovered(words, id: id, clipboardVersion: clipboard)
+                return
+            }
+        }
+    }
+
+    private enum Rescue { case words(String), alreadyFilled, failed }
+
+    /// The words of a saved recording, put in its own history entry. `failed` when it still cannot be read or is
+    /// silent, `alreadyFilled` when the entry has words by now: those always win.
+    private func recoverWords(_ id: UUID, parts: [URL], recordedAt: Date) async -> Rescue {
+        guard let first = parts.first else { return .failed }
+        // Drawings give the dictation an entry of its own before the words are known. Fill that one in.
+        if parts.count == 1, let entry = try? storage.fetchMeeting(id: id) {
+            guard DictationRecoveryRules.isWordless(entry) else { return .alreadyFilled }
+            switch await DictationRetryService.retry(id: id, storage: storage, transcription: transcription,
+                                                     formatter: TextFormatter(), onlyIfWordless: true) {
+            case .success(let words):
+                RecentDictations.add(raw: words, polished: words, audioFilePath: first.path)
+                return .words(words)
+            case .failure(.alreadyFilled), .failure(.notFound): return .alreadyFilled
+            case .failure: return .failed
+            }
+        }
+        await CohereWarmServer.shared.loadedForSavedAudio()
+        guard let segments = try? await transcribeAudioParts(parts), !segments.isEmpty else { return .failed }
+        let words = segments.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !words.isEmpty else { return .failed }
+        let opening = stripFillerPrefix(words).split(separator: " ").prefix(5).joined(separator: " ")
+        let meeting = Meeting(id: id, title: opening.isEmpty ? "Recovered dictation" : opening + "…", date: recordedAt,
+                              duration: segments.last?.endTime ?? 0, segments: segments, audioFilePath: first.path,
+                              kind: .dictation)
+        guard (try? storage.insertRecoveredRecording(meeting)) == true else { return .failed }
+        RecentDictations.add(raw: words, polished: words, durationSeconds: Int(meeting.duration), audioFilePath: first.path)
+        return .words(words)
+    }
+
+    private func offerRecovered(_ words: String, id: UUID, clipboardVersion: Int) async {
+        guard NSPasteboard.general.changeCount == clipboardVersion, !state.isRecording, !state.isTranscribing else { return }
+        NSPasteboard.general.clearContents()
+        guard NSPasteboard.general.setString(words, forType: .string) else { return }
+        let note = UNMutableNotificationContent()
+        note.title = "Dictation recovered"
+        note.body = "What you said is on the clipboard. Paste it."
+        try? await UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: "recovered-" + id.uuidString, content: note, trigger: nil))
+    }
+
+    /// Entries with drawings but no words, from the last week: read their sound again. One try per app build is
+    /// enough for a silent one, so it is not decoded at every launch.
+    private func recoverWordlessEntries(_ meetings: [Meeting]) async {
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+        let key = "wordlessEntriesTried"
+        var tried = UserDefaults.standard.dictionary(forKey: key) as? [String: String] ?? [:]
+        let waiting = meetings.filter {
+            DictationRecoveryRules.needsWords($0, now: Date(), audioFileExists: $0.audioFilePath.map(FileManager.default.fileExists) ?? false)
+                && tried[$0.id.uuidString] != build
+        }.prefix(20)
+        for entry in waiting {
+            while state.isRecording || state.isTranscribing { try? await Task.sleep(for: .seconds(2)) }
+            guard !Task.isCancelled, let path = entry.audioFilePath else { return }
+            tried[entry.id.uuidString] = build
+            switch await recoverWords(entry.id, parts: [URL(fileURLWithPath: path)], recordedAt: entry.date) {
+            case .words(let words):
+                Telemetry.signal("recording.recovered", "wordless", ["words": words.split(separator: " ").count])
+            case .alreadyFilled: Telemetry.signal("recording.recovered", "wordless_already_filled", [:])
+            case .failed: Telemetry.signal("recording.recovered", "wordless_empty", ["words": 0])
+            }
+        }
+        UserDefaults.standard.set(tried, forKey: key)
     }
 
     /// Move `url` into `dest`, creating `dest` if needed. On filename
@@ -1527,6 +1657,18 @@ class RecordingCoordinator {
         // Clear any stale text from a prior session.
         state.livePartialText = ""
         state.livePartialIsVolatile = true
+
+        // The recogniser that writes the text also says it live: the same words, sooner, and no second model in memory.
+        if CohereWarmServer.enabled, CohereWarmServer.nativeInstalled, let url = currentAudioFileURL {
+            livePartialsTask = LiveWords.follow(url) { [weak self] text in
+                guard let self, self.state.isRecording, self.state.isLocked, self.currentAudioFileURL == url else { return }
+                self.state.livePartialText = text
+                self.postLivePreview(true)
+                self.checkStopWord(in: text)
+            }
+            vlog("[VOICE-LP] Live words started")
+            return
+        }
 
         guard let models = transcription.asrModels else {
             guard transcription.admitRetainedCapture(), let sessionID = currentSessionId else { return }
@@ -1587,6 +1729,7 @@ class RecordingCoordinator {
                     if !volatile.isEmpty && volatile != confirmed { parts.append(volatile) }
                     self.state.livePartialText = parts.joined(separator: " ")
                     self.state.livePartialIsVolatile = !update.isConfirmed
+                    self.postLivePreview(update.isConfirmed)
 
                     // Stop-word detection. Check the COMBINED tail
                     // (confirmed + volatile), NOT just confirmed. The stop word
@@ -1613,6 +1756,25 @@ class RecordingCoordinator {
         vlog("[VOICE-LP] Live partials started")
     }
 
+    /// Runs the same no-model rules chain the final text gets (`finalize`), throttled to ~2 posts a second and only
+    /// on change. Confirmed updates post at once; volatile-only churn waits for the throttle, so the preview grows
+    /// steadily instead of flickering. The model polish still runs once, at the end, exactly as before. Main actor
+    /// (called inside the partials' MainActor.run).
+    @MainActor
+    private func postLivePreview(_ confirmed: Bool) {
+        guard PillLivePolishSignal.flagEnabled else { return }
+        let raw = state.livePartialText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard raw.count >= 3 else { return }
+        let now = Date()
+        guard confirmed || now.timeIntervalSince(livePreviewPostedAt) >= 0.6 else { return }
+        let end = LiveWords.end(of: raw, from: &livePreviewFrom)
+        let cleaned = LiveWords.shown(DictationTextPreparation.finalize(polished: end, formatted: end))
+        guard cleaned != livePreviewPostedText else { return }
+        livePreviewPostedText = cleaned
+        livePreviewPostedAt = now
+        PillLivePolishSignal.post(text: cleaned)
+    }
+
     /// Stop the sliding-window live preview and clear partial text.
     func stopLivePartials() {
         audioCapture.onPCMBuffer = nil
@@ -1627,6 +1789,8 @@ class RecordingCoordinator {
 
         state.livePartialText = ""
         state.livePartialIsVolatile = true
+        livePreviewPostedText = ""
+        livePreviewFrom = 0
         lastStopWordFireAt = nil
 
         vlog("[VOICE-LP] Live partials stopped")
@@ -1698,14 +1862,10 @@ class RecordingCoordinator {
         return levenshtein(candidate, target) <= tolerance
     }
 
-    /// Locate the trailing stop-word span (in `text`'s own indices) when the
-    /// text ends with a fuzzy-matched stop word/PHRASE at a word boundary.
-    /// Supports multi-word stop phrases ("over and out") by walking back a
-    /// window of N tokens, where N is the phrase's word count, and also trying
-    /// N±1 windows to absorb ASR split/merge of the phrase. The matched window
-    /// is normalized (spaces/punctuation stripped) and compared to the stop
-    /// phrase with length-scaled fuzzy tolerance. Returns the range covering
-    /// the matched word(s), or nil when there's no trailing match.
+    /// Locate the trailing stop-word span (in `text`'s own indices) when the text ends with a fuzzy-matched stop
+    /// word/PHRASE at a word boundary. The matched window is normalized (spaces/punctuation stripped) and compared to
+    /// the stop phrase with length-scaled fuzzy tolerance. Returns the range covering the matched word(s), or nil
+    /// when there's no trailing match.
     private static func matchTrailingStopWord(in text: String, stopWord: String) -> Range<String.Index>? {
         let stop = stopWord.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         guard !stop.isEmpty else { return nil }

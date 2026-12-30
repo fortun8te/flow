@@ -1,9 +1,7 @@
 // ProperNounVocabulary.swift
 //
-// Builds and persists a user-specific proper-noun vocabulary that gets
-// fed into the polish prompt and the EntityFreezer. Solves the "Wispr
-// Flow → Whisperflo" class of bug where the LLM doesn't know a term is
-// a fixed brand name and helpfully "corrects" it.
+// Builds and persists a user-specific proper-noun vocabulary that gets fed into the polish prompt and the
+// EntityFreezer.
 //
 // Sources of vocabulary (in priority order):
 //   1. Manually added terms (UserDefaults, future settings UI)
@@ -190,7 +188,7 @@ public enum ProperNounVocabulary {
 
         // ── Common first names (preserve casing)
         "Maya", "Mia", "Nathan", "Sophia", "Aiden", "Liam", "Olivia",
-        "Daniel", "Jordan", "John", "Jane", "Sarah", "Alex", "Sam",
+        "Daniel", "John", "Jane", "Sarah", "Alex", "Sam",
         "Emma", "Noah", "Ava", "Ethan", "Isabella", "Mason",
         "Lucas", "Charlotte", "Logan", "Amelia", "Oliver", "Harper",
         "Jacob", "Evelyn", "James", "Abigail", "Benjamin", "Emily",
@@ -262,10 +260,7 @@ public enum ProperNounVocabulary {
         customTerms() + UserDictionary.terms()
     }
 
-    /// Names the speech model mishears in typical dictations, mined on 22 Nov 2026 from saved
-    /// dictations and 1,530 typed T3 messages. Each heard form meant the name every time it appeared
-    /// ("Quen" 13/13, "Whisper Flow" 25/25, "T three" 17/17, "Lumi o" 63/63), and none is an ordinary
-    /// phrase on its own. Ambiguous ones stay out: "cloud" (iCloud), "codecs", "Kimmy", "dolly" alone.
+    /// Ambiguous ones stay out: "cloud" (iCloud), "codecs", "Kimmy", "vella" alone.
     static let heardNameFixes: [(heard: String, written: String)] = [
         ("whisper flow", "Wispr Flow"), ("whisperflow", "Wispr Flow"), ("whispr flow", "Wispr Flow"),
         ("wisper flow", "Wispr Flow"), ("whispr", "Wispr"),
@@ -291,13 +286,27 @@ public enum ProperNounVocabulary {
         ("vairo", "Vyro"),
         ("solvagens", "subagents"),
         ("whisper now", "WhisperNow"),
+        ("con4", "Qwen 4"), ("con 4", "Qwen 4"), ("quinn 4", "Qwen 4"), ("quen 4", "Qwen 4"), ("qwen4", "Qwen 4"),
+        ("xhot", "XHigh"), ("x-hot", "XHigh"), ("x hot", "XHigh"), ("x high", "XHigh"), ("x-high", "XHigh"),
+        ("hugging phase", "Hugging Face"), ("hugging face", "Hugging Face"), ("hugging faces", "Hugging Face"),
+        ("mini cpm5", "MiniCPM5"), ("mini cpm 5", "MiniCPM5"), ("mini cpm", "MiniCPM"),
+        ("tail scale", "Tailscale"),
+        ("dose one", "DOSE1"), ("dose 1", "DOSE1"),
     ]
+
+    /// Every one-word name Flow knows without having learned it, lowercase.
+    static let builtInNames: Set<String> = Set((seedTerms + heardNameFixes.map(\.written))
+        .filter { !$0.contains(" ") }.map { $0.lowercased() })
+
+    /// "mcp", "api": letters said one by one, never a misspelling of a word.
+    static func isAbbreviation(_ word: String) -> Bool {
+        capsAbbreviations.contains { $0.caseInsensitiveCompare(word) == .orderedSame }
+    }
 
     private static let heardNameLock = NSLock()
     nonisolated(unsafe) private static var heardNameCache: (store: URL, revision: Int, regex: NSRegularExpression?, map: [String: String])?
 
-    /// The built-in fixes plus the misheard names and phrases Flow learned from Jordan's own fixes
-    /// (AutoDictionary). Rebuilt when the learned list changes, so a new fix applies on the next dictation.
+    /// Rebuilt when the learned list changes, so a new fix applies on the next dictation.
     private static func heardNameRules(learned: AutoDictionary = .shared) -> (regex: NSRegularExpression?, map: [String: String]) {
         let revision = learned.currentRevision
         heardNameLock.lock(); defer { heardNameLock.unlock() }
@@ -314,9 +323,6 @@ public enum ProperNounVocabulary {
         return (regex, map)
     }
 
-    /// Short all-caps abbreviations Jordan says or types. Written in capitals, whatever the casing
-    /// or spacing: "asap", "a s a p" and "A.S.A.P." all become "ASAP". "ngl" stays as he typed it.
-    /// A dotted abbreviation loses its final dot only before a lowercase word ("A.S.A.P. today").
     static let capsAbbreviations: [String] = ["ASAP", "FYI", "ETA", "TBH", "IDK", "API", "UI", "MCP", "NAS", "PC",
                                               "GPU", "AI", "DM"]
 
@@ -339,12 +345,96 @@ public enum ProperNounVocabulary {
         return result
     }
 
-    /// Writes each misheard name the way Jordan spells it. Links, emails and code stay as they are.
+    /// Links, emails and code stay as they are.
     static func applyHeardNameFixes(_ text: String) -> String {
         applyHeardNameFixesUsing(text, learned: .shared)
     }
 
     static func applyHeardNameFixesUsing(_ text: String, learned: AutoDictionary) -> String {
+        let fixed = applyExactHeardNameFixes(text, learned: learned)
+        return applySoundAlikeNames(fixed, terms: current() + learned.liveNames())
+    }
+
+    // MARK: - Sound-alike multi-word names
+
+    /// Safe by construction: the first word must be heard exactly, every other word must sound the same (`soundKey`),
+    /// and single words never match.
+    static func applySoundAlikeNames(_ text: String, terms: [String]) -> String {
+        let candidates = soundAlikeTerms(terms)
+        guard !candidates.isEmpty, !text.isEmpty else { return text }
+        let ns = text as NSString
+        let tokens = wordPattern.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard tokens.count >= 2 else { return text }
+        let words = tokens.map { ns.substring(with: $0.range) }
+        let lowered = words.map { $0.lowercased() }
+        let result = NSMutableString(string: text)
+        var replacements: [(NSRange, String)] = []
+        var i = 0
+        while i < words.count {
+            var advanced = false
+            for term in candidates[lowered[i]] ?? [] where i + term.words.count <= words.count {
+                let span = i..<(i + term.words.count)
+                // Only whitespace between the words, so "Hugging. Phase" or code is left alone.
+                let range = NSRange(location: tokens[span.lowerBound].range.location,
+                                    length: NSMaxRange(tokens[span.upperBound - 1].range) - tokens[span.lowerBound].range.location)
+                let original = ns.substring(with: range)
+                guard original.allSatisfy({ $0.isLetter || $0 == " " || $0 == "'" || $0 == "’" }) else { continue }
+                let heard = Array(lowered[span])
+                // "the" proves nothing: "the end" and "the window" have the same key as "The Weeknd".
+                guard heard == term.words || (!LearnedWordRules.functionWords.contains(heard[0])
+                    && zip(heard.dropFirst(), term.keys.dropFirst()).allSatisfy({ soundKey($0) == $1 })) else { continue }
+                if original != term.written { replacements.append((range, term.written)) }
+                i += term.words.count
+                advanced = true
+                break
+            }
+            if !advanced { i += 1 }
+        }
+        for (range, written) in replacements.reversed() { result.replaceCharacters(in: range, with: written) }
+        return result as String
+    }
+
+    private struct SoundAlikeTerm { let written: String; let words: [String]; let keys: [String] }
+    private static let wordPattern = try! NSRegularExpression(pattern: #"[\p{L}'’]+"#)
+    private static let soundAlikeLock = NSLock()
+    nonisolated(unsafe) private static var soundAlikeCache: (terms: [String], map: [String: [SoundAlikeTerm]])?
+
+    private static func soundAlikeTerms(_ terms: [String]) -> [String: [SoundAlikeTerm]] {
+        soundAlikeLock.lock(); defer { soundAlikeLock.unlock() }
+        if let cache = soundAlikeCache, cache.terms == terms { return cache.map }
+        var map: [String: [SoundAlikeTerm]] = [:]
+        for term in Set(terms) {
+            let words = term.split(separator: " ").map(String.init)
+            guard words.count >= 2, words.count <= 4,
+                  words.allSatisfy({ $0.count >= 2 && $0.allSatisfy(\.isLetter) }) else { continue }
+            let lowered = words.map { $0.lowercased() }
+            map[lowered[0], default: []].append(SoundAlikeTerm(written: term, words: lowered, keys: lowered.map(soundKey)))
+        }
+        for key in map.keys { map[key]?.sort { $0.words.count > $1.words.count } }
+        soundAlikeCache = (terms, map)
+        return map
+    }
+
+    /// A small phonetic key: same key means the words sound alike in English ("phase"/"face",
+    /// "flo"/"flow", "kode"/"code"). Short on purpose; it is only compared inside a known name.
+    static func soundKey(_ word: String) -> String {
+        var s = word.lowercased().filter(\.isLetter)
+        for (a, b) in [("ph", "f"), ("ck", "k"), ("wh", "w"), ("gh", ""), ("kn", "n"), ("wr", "r"), ("qu", "kw"), ("x", "ks")] {
+            s = s.replacingOccurrences(of: a, with: b)
+        }
+        var out = ""
+        let chars = Array(s)
+        for (i, c) in chars.enumerated() {
+            var m: Character = c
+            if c == "c" { m = (i + 1 < chars.count && "eiy".contains(chars[i + 1])) ? "s" : "k" }
+            else if c == "z" { m = "s" } else if c == "q" { m = "k" } else if c == "v" { m = "f" }
+            if "aeiouyhw".contains(m) { if i == 0 { out.append("a") }; continue }
+            if out.last != m { out.append(m) }
+        }
+        return out
+    }
+
+    private static func applyExactHeardNameFixes(_ text: String, learned: AutoDictionary) -> String {
         let rules = heardNameRules(learned: learned)
         let heardNameMap = rules.map
         guard let regex = rules.regex else { return text }
@@ -362,11 +452,9 @@ public enum ProperNounVocabulary {
         return corrected == frozen.text ? text : EntityFreezer.unfreeze(corrected, entities: frozen.entities)
     }
 
-    /// True when a dictionary entry can restore a spelling. An all-lowercase entry cannot: the only thing it
-    /// could change is someone else's capitals, which is how "TikTok", "TLDR" and "TinyFix" were written back
-    /// in lowercase (four of 31 vocabulary edits, 22 Nov to 3 Dec 2026). Pasted snippets that ended up in the
-    /// list (a sentence, an email address, a link) are not spellings either. Such entries still reach the
-    /// recognizer and the cleanup model as vocabulary; they are only kept out of this replacement.
+    /// True when a dictionary entry can restore a spelling. Pasted snippets that ended up in the list (a sentence, an
+    /// email address, a link) are not spellings either. Such entries still reach the recognizer and the cleanup model
+    /// as vocabulary; they are only kept out of this replacement.
     static func restoresSpelling(_ term: String) -> Bool {
         let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 40, trimmed.contains(where: \.isUppercase) else { return false }
@@ -406,7 +494,6 @@ public enum ProperNounVocabulary {
     /// what gets STRONG priority in ASR vocabulary boosting. Sorted +
     /// deduped (case-insensitively); persisted in UserDefaults under `key`.
     public static func customTerms() -> [String] {
-        // The user's own list first, then the names Flow learned from their fixes (AutoDictionary).
         let stored = (UserDefaults.standard.array(forKey: key) as? [String] ?? []) + AutoDictionary.shared.liveNames()
         // Case-insensitive dedupe, preserving first-seen casing.
         let excluded = excludedTerms()
@@ -456,7 +543,6 @@ public enum ProperNounVocabulary {
     public static func remove(_ term: String) {
         let target = term.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !target.isEmpty else { return }
-        // A learned word he removes stays out for good.
         AutoDictionary.shared.remove(written: target)
         var stored = UserDefaults.standard.array(forKey: key) as? [String] ?? []
         let before = stored.count
@@ -485,8 +571,6 @@ public enum ProperNounVocabulary {
             }
         }
 
-        // A recurring name is evidence for the learned dictionary (AutoDictionary), which keeps the
-        // examples and dates and skips everyday words; the user's own list (`userProperNouns`) is left as the user made it.
         let stored = Set(customTerms().map { $0.lowercased() })
         let excluded = excludedTerms()
         let seeds = Set(seedTerms.map { $0.lowercased() })

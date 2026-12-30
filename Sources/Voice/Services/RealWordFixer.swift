@@ -8,23 +8,14 @@ import Foundation
 /// generation: the model only scores a short list of candidate words, and a swap needs a clear margin;
 /// a less likely slip needs a bigger one (about 1 wrong change in 2,000 words in the original bench).
 ///
-/// - Dictation: only spelling homophones (their/there/they're, your/you're, its/it's, then/than, whose/who's,
-///   affect/effect ...). A recogniser picks between sound-alike words from the audio, so the acoustic pairs
-///   (to/too/two, buy/by, sale/sell, know/now, were/we're) stay as heard: on Jordan's dictations the model
-///   got those wrong more often than right.
-/// - Opt+1 (typed text): the whole known mix-up list (form/from, to/too ...), judged after non-word typos
-///   are repaired. One-edit neighbours (the original engine's "slips" mode) were wrong 20 times and right 8
-///   times on the user's typing, so they are off.
-/// - A word with an unknown (probably misspelled) word within two words needs one more point of margin.
 ///
 /// Never touched: names and capitalised words mid-sentence, ALL CAPS, words in the user's dictionary,
 /// links, emails, paths, `code`, and any sentence that is not clearly English (Dutch stays as spoken).
 ///
-/// Speed (21 Nov 2026): every judged word in a text is scored in one batch. Each GRU step is one BLAS
-/// matrix multiply for the whole batch; the word-embedding part of every gate is computed once per
-/// distinct word, not once per step; all element-wise maths runs in vDSP; the text side is a single
-/// pass. About 1 ms for a typical dictation and under 15 ms for a 2,600-word one, also in the debug
-/// build Flow ships. Missing weights or any failure leaves the text unchanged.
+/// Each GRU step is one BLAS matrix multiply for the whole batch; the word-embedding part of every gate is computed
+/// once per distinct word, not once per step; all element-wise maths runs in vDSP; the text side is a single pass.
+/// About 1 ms for a typical dictation and under 15 ms for a 2,600-word one, also in the debug build Flow ships.
+/// Missing weights or any failure leaves the text unchanged.
 final class RealWordFixer: @unchecked Sendable {
     enum Mode: String, Sendable {
         case dictation, typed

@@ -62,7 +62,9 @@ enum PillCardStyle {
     static let padding: CGFloat = 14
     static let gap: CGFloat = 11
     /// Content width of a notice and of the Changes view.
-    static let noticeWidth: CGFloat = 300
+    static let noticeWidth: CGFloat = 288
+    /// Cards hug their words between this and `noticeWidth`.
+    static let noticeMinWidth: CGFloat = 196
     static let changesWidth: CGFloat = 340
     /// Leading circle icon.
     static let icon: CGFloat = 28
@@ -113,6 +115,11 @@ enum PillCardType {
 
 /// Measures wrapped text in lines, memoised like the rest of the pill's measuring.
 enum PillCardText {
+    /// A chip's drawn width: its words and 10 pt each side.
+    static func chipWidth(_ title: String, skin: PillSkin) -> CGFloat {
+        ceil((title as NSString).size(withAttributes: [.font: PillCardType.nsFont(skin, 11.5, .semibold)]).width) + 21
+    }
+
     static func lines(_ text: String, _ font: NSFont, width: CGFloat, maximum: Int = .max) -> Int {
         guard !text.isEmpty, width > 0 else { return 0 }
         let key = "lines|\(font.fontName)|\(font.pointSize)|\(Int(width))|\(text)"
@@ -154,10 +161,19 @@ struct PillCardModel: Equatable {
 
     // MARK: Size
 
-    /// A notice is 300 wide plus its padding, never wider than the dock allows.
+    /// As wide as its longest line or its buttons in one row, never wider than the dock allows.
     func width(skin: PillSkin, dock: PillDockEdge) -> CGFloat {
         let maxWidth = dock.isSide ? min(skin.metrics.cardMaxWidth, PillLayout.sideCardMaxWidth) : skin.metrics.cardMaxWidth
-        return min(maxWidth, PillCardStyle.noticeWidth + PillCardStyle.padding * 2)
+        func measure(_ text: String, _ size: CGFloat, _ weight: Font.Weight) -> CGFloat {
+            ceil((text as NSString).size(withAttributes: [.font: PillCardType.nsFont(skin, size, weight)]).width) + 2
+        }
+        let side = PillCardStyle.icon + PillCardStyle.gap
+        let title = measure(self.title, 13, .semibold) + PillCardStyle.ringRoom
+        let body = body.split(separator: "\n").map { measure(String($0), 12, .regular) }.max() ?? 0
+        let buttons = actions.reduce(CGFloat(0)) { $0 + measure($1.title, 11.5, .semibold) + 22 }
+            + CGFloat(max(0, actions.count - 1)) * PillCardStyle.chipGap
+        let content = min(PillCardStyle.noticeWidth, max(PillCardStyle.noticeMinWidth, side + max(title, body, buttons)))
+        return min(maxWidth, content + PillCardStyle.padding * 2)
     }
 
     func size(skin: PillSkin, dock: PillDockEdge) -> CGSize {
@@ -171,11 +187,34 @@ struct PillCardModel: Equatable {
             let bodyLines = PillCardText.lines(body.trimmingCharacters(in: .whitespacesAndNewlines), PillCardType.nsFont(skin, 12, .regular), width: textWidth, maximum: 4)
             text += PillCardStyle.textGap + CGFloat(bodyLines) * PillCardStyle.bodyLine
         }
-        if !actions.isEmpty { text += PillCardStyle.chipTop + PillCardStyle.chipHeight }
-        // A little slack: the estimate must never come out shorter than the laid-out text, or the words
-        // spill outside the glass (21 Nov 2026: "reconnected it" drawn above the card).
+        let rows = actionRows(skin: skin, width: width).count
+        if rows > 0 {
+            text += PillCardStyle.textGap + PillCardStyle.chipTop + CGFloat(rows) * PillCardStyle.chipHeight
+                + CGFloat(rows - 1) * PillCardStyle.chipGap
+        }
         let height = PillCardStyle.padding * 2 + max(PillCardStyle.icon, text) + 6
         return CGSize(width: width, height: ceil(height))
+    }
+
+    /// Fixed-size controls must fit the text column. Share the row breaks with the
+    /// size calculation so a recovery action can never disappear below the card.
+    func actionRows(skin: PillSkin, width: CGFloat) -> [[Action]] {
+        guard !actions.isEmpty else { return [] }
+        let available = width - PillCardStyle.padding * 2 - PillCardStyle.icon - PillCardStyle.gap
+        let font = PillCardType.nsFont(skin, 11.5, .semibold)
+        var rows: [[Action]] = []
+        var used: CGFloat = 0
+        for action in actions {
+            let item = ceil((action.title as NSString).size(withAttributes: [.font: font]).width) + 22
+            if rows.isEmpty || used + PillCardStyle.chipGap + item > available {
+                rows.append([action])
+                used = item
+            } else {
+                rows[rows.count - 1].append(action)
+                used += PillCardStyle.chipGap + item
+            }
+        }
+        return rows
     }
 
     // MARK: Words
@@ -189,7 +228,7 @@ struct PillCardModel: Equatable {
             if m.contains("too quiet") { return "Microphone is too quiet" }
             if m.contains("no sound") || m.contains("silence") || m.contains("muted") { return "Is your microphone muted?" }
             if m.contains("disconnect") || m.contains("device changed") { return "Microphone disconnected" }
-            if m.contains("not responding") || m.contains("permission") { return "Unable to access mic" }
+            if m.contains("not responding") || m.contains("permission") { return "Can't reach the microphone" }
             if m.contains("unavailable") || m.contains("not found") || m.contains("no microphone") { return "No microphone detected" }
             return "Microphone error"
         case .paste:
@@ -220,8 +259,8 @@ struct PillCardModel: Equatable {
         case .noSpeech: return "No speech came through your microphone."
         case .microphone:
             switch title {
-            case "No microphone detected": return "Connect one, or pick an input in Sound settings."
-            case "Unable to access mic", "Microphone disconnected": return "Reconnect it or choose another input."
+            case "No microphone detected": return "Connect one, or pick an input in Sound Settings."
+            case "Can't reach the microphone", "Microphone disconnected": return "Reconnect it or choose another input."
             case "Microphone error": return "Flow couldn't start your microphone. Try reconnecting it."
             case "Is your microphone muted?":
                 let mic = UserDefaults.standard.string(forKey: "flow.lastMicName") ?? "your microphone"
@@ -230,6 +269,7 @@ struct PillCardModel: Equatable {
             }
         default: break
         }
+        if notice.message == title { return "" }
         let prefix = title + ". "
         return notice.message.hasPrefix(prefix) ? String(notice.message.dropFirst(prefix.count)) : notice.message
     }
@@ -246,18 +286,18 @@ struct PillCardModel: Equatable {
     }
 
     private static func actions(_ notice: FlowPillNotice, title: String) -> [Action] {
-        let selectMic = Action(title: "Select microphone", kind: .post("flow.selectMicrophone", recordingID: nil))
-        let soundSettings = Action(title: "Sound settings", kind: .post("flow.openSoundSettings", recordingID: nil))
+        let selectMic = Action(title: "Select Microphone", kind: .post("flow.selectMicrophone", recordingID: nil))
+        let soundSettings = Action(title: "Sound Settings", kind: .post("flow.openSoundSettings", recordingID: nil))
         let speech = FlowPillNotice.Action.speechSettings
         var list: [Action]
         switch notice.kind {
-        case .transcription: list = [Action(title: "Open history", kind: .post("flow.openHistory", recordingID: nil))]
+        case .transcription: list = [Action(title: "Open History", kind: .post("flow.openHistory", recordingID: nil))]
         case .noSpeech: list = [selectMic, soundSettings]
         case .modelUnavailable:
             list = notice.actions.isEmpty ? [Action(title: speech.title, kind: .post(speech.notification, recordingID: nil))] : []
         case .microphone:
             switch title {
-            case "Is your microphone muted?", "Microphone is too quiet", "Unable to access mic", "Microphone disconnected":
+            case "Is your microphone muted?", "Microphone is too quiet", "Can't reach the microphone", "Microphone disconnected", "Microphone error", "No microphone detected":
                 list = [selectMic, soundSettings]
             default: list = [soundSettings]
             }
@@ -266,9 +306,9 @@ struct PillCardModel: Equatable {
         list += notice.actions.map {
             Action(title: $0.title, kind: $0.notification.isEmpty ? .close : .post($0.notification, recordingID: nil))
         }
-        if notice.recoveryText != nil { list.append(Action(title: "Copy text", primary: true, kind: .copy)) }
+        if notice.recoveryText != nil { list.append(Action(title: "Copy Text", primary: true, kind: .copy)) }
         if notice.kind == .cancelled {
-            list.append(Action(title: "Open history", kind: .post("flow.openHistory", recordingID: nil)))
+            list.append(Action(title: "Open History", kind: .post("flow.openHistory", recordingID: nil)))
             list.append(Action(title: "Undo", primary: true, kind: .post("flow.undoCancel", recordingID: nil)))
         }
         if notice.kind == .recoveredAudio {
@@ -295,21 +335,26 @@ struct PillCardContent: View {
         HStack(alignment: .top, spacing: PillCardStyle.gap) {
             PillNoticeIcon(tone: model.tone)
             VStack(alignment: .leading, spacing: PillCardStyle.textGap) {
-                Text(model.title).font(PillCardType.title(skin)).foregroundStyle(skin.palette.ink)
-                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                    .padding(.trailing, PillCardStyle.ringRoom)
+                // A label above the title, not a stray line under it.
                 if let badge = model.notice.badge {
                     Text(badge).font(PillCardType.meta(skin)).foregroundStyle(skin.palette.ink.opacity(0.5))
                 }
+                Text(model.title).font(PillCardType.title(skin)).foregroundStyle(skin.palette.ink)
+                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                    .padding(.trailing, PillCardStyle.ringRoom)
                 if !model.body.isEmpty {
                     Text(model.body.trimmingCharacters(in: .whitespacesAndNewlines)).font(PillCardType.body(skin)).foregroundStyle(skin.onBrightGlass ? Color.black.opacity(0.6) : Color.white.opacity(0.62))
                         .lineSpacing(PillCardType.leading(PillCardType.nsFont(skin, 12, .regular), line: PillCardStyle.bodyLine))
                         .lineLimit(4).fixedSize(horizontal: false, vertical: true)
                 }
                 if !model.actions.isEmpty {
-                    HStack(spacing: PillCardStyle.chipGap) {
-                        ForEach(Array(model.actions.enumerated()), id: \.offset) { _, action in
-                            PillChip(title: action.title, primary: action.primary, finished: dismiss) { run(action) }
+                    VStack(alignment: .leading, spacing: PillCardStyle.chipGap) {
+                        ForEach(Array(model.actionRows(skin: skin, width: size.width).enumerated()), id: \.offset) { _, row in
+                            HStack(spacing: PillCardStyle.chipGap) {
+                                ForEach(Array(row.enumerated()), id: \.offset) { _, action in
+                                    PillChip(title: action.title, primary: action.primary, finished: dismiss) { run(action) }
+                                }
+                            }
                         }
                     }
                     .padding(.top, PillCardStyle.chipTop)
@@ -318,7 +363,7 @@ struct PillCardContent: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(PillCardStyle.padding)
-        .frame(width: size.width, height: size.height, alignment: .topLeading)
+        .frame(width: size.width, height: size.height, alignment: .leading)
         .background {
             // Light glass over a bright screen: a quiet white veil, as the Changes card has, so dark ink reads.
             if skin.onBrightGlass {
@@ -336,6 +381,12 @@ struct PillCardContent: View {
         .onHover { inside in
             hovering = inside
             if inside { stopTimer() } else { startTimer() }
+        }
+        // The panel's own exit signal resumes it.
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("flow.pillPointerExited"))) { _ in
+            guard hovering else { return }
+            hovering = false
+            startTimer()
         }
         .onAppear(perform: startTimer)
         .onDisappear { timer?.cancel() }
@@ -401,7 +452,7 @@ struct PillNoticeIcon: View {
                 PillCheckGlyph().stroke(skin.palette.ink, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
                     .frame(width: 12, height: 9)
             case .warning:
-                PillStatusGlyph(alert: true).stroke(skin.palette.warning, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+                PillStatusGlyph(alert: true).stroke(skin.palette.ink, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
                     .frame(width: 14, height: 14)
             case .error:
                 PillStatusGlyph().stroke(skin.palette.danger, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
@@ -417,15 +468,17 @@ struct PillNoticeIcon: View {
 struct PillToneMark: View {
     let tone: PillTone
     var size: CGFloat
+    /// Nil: the skin's ink.
+    var ink: Color?
     @Environment(\.pillSkin) private var skin
     var body: some View {
         switch tone {
         case .info: EmptyView()
         case .success:
-            PillCheckGlyph().stroke(skin.palette.ink, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+            PillCheckGlyph().stroke(ink ?? skin.palette.ink, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
                 .frame(width: size * 0.75, height: size * 0.52)
         case .warning:
-            PillStatusGlyph(alert: true).stroke(skin.palette.warning, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+            PillStatusGlyph(alert: true).stroke(ink ?? skin.palette.ink, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
                 .frame(width: size, height: size)
         case .error:
             PillErrorMark()

@@ -122,6 +122,8 @@ struct FlowStateSnapshot: Equatable, Sendable {
     var micName: String
     var meetingCaptureStatus: String = "idle"
     var meetingCaptureProblem: String = ""
+    /// Unix seconds of the last caption, "" before the first. The words are in MeetingLiveCaption.file.
+    var meetingHeardAt: String = ""
     var dictationAvailability: String? = nil
     var activeSpeechModel: String? = nil
     var speechModelStatus: String? = nil
@@ -129,7 +131,8 @@ struct FlowStateSnapshot: Equatable, Sendable {
     var userInfo: [String: String] {
         var info = ["version": FlowIPC.stateVersion, "phase": phase, "meetingActive": meetingActive ? "1" : "0",
          "meetingId": meetingId, "elapsed": String(max(0, elapsed)), "micName": micName,
-         "meetingCaptureStatus": meetingCaptureStatus, "meetingCaptureProblem": meetingCaptureProblem]
+         "meetingCaptureStatus": meetingCaptureStatus, "meetingCaptureProblem": meetingCaptureProblem,
+         "meetingHeardAt": meetingHeardAt]
         info["dictationAvailability"] = dictationAvailability
         info["activeSpeechModel"] = activeSpeechModel
         info["speechModelStatus"] = speechModelStatus
@@ -232,6 +235,7 @@ final class FlowCommandListener: NSObject {
         started = true
         self.host = host
         FlowBroadcast.setLive(true)
+        MeetingLiveCaption.clear() // left over when a recording was cut off
         host.coordinator.storage.onChange = { kind in
             FlowBroadcast.changed(kind == .dictation ? "dictations" : "meetings")
         }
@@ -323,6 +327,7 @@ final class FlowCommandListener: NSObject {
             micName: micName,
             meetingCaptureStatus: state.meetingCaptureStatus,
             meetingCaptureProblem: state.meetingCaptureProblem ?? "",
+            meetingHeardAt: meeting ? state.meetingHeardAt : "",
             dictationAvailability: availability,
             activeSpeechModel: model.activeID?.rawValue ?? "",
             speechModelStatus: model.status.rawValue)
@@ -359,6 +364,7 @@ final class FlowCommandListener: NSObject {
             _ = state.activeMeetingId
             _ = state.meetingCaptureStatus
             _ = state.meetingCaptureProblem
+            _ = state.meetingHeardAt
         } onChange: { [weak self] in
             Task { @MainActor in
                 self?.observeState()

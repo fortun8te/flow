@@ -14,9 +14,7 @@
 // Each named static const lazily resolves via the helper functions
 // (`serif`, `sans`, `monoBase`), so swapping a font is one place.
 //
-// Fonts are not bundled in this file — see THIRD_PARTY.md.
-// `NSFont(name:size:)` returning nil is the macOS-correct check for
-// "font not installed" and drives the fallback cascade.
+// Fonts are not bundled in this file — that's a project.yml change.
 // ============================================================
 
 import SwiftUI
@@ -148,6 +146,9 @@ extension Font {
 
     static func flowBarNSFont(_ size: CGFloat, css: CGFloat) -> NSFont? {
         let key = "\(size)-\(css)"
+        // Words are measured off the main thread too; two threads in one dictionary is a crash.
+        flowBarLock.lock()
+        defer { flowBarLock.unlock() }
         if let cached = flowBarCache[key] { return cached }
         guard let base = NSFont(name: "Figtree", size: size) ?? NSFont(name: "Figtree-Regular", size: size) else { return nil }
         let axis = NSFontDescriptor.AttributeName(rawValue: kCTFontVariationAttribute as String)
@@ -156,6 +157,7 @@ extension Font {
         flowBarCache[key] = font
         return font
     }
+    private static let flowBarLock = NSLock()
     nonisolated(unsafe) private static var flowBarCache: [String: NSFont] = [:]
 
     static func sans(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {

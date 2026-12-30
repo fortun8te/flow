@@ -67,10 +67,8 @@ struct VoiceApp: App {
     }
 }
 
-/// Centralized gate for optional background subsystems. AppDelegate consults
-/// these helpers at startup (and on UserDefaults-change notifications) to
-/// decide whether to call `.start()` / `.enable()` on each service. Single
-/// source of truth for "should this subsystem run right now?".
+/// Centralized gate for optional background subsystems. AppDelegate consults these helpers at startup (and on
+/// UserDefaults-change notifications) to decide whether to call `.start()` / `.enable()` on each service.
 ///
 /// `privacyMode` is the master kill switch — when on, every helper returns
 /// false regardless of the per-feature flags.
@@ -81,14 +79,9 @@ enum BackgroundActivityGate {
 
     static var wakeWordEnabled: Bool {
         if privacyMode { return false }
-        // The Settings Enable toggle (`voice.wakeWordEnabled`) is the master.
-        // It must be ON *and* the mode picker must be a non-"off" value.
-        // Using AND (not OR) closes the "recording when it shouldn't" bug:
-        // when the user turns the Enable toggle OFF, `voice.wakeWordMode` can
-        // retain a stale "alwaysOn"/"activatedWindow" value (the picker is
-        // merely hidden, not reset), and an OR would keep the mic tap alive.
-        // The toggle's onChange also forces mode→"off" on disable as a second
-        // line of defense. Privacy mode still kills everything.
+        // The Settings Enable toggle (`voice.wakeWordEnabled`) is the master. It must be ON *and* the mode picker
+        // must be a non-"off" value. The toggle's onChange also forces mode→"off" on disable as a second line of
+        // defense. Privacy mode still kills everything.
         guard UserDefaults.standard.bool(forKey: "voice.wakeWordEnabled") else { return false }
         let mode = UserDefaults.standard.string(forKey: "voice.wakeWordMode") ?? "off"
         return mode != "off"
@@ -160,6 +153,14 @@ struct VoiceEntryPoint {
             return
         }
         #if DEBUG
+        if args.dropFirst().first == "--pill-studio" {
+            let picture = args.count == 3 ? URL(fileURLWithPath: args[2]) : nil
+            NSApplication.shared.setActivationPolicy(picture == nil ? .regular : .prohibited)
+            NSApplication.shared.finishLaunching()
+            PillStudio.open(picture: picture)
+            NSApplication.shared.run()
+            return
+        }
         if args.dropFirst().first == "--render-pill-inspection", args.count == 3 {
             NSApplication.shared.setActivationPolicy(.prohibited)
             NSApplication.shared.finishLaunching()
@@ -217,7 +218,7 @@ struct VoiceEntryPoint {
             return
         }
 
-        // Headless production replay for the cleanup-model data (docs/WISPR-LIKE-CLEANUP-PLAN.md).
+        // Headless production replay for the cleanup-model data (docs/archive/WISPR-LIKE-CLEANUP-PLAN.md).
         // Claims sole ownership itself: it refuses while Flow runs, except for a
         // proof of at most 5 items that opts in. See CleanupReplayHarness.swift.
         if args.count == 3, args[1] == "--cleanup-prepare" || args[1] == "--cleanup-run" {
@@ -241,7 +242,12 @@ struct VoiceEntryPoint {
             return
         }
         if args.dropFirst().first == "--check-startup" {
-            guard Bundle.module.url(forResource: "ModelManifests", withExtension: nil) != nil else {
+            #if SWIFT_PACKAGE
+            let resourceBundle = Bundle.module
+            #else
+            let resourceBundle = Bundle.main
+            #endif
+            guard resourceBundle.url(forResource: "ModelManifests", withExtension: nil) != nil else {
                 fputs("Flow backend resources are missing.\n", stderr); exit(1)
             }
             print("Flow startup check passed: sole ownership and backend resources; no models or capture started.")
@@ -603,7 +609,6 @@ struct VoiceEntryPoint {
             return
         }
 
-
         if args.dropFirst().first == "--polish-harness" {
             let dir = args.count > 2 ? args[2] : "Sources/Voice/Resources/GoldenCases"
             // Use RunLoop.main so the @MainActor task actually gets to run.
@@ -676,8 +681,7 @@ extension Notification.Name {
     /// Auto-stop is intentionally NOT done via poll — the user taps the pill to stop
     /// so that tabbing away from Chrome mid-meeting doesn't kill the capture.
     static let voiceAutoStartMeeting = Notification.Name("voice.autoStartMeeting")
-    /// Posted by the menu bar's "Stop meeting recording" item. AppDelegate
-    /// observes this and calls the existing `stopMeetingCapture()` flow.
+    /// AppDelegate observes this and calls the existing `stopMeetingCapture()` flow.
     static let voiceStopMeetingRequested = Notification.Name("voice.stopMeetingRequested")
     /// Posted by MeetingCaptureService's audio watchdog when no fresh samples
     /// have arrived for >5s while `isCapturing == true`. AppDelegate observes
@@ -690,12 +694,36 @@ extension Notification.Name {
     /// OR failure). userInfo: ["meetingId": String, "success": Bool, "error": String?].
     /// The row observes this to clear its "Transcribing…" state.
     static let voiceTranscribeMeetingFinished = Notification.Name("voice.transcribeMeetingFinished")
-    /// Posted by the BigMenu meetings empty-state "Start meeting manually"
-    /// button. AppDelegate observes this and runs the same flow as the menu
-    /// bar's "Start Meeting Recording" item so there's one code path.
     static let voiceStartMeetingManual = Notification.Name("voice.startMeetingManual")
-    /// The pill's "Not this one" on automatically caught notes: stop, keep nothing, ignore this call (30 Nov 2026).
     static let voiceDiscardMeetingRequested = Notification.Name("voice.discardMeetingRequested")
+}
+
+/// A short notice for the first failure of each kind, and a live warning
+/// until audio actually returns. A file gap cannot be undone by new samples.
+struct MeetingAudioWarnings {
+    enum Source: String {
+        case microphone, system, both, writer, recovered
+
+        var warning: String? {
+            switch self {
+            case .microphone: return "No mic audio. Check the input for this call."
+            case .system: return "Call audio disconnected. Check the meeting sound."
+            case .both: return "Both tracks are quiet. Check the mic and call audio."
+            case .writer: return "Some meeting audio may be missing."
+            case .recovered: return nil
+            }
+        }
+    }
+
+    private var seen = Set<Source>()
+    private var current: Source?
+    var warning: String? { current?.warning ?? (seen.contains(.writer) ? Source.writer.warning : nil) }
+
+    mutating func receive(_ source: Source) -> String? {
+        if source != .writer { current = source == .recovered ? nil : source }
+        guard source != .recovered, seen.insert(source).inserted else { return nil }
+        return source.warning
+    }
 }
 
 /// Lifecycle of the persisted-meetings fetch. The BigMenuWindow Meetings tab
@@ -707,12 +735,8 @@ enum MeetingsLoadState: Equatable {
     case initial
     /// A fetch is in flight. Drives the skeleton-row loader.
     case loading
-    /// At least one fetch has completed successfully. `recordingState.meetings`
-    /// is the source of truth for what to display — this state just lets the
-    /// UI know "we tried, and it worked" so empty vs. populated is unambiguous.
+    /// At least one fetch has completed successfully.
     case loaded
-    /// The fetch threw. The carried string is a short, human-readable reason
-    /// surfaced verbatim in the error view ("Couldn't load meetings — <reason>").
     case error(String)
 }
 
@@ -730,7 +754,7 @@ struct RecentDictation: Codable, Identifiable {
     /// Pre-polish formatted text. Optional so we don't break decoding of older
     /// entries written before this field existed.
     var rawText: String? = nil
-    /// Bundle ID of the app text was pasted into (e.g. "com.tinyspeck.slackmacgap").
+    /// Bundle ID of the app text was pasted into (e.g.
     var pasteTargetBundleID: String? = nil
     /// Milliseconds the Qwen3 polish stage took. Nil if polish was skipped/disabled.
     var polishMs: Int? = nil
@@ -750,12 +774,9 @@ struct RecentDictation: Codable, Identifiable {
     /// captured before this field existed. Used by the BigMenu stats row to
     /// compute words-per-minute over recent dictations.
     var durationSeconds: Int? = nil
-    /// Number of spoken punctuation/formatting commands the TextFormatter
-    /// converted to characters (period, comma, new line, exclamation, etc.).
-    /// Surfaced as "fixes made by voice" in the BigMenu stats row.
-    // NOTE: BigMenuWindow's computeStats() should sum `polishFixCount` (not
-    // `voiceCommandCount`) for the "fixes by voice" stat card. Keep this field
-    // around for back-compat but the UI now prefers polishFixCount.
+    /// Number of spoken punctuation/formatting commands the TextFormatter converted to characters (period, comma, new
+    /// line, exclamation, etc.).
+    // Keep this field around for back-compat but the UI now prefers polishFixCount.
     var voiceCommandCount: Int? = nil
     /// Number of fix-events the polish stage applied (spelling/capitalization/grammar/filler).
     /// Computed by diffing raw → polished at finishRecording time.
@@ -765,10 +786,7 @@ struct RecentDictation: Codable, Identifiable {
     var cleanupLevelUsed: String? = nil
     /// Personality preset in effect when the polish ran. "Neutral" / "Formal" / "Casual" / "Excited".
     var personalityStyleUsed: String? = nil
-    /// Engine that actually polished this dictation. Tagged by Qwen3Polisher
-    /// during polish so the history view can show "Cloud (Qwen 235B)" vs
-    /// "Local (Qwen3 4B)". Optional for back-compat with older entries.
-    /// Format: "cloud:qwen-3-235b" / "local:qwen3-4b" / "local:qwen3-1.7b" / "rules-only"
+    /// Engine that actually polished this dictation. Optional for back-compat with older entries.
     var polishEngine: String? = nil
     /// True when this dictation was CANCELLED rather than committed. Cancelled
     /// dictations are retained (audio kept on disk, transcript saved) but were
@@ -909,11 +927,7 @@ enum RecentDictations {
         let trimmed = polished.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let trimmedRaw = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Always persist `rawText` when it's non-empty (even when identical to
-        // the polished version). The History UI uses `hasPolishDiff` to gate
-        // the compare button — keeping `rawText` populated lets us surface
-        // "polish was a no-op for this one" cleanly, and means users who want
-        // to see the raw transcript always can.
+        // Always persist `rawText` when it's non-empty (even when identical to the polished version).
         let rawForStorage: String? = {
             guard let r = trimmedRaw, !r.isEmpty else { return nil }
             return r
@@ -938,8 +952,7 @@ enum RecentDictations {
         )
         let retainedTrash = items.filter { $0.deletedAt.map { Date().timeIntervalSince($0) < 7 * 24 * 3600 } ?? false }
         items = Array(items.filter { $0.deletedAt == nil }.prefix(limit)) + retainedTrash
-        // Raw per-engine ASR alternatives are kept for every item: they are training data, and the 7-day trim
-        // removed them (25 Nov 2026). The 100-item cap above still bounds the history.
+        // The 100-item cap above still bounds the history.
         save(items)
     }
 
@@ -1292,8 +1305,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var flowIsYielding = false
     private var pillReadyCheckedAt: CFTimeInterval = 0
     private var pillReadyCached = false
+    private var pillMicAllowedAt: CFTimeInterval = -.infinity
     private var flowRecoveryTask: Task<Void, Never>?
+    private let recoveryCutoff = Date()
     private var meetingNoticeGate = MeetingDetectionNoticeGate()
+    private var bridgeMeetingSource: String?
     private var meetingDetectorsRunning = false
     var statusItem: NSStatusItem?
     var overlayPanel: OverlayPanel?
@@ -1313,9 +1329,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }()
     // meetingSummarizer removed — meetings are stored as raw transcripts only.
     // Summarization / AI post-processing happens externally when needed.
-    /// Local HTTP server on port 59423 that receives signals from the
-    /// "Voice Meet Bridge" Chrome extension. Much more reliable than the
-    /// AX-based window-title polling which breaks when Voice is frontmost.
+    /// Much more reliable than the AX-based window-title polling which breaks when Voice is frontmost.
     private let meetBridgeServer = MeetBridgeServer()
     /// Native-call-app detector (Discord, Zoom, Teams, Slack huddles, FaceTime,
     /// WhatsApp, Telegram). Polls SCShareableContent + CoreAudio mic-in-use
@@ -1356,11 +1370,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     fileprivate var flowRetryInProgress = false
     private var meetingAudioImportInProgress = false
     private var meetingStartupSucceeded = false
-    /// When the running notes started, so the saved meeting is dated at its start (30 Nov 2026).
     private var meetingStartedAt: Date?
     /// The calendar video call happening when notes started, used as the title.
     private var meetingCalendarTitle: String?
-    /// "Not this one" was pressed: the stop path deletes this capture instead of saving it.
     private var meetingDiscardRequested = false
     /// 15-second grace timer that fires when MeetBridge reports the call is
     /// still active but no other participants remain. Cancelled if anyone
@@ -1400,12 +1412,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastPolishRunID: String?
     private var bigMenuWindow: NSWindow?
     private var speechSettingsWindow: NSPanel?
-    // Floor for "this is too short to bother transcribing". The hotkey state
-    // machine has its own short-tap gate at 0.35s and only fires deactivate
-    // for legitimate holds, so this is purely belt-and-suspenders against
-    // tiny lock-exit recordings (lock entered, immediately third-tapped).
-    // 0.15s comfortably distinguishes real speech from a button bounce while
-    // never rejecting a borderline-threshold PTT release after dispatch jitter.
+    // The hotkey state machine has its own short-tap gate at 0.35s and only fires deactivate for legitimate holds, so
+    // this is purely belt-and-suspenders against tiny lock-exit recordings (lock entered, immediately third-tapped).
+    // 0.15s comfortably distinguishes real speech from a button bounce while never rejecting a borderline-threshold
+    // PTT release after dispatch jitter.
     private let minRecordingDuration: TimeInterval = 0.15
     private var recordingStartedAt: Date?
 
@@ -1432,9 +1442,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// punctuation / number-formatting decisions relative to existing text.
     @ObservationIgnored private var capturedFieldContext: String?
 
-    /// The field that `capturedFieldContext` was read from. At finish, the context is
-    /// re-read only while focus is still on this same element, so text the user typed during
-    /// the dictation reaches the polisher. Otherwise the start-of-recording sample stands.
+    /// The field that `capturedFieldContext` was read from. Otherwise the start-of-recording sample stands.
     @ObservationIgnored private var capturedFieldTarget: CursorPaster.PasteTargetSnapshot?
 
     /// Rich app context (window title, focused element role, placeholder text)
@@ -1454,6 +1462,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var didShowMicPrompt = false
     private var didShowSRPrompt = false
     private var permissionWatcherTimer: Timer?
+    /// Runs while a permission card is up and retires it the moment macOS grants that permission.
+    private var permissionNoticeTimer: Timer?
     /// 0.5Hz safety tick — clears a stuck `pendingRecordingStart` if it sits
     /// true with no corresponding `isRecording` for more than 2 seconds (e.g.
     /// audio engine failed to spin up, or the user released during spin-up
@@ -1477,7 +1487,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// stop the app from opening its window + stealing focus on its own at
     /// startup. Flipped true at the very end of didFinishLaunching.
     private var didFinishLaunchingComplete = false
-    /// Non-nil only in shadow mode (voice.shadowMode, docs/WISPR-LIKE-CLEANUP-PLAN.md).
+    /// Non-nil only in shadow mode (voice.shadowMode, docs/archive/WISPR-LIKE-CLEANUP-PLAN.md).
     /// Then nothing else in this delegate is started: no pill, hotkey, sounds or paste.
     private var shadowController: ShadowModeController?
     /// All block-based NotificationCenter observers we register. We hold the
@@ -1491,6 +1501,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// Written only in the dictation finish path, right where finalText is decided.
     private var lastTranscript = LastTranscriptStore()
     private var pasteRecoveryID = UUID()
+    private var waitingDictations = WaitingDictations()
+    private var waitingDictationsTask: Task<Void, Never>?
+    private var waitingPasteMonitor: Any?
 
     /// Observers registered on `NSWorkspace.shared.notificationCenter` (sleep /
     /// wake). These live on a DIFFERENT center than `notificationTokens`, so
@@ -1524,15 +1537,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             try? await Task.sleep(for: .seconds(12))
             _ = await SharedLocalLlamaServer.reapOrphanedServers()
             await Qwen3Polisher.shared.prewarmQuickPolish()
+            CohereWarmServer.shared.prewarm()
             // The dictation model picked in PURE loads now too, so the first dictation does not fall to DOSE1.
-            if Qwen3Polisher.isEnabled { await GeneralCleanupModel.shared.prepare() }
+            if !Qwen4Local.enabled && Qwen3Polisher.isEnabled { await GeneralCleanupModel.shared.prepare() }
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil,
                                                           queue: .main) { _ in
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(8))
                 await Qwen3Polisher.shared.prewarmQuickPolish()
-                if Qwen3Polisher.isEnabled { await GeneralCleanupModel.shared.prepare() }
+                CohereWarmServer.shared.prewarm()
+                if !Qwen4Local.enabled && Qwen3Polisher.isEnabled { await GeneralCleanupModel.shared.prepare() }
             }
         }
         // Switched off in PURE: a login item or a stray launch must not show the pill,
@@ -1568,6 +1583,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self.flowRecoveryTask?.cancel()
             self.meetingStartTask?.cancel()
             self.permissionWatcherTimer?.invalidate()
+            self.permissionNoticeTimer?.invalidate()
             self.pendingPillSafetyTimer?.invalidate()
             self.callAppDetector.stop()
             self.meetBridgeServer.stop()
@@ -1584,7 +1600,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self.pasteChain?.cancel()
             self.coordinator.restoreOutputAudio()
             if self.recordingState.isCapturingMeeting || self.meetingStartTask != nil {
-                if self.recordingState.isCapturingMeeting { self.checkpointMeetingDraft() }
+                if let id = self.recordingState.activeMeetingId, let date = self.meetingStartedAt {
+                    self.checkpointMeetingDraft(id: id, startedAt: date)
+                }
                 self.stopMeetingCapture(reason: "ownershipConflict")
             }
             Task { @MainActor in
@@ -1624,11 +1642,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             print("[VOICE-MIGRATE] meetingDetectionMigratedV2: forced voice.enableMeetingDetection=false (one-time)")
         }
 
-        // One-time: force wake word OFF. Always-on wake word runs a continuous
-        // speech recognizer that nudges the system's now-playing media app
-        // (the "music starts on its own" bug). It had also re-enabled itself
-        // with the catastrophic default phrase "voice" (said constantly). Force
-        // it off once; if a user truly wants it they re-enable from Settings.
+        // One-time: force wake word OFF. It had also re-enabled itself with the catastrophic default phrase "voice"
+        // (said constantly). Force it off once; if a user truly wants it they re-enable from Settings.
         let wakeWordMigratedKey = "voice.wakeWordForcedOffV1"
         if !UserDefaults.standard.bool(forKey: wakeWordMigratedKey) {
             UserDefaults.standard.set(false, forKey: "voice.wakeWordEnabled")
@@ -1641,9 +1656,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             print("[VOICE-MIGRATE] wakeWordForcedOffV1: forced wake word OFF (one-time)")
         }
 
-        // 30 Nov 2026: Jordan asked for meeting notes that start by themselves when a call starts (like Granola).
         // Turn call detection and automatic notes on once; both stay switchable in PURE › Voice › Settings.
-        // Notes are only ever taken with the pill showing them, and "Not this one" throws a call away.
         if Bundle.main.bundleIdentifier == "com.fortun8te.flow" {
             let autoCatchKey = "voice.autoCatchMigratedV1"
             if !UserDefaults.standard.bool(forKey: autoCatchKey) {
@@ -1655,12 +1668,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             Task.detached(priority: .utility) { MeetingNotesQueue.installIfNeeded() }
         }
 
-        // Seed the user's own name (used to filter "Jordan" out of the
-        // participant list so meeting titles don't include the local user).
         // No UI yet — power users can override via `defaults write`.
         let existingUserName = UserDefaults.standard.string(forKey: "voice.userName") ?? ""
         if existingUserName.trimmingCharacters(in: .whitespaces).isEmpty {
-            UserDefaults.standard.set("Jordan", forKey: "voice.userName")
+            UserDefaults.standard.set("You", forKey: "voice.userName")
         }
 
         // Orphan-meeting recovery: any WAV files on disk whose path isn't
@@ -1689,9 +1700,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
             for orphan in orphans {
                 guard !Task.isCancelled, !self.flowIsYielding else { return }
-                let repairedPath = orphan.audioFileURL.deletingLastPathComponent()
-                    .appendingPathComponent("repair-" + orphan.audioFileURL.lastPathComponent).path
-                if savedAudioPaths.contains(repairedPath) { continue }
+                // discoverOrphanedMeetingAudio already resolves readable repair aliases.
                 if self.meetingRecovery.importOrphan(orphan) { importedCount += 1; recoveredRecordingID = orphan.id }
             }
             if importedCount > 0 {
@@ -1701,48 +1710,35 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     recordingID: importedCount == 1 ? recoveredRecordingID : nil)
             }
 
-            // Title cleanup: meetings whose row was checkpointed mid-recording
-            // but never properly finalized end up titled "Live meeting (in
-            // progress) — …" or "Recording — …" forever. Rewrite those to a
-            // clean human-readable form derived from the date + duration.
+            // Rewrite those to a clean human-readable form derived from the date + duration.
             self.cleanUpStaleMeetingTitles()
 
-            // Try to repair any WAV files whose header is broken (Voice was
-            // killed mid-write — the RIFF chunk size is still 0, so the file
-            // says "I have 0 bytes of audio" even though the data section is
-            // many megabytes). We rewrite a valid header so the audio is
-            // actually decodable before the auto-transcribe pass tries it.
+            // We rewrite a valid header so the audio is actually decodable before the auto-transcribe pass tries it.
             await self.repairBrokenWAVHeaders()
             guard !Task.isCancelled, !self.flowIsYielding else { return }
 
-            // Empty-meeting auto-recovery: re-transcribe any meeting where
-            // audio is on disk but the segments table is empty. This catches
-            // meetings broken by the pre-build-35 worker-respawn bug where
-            // chunks 2..N silently dropped. Wait for the transcription engine
-            // to be ready before kicking off, so we don't race coordinator.prepare().
-            while !self.coordinator.transcription.isReady {
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                if Task.isCancelled { return }
-            }
-            let allMeetings = self.coordinator.fetchAllMeetings()
-            // Meetings the notes worker still has queued are its job, not ours.
-            let toFix = self.meetingRecovery.automaticRetranscribeCandidates(from: allMeetings)
+            // Dictation, a call, or a requested import takes priority over an old
+            // empty recording. Wait for a quiet engine before each item. The
+            // service rechecks between audio windows and immediately before save.
+            guard await self.waitForAutomaticRecovery() else { return }
+            let toFix = self.meetingRecovery.automaticRetranscribeCandidates(from: self.coordinator.fetchAllMeetings())
                 .filter { !MeetingNotesQueue.hasPendingJob($0.id) }
             guard !toFix.isEmpty else { return }
-            print("[VOICE-RECOVERY] auto-retranscribe: \(toFix.count) empty meetings have audio on disk")
-            self.showToast("Re-transcribing \(toFix.count) meeting\(toFix.count == 1 ? "" : "s") with missing transcripts…")
             var successCount = 0
-            for m in toFix {
-                guard !Task.isCancelled, !self.flowIsYielding else { return }
-                if await self.meetingRecovery.retranscribeAutomatically(meeting: m) != nil {
+            for meeting in toFix {
+                guard await self.waitForAutomaticRecovery() else { return }
+                if MeetingNotesQueue.hasPendingJob(meeting.id) { continue }
+                if await self.meetingRecovery.retranscribeAutomatically(meeting: meeting, canContinue: { [weak self] in
+                    self?.canRecoverMeetingInBackground == true
+                }) != nil {
                     successCount += 1
                 }
             }
-            self.fetchMeetingsIntoState()
-            self.showToast("Recovered transcripts for \(successCount) of \(toFix.count) meetings.")
-            // System notification for the case where Voice ran the recovery
-            // silently in the background and the user hasn't opened BigMenu.
+            guard !Task.isCancelled, !self.flowIsYielding else { return }
             if successCount > 0 {
+                self.fetchMeetingsIntoState()
+                // Announce real recoveries once. A failed retry keeps the original
+                // recording and never shows a misleading "Recovered 0" notice.
                 MeetingNotifier.notify(
                     title: "Meeting transcripts ready",
                     body: "\(successCount) meeting\(successCount == 1 ? "" : "s") finished transcribing.",
@@ -1813,7 +1809,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // PURE's remote control and the status Flow sends back (docs/FLOW_COMMANDS.md).
         runStartupStep("flow_commands") { FlowCommandListener.shared.start(host: self) }
         runStartupStep("launch_at_login_sync") { LaunchAtLoginService.syncFromStorage() }
-        // 7 Dec 2026: load the second-opinion recognizer at launch so the first short clip ("yo") is covered.
         runStartupStep("second_opinion_prewarm") { _ = UnifiedSecondOpinion.shared.prewarm(primary: nil) }
         runStartupStep("notification_auth") { MeetingNotifier.requestAuthIfNeeded() }
         // Wire the UN delegate BEFORE any notification can land so taps on
@@ -1830,6 +1825,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
         let micOk = micStatus == .authorized
         let axOk = AXIsProcessTrusted()
+        if axOk { UserDefaults.standard.set(true, forKey: Self.everGrantedAccessibilityKey) }
         Telemetry.log("permissions.startup", properties: ["microphone": micOk, "accessibility": axOk])
         // Screen Recording is needed for meeting capture. CGPreflightScreenCaptureAccess
         // is a non-prompting check — pairs with the same handleMissingPermissions
@@ -1853,12 +1849,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Recover them now as an unsummarized meeting so nothing is lost.
         recoverCrashedMeetingIfNeeded()
 
-        // Start the Chrome extension bridge server. The "Voice Meet Bridge"
-        // extension POSTs to localhost:59423 when entering/leaving a meeting.
-        // This replaces the fragile AX window-title polling approach.
+        // Start the Chrome extension bridge server. This replaces the fragile AX window-title polling approach.
         meetBridgeServer.onMeetActive = { [weak self] active, names in
             guard let self else { return }
             if active {
+                // A background extension ping must never attach browser participants
+                // to an unrelated native call or use the foreground editor as its source.
+                guard !self.meetingStopping, !self.recordingState.isRecording, !self.recordingState.isLocked,
+                      let browser = self.bridgeMeetingSource ?? CallAppDetector.browserSource(
+                        frontmost: NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+                        active: self.callAppDetector.currentActiveBundle
+                      ) else { return }
+                if self.recordingState.isCapturingMeeting || self.meetingStartTask != nil {
+                    guard self.recordingState.meetingSourceBundleID == browser else { return }
+                }
+                self.bridgeMeetingSource = browser
                 // Capture participant names every time we hear "active=true",
                 // even if we're already capturing — later notifications often
                 // arrive after the participant tiles have rendered, so the
@@ -1919,20 +1924,24 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 // browser, so a real Meet/Zoom-web/Teams-web tab is active.
                 // Without this, the service's proof-required whitelist would
                 // refuse any browser-based capture.
-                if self.recordingState.meetingSourceBundleID == nil {
-                    self.recordingState.meetingSourceBundleID =
-                        NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-                }
+                self.recordingState.meetingSourceBundleID = browser
                 print("[MeetBridge] Meet detected with \(otherCount) other participant(s)")
                 print("[VOICE-MEET-START] reason=meetbridge participants=\(otherCount) source=chrome-extension bundle=\(self.recordingState.meetingSourceBundleID ?? "nil")")
                 self.handleDetectedMeeting(source: "meetbridge")
             } else {
                 self.meetingNoticeGate.end("meetbridge")
+                defer { self.bridgeMeetingSource = nil }
+                guard let browser = self.bridgeMeetingSource,
+                      self.recordingState.meetingSourceBundleID == browser else { return }
                 self.recordingState.isMeetingAppActive = false
+                if !self.recordingState.isCapturingMeeting && self.meetingStartTask == nil {
+                    self.recordingState.meetingSourceBundleID = nil
+                    self.recordingState.meetingParticipantNames = []
+                }
                 // The extension only sends active=false when the meeting URL
                 // is actually gone (user left the call or closed the tab) —
                 // NOT when they just switch windows. So this is safe to act on.
-                guard self.recordingState.isCapturingMeeting else { return }
+                guard self.recordingState.isCapturingMeeting || self.meetingStartTask != nil else { return }
                 print("[MeetBridge] Meet ended → auto-stopping capture")
                 self.stopMeetingCapture(reason: "meetEnded")
             }
@@ -1958,6 +1967,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // SCShareableContent.applications AND mic is in use). Mirrors the
         // Chrome bridge wiring: starts a meeting capture, with a guard so
         // we don't double-trigger if Chrome already grabbed it.
+        callAppDetector.canStart = { [weak self] in
+            guard let self else { return false }
+            return !self.flowIsYielding && !self.recordingState.isRecording && !self.recordingState.isLocked
+                && !self.meetingStopping && self.meetingStartTask == nil
+        }
         callAppDetector.onCallStateChange = { [weak self] active, bundle in
             guard let self else { return }
             if active {
@@ -1965,16 +1979,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     print("[CallAppDetector] \(bundle ?? "?") active, but capture already running — skipping")
                     return
                 }
-                // CRITICAL: ignore the detector when a dictation is running.
-                // CallAppDetector's heuristic — "known-call app is in the
-                // audio producers list AND mic is in use" — false-positives
-                // during normal dictation because:
-                //   1. The user has Discord/Slack open in the background and
-                //      it produces a notification sound while they're
-                //      dictating.
-                //   2. The mic is hot because of the dictation itself.
-                // Result: every dictation kicks off a screen-recording meeting
-                // capture. We block it here.
                 if self.recordingState.isRecording || self.recordingState.isLocked {
                     print("[CallAppDetector] \(bundle ?? "?") active, but dictation is running — ignoring")
                     return
@@ -1992,7 +1996,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 self.handleDetectedMeeting(source: "callapp:\(bundle ?? "unknown")")
             } else {
                 self.meetingNoticeGate.end("callapp:\(bundle ?? "unknown")")
+                guard self.recordingState.meetingSourceBundleID == bundle,
+                      self.bridgeMeetingSource == nil else { return }
                 self.recordingState.isMeetingAppActive = false
+                if !self.recordingState.isCapturingMeeting && self.meetingStartTask == nil {
+                    self.recordingState.meetingSourceBundleID = nil
+                }
                 guard BackgroundActivityGate.meetingDetectionEnabled, self.recordingState.isCapturingMeeting else { return }
                 // Only stop if this capture was driven by the native detector
                 // (matching bundle). If Chrome bridge took over with a
@@ -2079,12 +2088,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        // Granite 4.0 + Moonshine subprocess transcribers were disabled —
-        // their source files (GraniteTranscriber.swift / MoonshineTranscriber.swift)
-        // are not part of the Xcode project target. Parakeet v2 (built-in) is the
-        // sole transcriber for this build. Re-enable here once the files are
-        // added back to project.pbxproj.
-
         // First-run onboarding — non-blocking. The pill works without it.
         if !isEmbeddedInPURE && !UserDefaults.standard.bool(forKey: "hasSeenOnboarding") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
@@ -2113,15 +2116,34 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         pendingPillSafetyTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             guard let self else { return }
             let state = self.recordingState
-            guard state.pendingRecordingStart,
-                  let pendingAt = state.pendingRecordingStartAt,
-                  Date().timeIntervalSince(pendingAt) > 2.0,
-                  !state.isRecording else {
-                return
+            let now = Date()
+            if state.pendingRecordingStart,
+               let pendingAt = state.pendingRecordingStartAt,
+               now.timeIntervalSince(pendingAt) > 2.0,
+               !state.isRecording {
+                print("[VOICE-PILL] safety-clear: pendingRecordingStart stuck for >2s")
+                state.pendingRecordingStart = false
+                state.pendingRecordingStartAt = nil
             }
-            print("[VOICE-PILL] safety-clear: pendingRecordingStart stuck for >2s")
-            state.pendingRecordingStart = false
-            state.pendingRecordingStartAt = nil
+            // If any await inside hangs (wedged model worker, dead stream, unresponsive target app), the pill spins
+            // forever. Budgets are seconds (dictation ≤6 s of cleanup; quick polish ≤6 s), so 40 s / 75 s only ever
+            // fires on a genuine hang: force-clear and log it, instead of spinning until Flow restarts.
+            if state.transcribingCount > 0,
+               let started = state.dictationWorkStartedAt,
+               now.timeIntervalSince(started) > 40 {
+                print("[VOICE-PILL] safety-clear: transcribing stuck for \(Int(now.timeIntervalSince(started)))s, forcing count to 0")
+                Telemetry.log("pill.watchdog", properties: ["cleared": "transcribing",
+                                                            "seconds": Int(now.timeIntervalSince(started))])
+                state.transcribingCount = 0
+            }
+            if state.isPolishingSelection,
+               let started = state.polishWorkStartedAt,
+               now.timeIntervalSince(started) > 75 {
+                print("[VOICE-PILL] safety-clear: polishing stuck for \(Int(now.timeIntervalSince(started)))s, forcing off")
+                Telemetry.log("pill.watchdog", properties: ["cleared": "polishing",
+                                                            "seconds": Int(now.timeIntervalSince(started))])
+                state.isPolishingSelection = false
+            }
         }
         // Keep the timer alive during modal panels / nested run loops.
         if let timer = pendingPillSafetyTimer {
@@ -2155,8 +2177,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor
     private func emitDebugSnapshot(reason: String, failureReasons: [String] = []) {
         var extra: [String: Any] = [
-            // Cloud / Cerebras-first routing state. Raw key is masked inside
-            // Telemetry.snapshot via the "cloud_key_raw" convention.
+            // Cloud / Cerebras-first routing state.
             "cloud_enabled": CerebrasPolisher.isEnabled,
             "cloud_available": CerebrasPolisher.isAvailable,
             "cloud_key_raw": CerebrasPolisher.apiKey,
@@ -2271,15 +2292,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// tells AppKit not to try to spawn a new window for an untitled doc
     /// (we're an LSUIElement-ish app — there's nothing to spawn).
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        // FOCUS-STEAL FIX: macOS delivers a reopen event at launch in several
-        // configurations — most importantly when the app is launched at login,
-        // or relaunched while already registered. Acting on that reopen would
-        // pop the BigMenu window and pull focus away from whatever the user is
-        // typing into, which is exactly the unwanted "window opens on its own"
-        // behavior. We are a background (.accessory) menu-bar app: opening the
-        // window must be an EXPLICIT user gesture (clicking the menu-bar item /
-        // Dock icon / a menu command). So only honor a reopen once launch has
-        // fully settled — a Dock-icon click after startup still works.
+        // FOCUS-STEAL FIX: macOS delivers a reopen event at launch in several configurations — most importantly when
+        // the app is launched at login, or relaunched while already registered. We are a background (.accessory)
+        // menu-bar app: opening the window must be an EXPLICIT user gesture (clicking the menu-bar item / Dock icon /
+        // a menu command). So only honor a reopen once launch has fully settled — a Dock-icon click after startup
+        // still works.
         guard didFinishLaunchingComplete else {
             Telemetry.log("app.reopen_suppressed", properties: ["reason": "launch_in_progress"])
             return false
@@ -2313,6 +2330,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // pendingPillSafetyTimer was previously leaked across a restart-in-process.
         permissionWatcherTimer?.invalidate()
         permissionWatcherTimer = nil
+        permissionNoticeTimer?.invalidate()
+        permissionNoticeTimer = nil
         pendingPillSafetyTimer?.invalidate()
         pendingPillSafetyTimer = nil
         menuBarIconTimer?.invalidate()
@@ -2354,7 +2373,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // tear-down window can race the shutdown. synchronize() is
         // deprecated but still works and is the only synchronous flush.
         UserDefaults.standard.synchronize()
-        // (Granite / Moonshine subprocess shutdown removed — see launch comment.)
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -2378,8 +2396,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private static let pureBundleID = "local.jordan.pcmonitor.sender"
-    /// The meeting the "mic dropped" notice was last shown for, so it is said once per meeting.
-    private var lastMicDropNoticeMeeting: UUID?
+    private var meetingAudioWarnings = MeetingAudioWarnings()
+
+    private func receiveAudioWarning(_ source: MeetingAudioWarnings.Source) {
+        guard recordingState.isCapturingMeeting, recordingState.meetingCaptureStatus == "recording" else { return }
+        let notice = meetingAudioWarnings.receive(source)
+        recordingState.meetingCaptureProblem = meetingAudioWarnings.warning
+        // Meeting controls intentionally suppress regular pill notices. Keep
+        // Stop reachable, update the label in place and use a non-key panel.
+        if let notice { showCornerToast(notice) }
+        refreshMenuBarIcon()
+    }
 
     private var isEmbeddedInPURE: Bool {
         let helpers = Bundle.main.bundleURL.deletingLastPathComponent()
@@ -2394,7 +2421,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func setupMenuBar() {
-        // No cube in the menu bar while Flow lives inside PURE (Jordan, 22 Nov 2026): PURE's item covers it.
         guard !isEmbeddedInPURE else { return }
         // squareLength reserves a fixed slot — variableLength can collapse
         // to 0 width if the icon fails to load, hiding the menu bar entry.
@@ -2444,12 +2470,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         _ = MeetingCalendarService.shared
         menu.addItem(NSMenuItem.separator())
 
-        // "Stop Meeting Recording" — hidden unless a meeting capture is active.
-        // Sits at the TOP of the menu (above "History") so the user can
-        // kill an unwanted screen recording with one click, never hunting.
-        // Visibility toggled in menuWillOpen so we don't have to observe state.
-        // A `stop.circle.fill` SF symbol tinted .systemRed makes the row
-        // unmistakable when it appears.
+        // Sits at the TOP of the menu (above "History") so the user can kill an unwanted screen recording with one
+        // click, never hunting. Visibility toggled in menuWillOpen so we don't have to observe state. A
+        // `stop.circle.fill` SF symbol tinted .systemRed makes the row unmistakable when it appears.
         let stopMeetingItem = NSMenuItem(title: "Stop taking notes",
                                           action: #selector(stopMeetingFromMenu),
                                           keyEquivalent: "")
@@ -2473,10 +2496,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         menu.addItem(stopMeetingItem)
 
-        // "Start Meeting Recording" — manual trigger for solo recordings,
-        // testing, or when auto-detection doesn't fire (e.g., Discord call
-        // that the bundle detector missed). Hidden when a capture is already
-        // active. Sits right above Stop so it's the obvious lever to find.
+        // Explicitly capture one screenshot for the active meeting. This item
+        // is visible only while meeting capture is running.
+        let screenshotItem = NSMenuItem(
+            title: "Capture meeting screenshot",
+            action: #selector(captureMeetingScreenshotFromMenu),
+            keyEquivalent: ""
+        )
+        screenshotItem.target = self
+        screenshotItem.tag = MenuTag.captureScreenshot.rawValue
+        screenshotItem.isHidden = true
+        screenshotItem.image = NSImage(systemSymbolName: "camera", accessibilityDescription: "Capture meeting screenshot")
+        menu.addItem(screenshotItem)
+
+        // Hidden when a capture is already active. Sits right above Stop so it's the obvious lever to find.
         let startMeetingItem = NSMenuItem(title: "Take notes",
                                           action: #selector(startMeetingFromMenu),
                                           keyEquivalent: "")
@@ -2571,12 +2604,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// seconds-ticking tooltip). Re-create only on a key change; skip otherwise.
     private var cachedMenuIcon: (stateKey: String, image: NSImage)?
 
-    /// Schedule (or reschedule) the menu bar icon refresh timer at the
-    /// appropriate rate for the current state:
-    ///   • 1s  — recording or capturing a meeting (live state visible in icon/tooltip)
-    ///   • 5s  — idle (icon is static; tooltip is "fn to dictate")
-    /// Call this whenever the app transitions between active and idle so the
-    /// interval is always appropriate without needing to poll at 1Hz for no reason.
     func scheduleMenuBarIconTimer() {
         let isActive = recordingState.isRecording
                     || recordingState.isLocked
@@ -2606,6 +2633,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         case statusHeader = 1005
         case startMeeting = 1006
         case upcomingCall = 1007
+        case captureScreenshot = 1008
     }
 
     /// Refresh the menu bar status icon to reflect current state.
@@ -2620,7 +2648,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             symbolName = "record.circle.fill"
             let mins = recordingState.meetingDurationSeconds / 60
             let secs = recordingState.meetingDurationSeconds % 60
-            tooltip = String(format: "Flow · RECORDING MEETING %d:%02d (click to stop)", mins, secs)
+            let elapsed = String(format: "Flow · Recording meeting %d:%02d", mins, secs)
+            tooltip = elapsed + " · " + (recordingState.meetingCaptureProblem ?? "Click to stop")
         } else if recordingState.isRecording || recordingState.isLocked {
             symbolName = "cube.fill"
             tooltip = "Flow · dictating"
@@ -3049,15 +3078,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 // MARK: - FloatingMenuPanel (legacy — kept for source compatibility)
-// Was used for the borderless BigMenu popup. The BigMenu now uses a real
-// titled NSWindow, so this class isn't constructed anymore. Left in place so
-// any stray reference (e.g. old build output, downstream tooling) still
-// compiles. Safe to delete once we're sure nothing references it.
-final class FloatingMenuPanel: NSPanel {
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { false }
-    override var acceptsFirstResponder: Bool { true }
-}
 
 // MARK: - NSToolbarDelegate (BigMenu "…" overflow)
 
@@ -3103,7 +3123,7 @@ extension AppDelegate: NSMenuDelegate {
         let statusTitle: String
         if meetingActive {
             let s = recordingState.meetingDurationSeconds
-            statusTitle = String(format: "Recording meeting · %d:%02d", s / 60, s % 60)
+            statusTitle = recordingState.meetingCaptureProblem ?? String(format: "Recording meeting · %d:%02d", s / 60, s % 60)
         } else if recordingState.isRecording || recordingState.isLocked {
             statusTitle = "Dictating…"
         } else if recordingState.isTranscribing {
@@ -3121,6 +3141,8 @@ extension AppDelegate: NSMenuDelegate {
             } else if item.tag == MenuTag.startMeeting.rawValue {
                 // Start is the inverse of Stop: only visible when no capture is active.
                 item.isHidden = meetingActive
+            } else if item.tag == MenuTag.captureScreenshot.rawValue {
+                item.isHidden = !meetingActive
             } else if item.tag == MenuTag.upcomingCall.rawValue {
                 if let call = MeetingCalendarService.shared.upcoming.first(where: { $0.start > Date() }) {
                     let seconds = max(0, Int(call.start.timeIntervalSinceNow))
@@ -3137,17 +3159,42 @@ extension AppDelegate: NSMenuDelegate {
         refreshMenuBarIcon()
     }
 
-    /// "Stop meeting recording" menu bar item handler. Posts the same
-    /// notification the pill tap uses so the off-limits AppDelegate
-    /// meeting-handling code remains the single source of truth.
+    /// Posts the same notification the pill tap uses so the off-limits AppDelegate meeting-handling code remains the
+    /// single source of truth.
     @objc fileprivate func stopMeetingFromMenu() {
         NotificationCenter.default.post(name: .voiceStopMeetingRequested, object: nil)
     }
 
-    /// "Start meeting recording" menu bar item handler. Manual override
-    /// for solo recordings, testing, and any case where auto-detection
-    /// didn't fire. Bypasses the participant-count and frontmost-app
-    /// gates because the user is explicitly asking for it.
+    /// Saves one screenshot for the active meeting. The meeting ID check after
+    /// capture prevents a late image from being attached to a discarded call.
+    @objc private func captureMeetingScreenshotFromMenu() {
+        guard recordingState.isCapturingMeeting,
+              let meetingID = recordingState.activeMeetingId else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let data = try await MeetingScreenshotCapture.capturePNG()
+                guard self.recordingState.isCapturingMeeting,
+                      self.recordingState.activeMeetingId == meetingID else { return }
+                _ = try MeetingScreenshotStore().save(
+                    data: data,
+                    meetingID: meetingID,
+                    elapsed: Double(self.meetingCaptureService.durationSeconds)
+                )
+                self.showToast("Screenshot saved with meeting notes")
+                NotificationCenter.default.post(
+                    name: .voiceMeetingScreenshotFinished,
+                    object: nil,
+                    userInfo: ["meetingId": meetingID.uuidString]
+                )
+            } catch {
+                self.showToast("Couldn’t save screenshot. \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Manual override for solo recordings, testing, and any case where auto-detection didn't fire. Bypasses the
+    /// participant-count and frontmost-app gates because the user is explicitly asking for it.
     @objc fileprivate func startMeetingFromMenu() {
         if recordingState.isCapturingMeeting {
             print("[VOICE-MEET] startMeetingFromMenu — already capturing, ignoring")
@@ -3201,6 +3248,20 @@ extension AppDelegate: FlowCommandHost {
         NotificationCenter.default.post(name: .voiceTranscribeMeetingRequested,
                                         object: nil, userInfo: ["meetingId": meeting.id.uuidString])
         return .done("Meeting audio saved. Transcribing…")
+    }
+
+    private var canRecoverMeetingInBackground: Bool {
+        canImportMeetingAudio && coordinator.transcription.isReady &&
+            !recordingState.isLocked && !meetingAudioImportInProgress &&
+            !meetingCaptureService.isCapturing && recordingState.activeMeetingId == nil
+    }
+
+    private func waitForAutomaticRecovery() async -> Bool {
+        while !Task.isCancelled, !flowIsYielding {
+            if canRecoverMeetingInBackground { return true }
+            do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return false }
+        }
+        return false
     }
 
     private var canImportMeetingAudio: Bool {
@@ -3261,7 +3322,6 @@ extension AppDelegate: FlowCommandHost {
                                                 object: nil, userInfo: ["meetingId": id.uuidString])
                 return .done("Deleting the meeting")
             }
-            // 30 Nov 2026: the notes worker does it (PC when awake, else this Mac; You and Others; local notes).
             if let path = row.audioFilePath, FileManager.default.fileExists(atPath: path),
                MeetingNotesQueue.enqueue(meetingId: id, audio: URL(fileURLWithPath: path), tracks: nil,
                                          calendarTitle: nil, sourceApp: row.sourceApp) {
@@ -3296,8 +3356,6 @@ extension AppDelegate: FlowCommandHost {
             catch { return .failed("History is unavailable") }
             guard let row else { return .failed("That dictation no longer exists") }
             guard row.kind == .dictation else { return .failed("That recording is a meeting, not a dictation") }
-            // Locked to the app (14 Nov 2026): the IPC channel is unauthenticated, so any local
-            // process could send this. Jordan must confirm in Flow's own window first.
             let confirm = NSAlert()
             confirm.messageText = "Delete this dictation?"
             confirm.informativeText = "Another app asked Flow to delete it. This cannot be undone."
@@ -3305,7 +3363,7 @@ extension AppDelegate: FlowCommandHost {
             confirm.addButton(withTitle: "Keep")
             NSApp.activate(ignoringOtherApps: true)
             guard confirm.runModal() == .alertFirstButtonReturn else {
-                return .failed("Not deleted: Jordan did not confirm in Flow")
+                return .failed("Not deleted: not confirmed in Flow")
             }
             do {
                 try coordinator.storage.deleteMeeting(id: id)
@@ -3402,38 +3460,18 @@ extension AppDelegate {
             }
         }
 
-        // Mic-capture failed at meeting start. Surface a clear warning so the
-        // user knows the meeting is being recorded with system audio only —
-        // their own voice will be missing from playback. Without this they
-        // would discover it hours later.
-        let micFailedToken = NotificationCenter.default.addObserver(
-            forName: Notification.Name("voice.meetingMicFailed"),
-            object: nil,
-            queue: .main
+        let audioHealthToken = NotificationCenter.default.addObserver(
+            forName: Notification.Name("voice.meetingAudioHealth"), object: nil, queue: .main
         ) { [weak self] note in
-            let reason = (note.userInfo?["reason"] as? String) ?? "unknown reason"
-            Task { @MainActor in
-                self?.showToast("Mic capture failed (\(reason)). Recording system audio only — your voice may not be captured.")
+            guard let source = note.userInfo?["source"] as? String,
+                  let health = MeetingAudioWarnings.Source(rawValue: source),
+                  let session = note.userInfo?["session"] as? UUID else { return }
+            MainActor.assumeIsolated {
+                guard let self, self.meetingCaptureService.healthSessionID == session else { return }
+                self.receiveAudioWarning(health)
             }
         }
-        notificationTokens.append(micFailedToken)
-
-        // Mic dropped mid-meeting. The 10s health log detected zero mic
-        // samples while system audio kept flowing. Could be another app
-        // grabbing exclusive mic access, device disconnect, etc.
-        let micDroppedToken = NotificationCenter.default.addObserver(
-            forName: Notification.Name("voice.meetingMicDropped"),
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                // Say it once per meeting, not every 10 s health tick (Jordan, 21 Nov 2026: "keeps spamming").
-                guard let self, self.lastMicDropNoticeMeeting != self.recordingState.activeMeetingId else { return }
-                self.lastMicDropNoticeMeeting = self.recordingState.activeMeetingId
-                self.showToast("Mic appears to have dropped mid-meeting — your voice may be missing from the recording.")
-            }
-        }
-        notificationTokens.append(micDroppedToken)
+        notificationTokens.append(audioHealthToken)
 
         // Idle-pill context menu → "Open VOICE…"
         // BUGFIX: capture the token so applicationWillTerminate can remove it.
@@ -3466,7 +3504,6 @@ extension AppDelegate {
             MainActor.assumeIsolated { self?.openBigMenuSettings() }
         }
         notificationTokens.append(settingsToken)
-
 
         // System notification click ("Transcript ready") → open BigMenu pre-
         // scrolled + expanded to that meeting row. The MeetingNotificationDelegate
@@ -3510,7 +3547,8 @@ extension AppDelegate {
             forName: .voicePolishSelectionPressed, object: nil, queue: .main
         ) { [weak self] note in
             let quick = note.userInfo?["quick"] as? Bool ?? false
-            MainActor.assumeIsolated { self?.handlePolishSelection(quick: quick) }
+            let prompt = note.userInfo?["prompt"] as? Bool ?? false
+            MainActor.assumeIsolated { self?.handlePolishSelection(quick: quick, prompt: prompt) }
         }
         notificationTokens.append(polishToken)
 
@@ -3539,7 +3577,6 @@ extension AppDelegate {
             }
         }
         notificationTokens.append(micToken)
-
 
         // All defaults changes can include privacy mode. Reconcile only on a
         // real gate transition so unrelated settings never duplicate listeners.
@@ -3578,7 +3615,6 @@ extension AppDelegate {
         }
         notificationTokens.append(autoStartMeetingToken)
 
-        // Menu bar "Stop meeting recording" → call the existing stop flow.
         let stopMeetingToken = NotificationCenter.default.addObserver(
             forName: .voiceStopMeetingRequested,
             object: nil,
@@ -3591,7 +3627,6 @@ extension AppDelegate {
         }
         notificationTokens.append(stopMeetingToken)
 
-        // The pill's "Not this one" on caught notes.
         let discardMeetingToken = NotificationCenter.default.addObserver(
             forName: .voiceDiscardMeetingRequested,
             object: nil,
@@ -3601,9 +3636,6 @@ extension AppDelegate {
         }
         notificationTokens.append(discardMeetingToken)
 
-        // BigMenu meetings empty-state "Start meeting manually" button →
-        // same flow as the menu bar's "Start Meeting Recording" item so
-        // there's one canonical path for user-initiated meeting captures.
         let startMeetingManualToken = NotificationCenter.default.addObserver(
             forName: .voiceStartMeetingManual,
             object: nil,
@@ -3615,16 +3647,14 @@ extension AppDelegate {
         }
         notificationTokens.append(startMeetingManualToken)
 
-        // Watchdog: MeetingCaptureService posts this when no fresh audio
-        // samples have arrived for >5s while capture is supposedly active.
-        // Surface a toast so the user knows the recording may be incomplete.
+        // Writer or timeline gaps are distinct from a recoverable input outage.
         let audioStalledToken = NotificationCenter.default.addObserver(
             forName: .voiceMeetingAudioStalled,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.showToast("Meeting audio stopped unexpectedly — recording may be incomplete.")
+                self?.receiveAudioWarning(.writer)
             }
         }
         notificationTokens.append(audioStalledToken)
@@ -3725,7 +3755,7 @@ extension AppDelegate {
                         userInfo: [
                             "meetingId": idStr,
                             "success": result != nil,
-                            "error": result == nil ? "Couldn't transcribe. The audio file may be corrupted or empty." : nil as Any?
+                            "error": result == nil ? "Couldn't transcribe. The audio file may be corrupted or empty." as Any? : nil
                         ].compactMapValues { $0 }
                     )
                     // System notification — fires regardless of BigMenu state
@@ -3775,7 +3805,8 @@ extension AppDelegate {
     /// preference. Valid values: "light" / "medium" / "heavy" (see PolishLevel).
     /// When nil or unknown, the saved `polishPreset` is used.
     private func handlePolishSelection(retrying originalSelection: CursorPaster.SelectionSnapshot? = nil,
-                                       level levelName: String? = nil, quick: Bool = false) {
+                                       level levelName: String? = nil, quick: Bool = false, prompt: Bool = false) {
+        guard !fnSecureInputOn() else { return }
         guard !Self.wisprFlowRunning else {
             showToast("Polish waits while Wispr Flow is open.")
             return
@@ -3784,7 +3815,7 @@ extension AppDelegate {
         print("[VOICE-POLISH] handlePolishSelection ENTER level=\(level?.rawValue ?? "default")")
         guard AXIsProcessTrusted() else {
             print("[VOICE-POLISH] BLOCKED: AX not trusted")
-            showNotice(.permission(.accessibility))
+            showNotice(accessibilityNotice())
             return
         }
         let admission = OperationAdmission.forPolish(
@@ -3813,24 +3844,25 @@ extension AppDelegate {
             }
             selection = current
         }
-        // The user's real layout: a web editor's AX text drops blank lines, the app's own copy keeps them (29 Nov 2026).
         let text = selection.polishText
         guard !PolishTransaction.isTooLong(text) else {
             showToast("That selection is too long to polish. Select up to 6,000 characters.")
             return
         }
 
+        recordingState.polishMode = prompt ? .potato : .normal
         recordingState.polishWords = text.split(whereSeparator: \.isWhitespace).count
         recordingState.isPolishingSelection = true
         recordingState.polishDiff = nil
         let recoveryID = beginPasteRecoveryWindow()
         let quickStartedAt = ContinuousClock.now
-        let deadline = quick ? quickStartedAt + .seconds(PolishTransaction.shortcutBudgetSeconds(for: text)) : nil
-        let timing = quick ? QuickPolishTiming(words: text.split(whereSeparator: \.isWhitespace).count, at: quickStartedAt) : nil
+        let selectionBudget = Qwen4Local.selectionBudget(for: text)
+        let deadline = quick ? quickStartedAt + .seconds(selectionBudget) : nil
+        let timing = quick && !prompt ? QuickPolishTiming(words: text.split(whereSeparator: \.isWhitespace).count, at: quickStartedAt) : nil
         recordingState.polishWorkEstimate = timing?.estimate(using: quickPolishTimingHistory)
         let operationID = polishGate.begin()
         let evidenceAt = Date()
-        let saveEvidence: Bool = if quick, Opt1EvidenceLog.isEnabled, !fnSecureInputOn(), !BackgroundActivityGate.privacyMode,
+        let saveEvidence: Bool = if quick, !prompt, Opt1EvidenceLog.isEnabled, !fnSecureInputOn(), !BackgroundActivityGate.privacyMode,
                                    let element = selection.target.focusedElement {
             (AccessibilityBudget.copyAttribute(element, kAXSubroleAttribute, app: selection.target.bundleId) as? String)
                 != (kAXSecureTextFieldSubrole as String)
@@ -3842,21 +3874,31 @@ extension AppDelegate {
         let secureField = fnSecureInputOn() || (selection.target.focusedElement.flatMap {
             AccessibilityBudget.copyAttribute($0, kAXSubroleAttribute, app: selection.target.bundleId) as? String
         } == (kAXSecureTextFieldSubrole as String))
-        let run = FlowRunCollector(kind: "opt1", id: operationID.uuidString, app: selection.target.bundleId,
+        if secureField {
+            if polishGate.end(operationID) { recordingState.isPolishingSelection = false }
+            return
+        }
+        let run = FlowRunCollector(kind: prompt ? "opt2" : "opt1", id: operationID.uuidString, app: selection.target.bundleId,
                                    input: text, startedAt: evidenceAt)
         run.update {
             $0.settings = ["quick": "\(quick)", "level": level?.rawValue ?? "default",
                            "preset": level?.preset ?? PolishPreset.current.rawValue,
                            "method": selection.method, "viaCopy": "\(selection.viaCopy)",
-                           "budgetSeconds": String(format: "%.2f", PolishTransaction.shortcutBudgetSeconds(for: text))]
+                           "budgetSeconds": String(format: "%.2f", selectionBudget)]
         }
-        run.model("opt1", ReviewPolishModel.typoFixModelFile?.lastPathComponent)
+        run.model(prompt ? "opt2" : "opt1", ReviewPolishModel.typoFixModelFile?.lastPathComponent)
         polishSelectionTask = Task { @MainActor in
             var evidenceOutcome: Opt1Evidence.Outcome = .cancelled
             var evidenceOutput: String?
             var appliedText: String?
             defer {
-                if !secureField {
+                if prompt && !secureField && !BackgroundActivityGate.privacyMode {
+                    Telemetry.log("opt2.completed", properties: [
+                        "outcome": evidenceOutcome.rawValue, "elapsedMs": run.elapsedMs,
+                        "words": text.split(whereSeparator: \.isWhitespace).count
+                    ])
+                }
+                if !secureField && !prompt && !BackgroundActivityGate.privacyMode {
                     run.update { $0.settings["route"] = Qwen3Polisher.lastOpt1Route }
                     if let rejection = Qwen3Polisher.lastSelectedRejection {
                         run.decision("opt1-guard", "rejected", reason: "\(rejection)")
@@ -3864,7 +3906,7 @@ extension AppDelegate {
                     run.finish(outcome: evidenceOutcome.rawValue, output: appliedText ?? evidenceOutput)
                     self.lastPolishRunID = run.snapshot.id
                 }
-                if [.applied, .unchanged, .unconfirmed].contains(evidenceOutcome) {
+                if !prompt, [.applied, .unchanged, .unconfirmed].contains(evidenceOutcome) {
                     PillWorkTiming.recordPolish(words: text.split(whereSeparator: \.isWhitespace).count,
                                                 seconds: Double(run.elapsedMs) / 1000)
                 }
@@ -3895,7 +3937,55 @@ extension AppDelegate {
             }
 
             let polishedRaw: String?
-            if quick {
+            var promptFellBack = false
+            // What a prompt rewrite is judged against: the selection with its certain typos fixed.
+            var promptSeed = text
+            if prompt {
+                if PromptRefinement.isFollowUp(text) {
+                    self.showToast("Potato kept your short follow-up.")
+                    return
+                }
+                TypoRepair.shared.prewarm()
+                Qwen3Polisher.lastSelectedRejection = nil
+                let end = deadline ?? quickStartedAt + .seconds(selectionBudget)
+                let model = TypoFixModel.shared
+                let cleaned = await Task.detached(priority: .userInitiated) {
+                    PolishIntent.recover(text)
+                }.value
+                let spelling = PolishIntent.safe(cleaned, source: text, strict: false) ? cleaned : text
+                let seed = PromptRefinement.resolveCorrection(PromptRefinement.promptSeed(spelling))
+                promptSeed = seed
+                let direct = PromptRefinement.directEdit(seed)
+                let wait = PromptRefinement.remaining(end)
+                // Recheck the shared endpoint even on a warm start. Its slot may have expired.
+                var available = false
+                if direct == nil && wait > 0.3 {
+                    if !(await model.isRunning) { advance(.loadingModel) }
+                    available = await DictationDeadline.run(seconds: wait) { await model.prepare() } == true
+                }
+                guard !Task.isCancelled, self.polishGate.isCurrent(operationID) else { return }
+                advance(.editing)
+                let time = PromptRefinement.remaining(end)
+                let draft: String?
+                if let direct { draft = direct }
+                else if available && time > 0.2 {
+                    draft = await DictationDeadline.run(seconds: time) {
+                        await model.refinePrompt(seed, deadline: end)
+                    } ?? nil
+                } else { draft = nil }
+                guard !Task.isCancelled, self.polishGate.isCurrent(operationID) else { return }
+                advance(.checkingDraft)
+                if let draft, let accepted = PromptRefinement.accepted(draft, source: seed) {
+                    Qwen3Polisher.lastSelectedRejection = nil
+                    polishedRaw = accepted
+                } else {
+                    // Preserve a validated correction when the rewrite is rejected.
+                    let fallback = PromptRefinement.fallbackEdit(seed)
+                    promptFellBack = seed == spelling && fallback == seed
+                    polishedRaw = fallback
+                    Qwen3Polisher.lastSelectedRejection = fallback == text ? "no safe prompt rewrite" : nil
+                }
+            } else if quick {
                 let result = await FlowRunCollector.$current.withValue(run) {
                     await Qwen3Polisher.shared.polishShortcut(text, deadline: deadline,
                                                                selectionContext: selection.context, onLoading: { loading in
@@ -3921,16 +4011,42 @@ extension AppDelegate {
             }
             // Same final word pass as dictation: hesitations never reach the field. Nothing left means no change.
             let polishedWords: String? = polishedRaw.map { draft in
+                if prompt { return draft }
                 if quick, !OptOneProse.repeatedQuotes(in: text).isEmpty,
                    !OptOneProse.repeatedQuotes(in: draft).isEmpty { return draft }
-                return DictationFinalPass.apply(draft)
+                return OptOneReferee.residualSpelling(DictationFinalPass.apply(draft))
             }.flatMap { $0.isEmpty ? nil : $0 }
-            // Laid out like the selection it replaces (27 Nov 2026): its own line breaks (CRLF or LF) and its
-            // exact leading and trailing space or newline (11 of 197 runs dropped a trailing space and glued
-            // the next word on), and one line in a single-line field (a browser drops pasted breaks unspaced).
-            let polished: String? = polishedWords.map { self.cursorPaster.replacementForSelection($0, selection: selection) }
-            var madeParts = quick ? Qwen3Polisher.lastOpt1Parts : []
-            if let polishedRaw, let polished = polishedWords {
+            var spellingOnly = false
+            let strictPrompt = prompt && !promptFellBack
+            // Validate the model output before adding the user's implementation workflow.
+            // Only the exact locally composed and field-formatted text gets this route.
+            let brief = strictPrompt && ImplementationBrief.eligible(text) ? polishedWords.flatMap {
+                ImplementationBrief.compose($0, source: promptSeed)
+            } : nil
+            let formattedBrief = brief.map { self.cursorPaster.replacementForSelection($0, selection: selection) }
+            var polished = formattedBrief ?? polishedWords.map { self.cursorPaster.replacementForSelection($0, selection: selection) }
+            let checkedPrompt = strictPrompt ? polished.flatMap { value in
+                value == formattedBrief || PromptRefinement.deliveryAllowed(value, source: promptSeed) ? value : nil
+            } : nil
+            // Salvage unambiguous spelling only. Do not retry a rejected rewrite with another guess.
+            if quick, !Task.isCancelled, polished == nil || polished == text || (strictPrompt ? checkedPrompt == nil : !PolishIntent.safe(polished ?? text, source: text, strict: false)) {
+                let recovered = await Task.detached(priority: .userInitiated) {
+                    _ = TypoRepair.shared.lexicon(wait: true)
+                    return PolishIntent.recover(text)
+                }.value
+                guard !Task.isCancelled, self.polishGate.isCurrent(operationID) else { return }
+                let minimal = self.cursorPaster.replacementForSelection(recovered, selection: selection)
+                if minimal != text, PolishIntent.safe(minimal, source: text, strict: false) {
+                    spellingOnly = true
+                    Qwen3Polisher.lastSelectedRejection = nil
+                    polished = minimal
+                    evidenceOutput = minimal
+                    run.decision("intent", "spelling-only", reason: "changed constraint or literal")
+                }
+            }
+            var madeParts = strictPrompt ? [PolishPart("prompt", PolishPart.changes(text, polished ?? text))] : (quick ? Qwen3Polisher.lastOpt1Parts : [])
+            if spellingOnly { madeParts = [PolishPart("spelling", PolishPart.changes(text, polished ?? text))] }
+            if !spellingOnly, let polishedRaw, let polished = polishedWords {
                 let removed = PolishPart.changes(polishedRaw, polished)
                 if removed > 0 { madeParts.append(PolishPart("fillers", removed)) }
             }
@@ -3941,14 +4057,22 @@ extension AppDelegate {
             if quick && !UserDefaults.standard.bool(forKey: HotkeyService.quickPolishEnabledKey) { return }
             let modelSamples = timing?.samples(endingAt: ContinuousClock.now) ?? []
             // Who edited this one, shown quietly on the card and the "no changes" line.
-            let madeBy: String? = quick
+            let madeBy: String? = spellingOnly ? "Spelling" : strictPrompt ? "Potato" : quick
                 ? (TypoFixModel.isAvailable
-                    ? ModelLabel.optOne(route: Qwen3Polisher.lastOpt1Route, modelFile: ReviewPolishModel.typoFixModelFile) : nil)
+                    ? (Qwen4Local.enabled && Qwen3Polisher.lastOpt1Route == "model" ? Qwen4Local.editorName : ModelLabel.optOne(route: Qwen3Polisher.lastOpt1Route, modelFile: ReviewPolishModel.typoFixModelFile)) : nil)
                 : ModelLabel.short(PolishStatus.shared.lastEngine)
             if quick, polished == text {
-                evidenceOutcome = .unchanged
                 self.quickPolishTimingHistory.record(modelSamples)
-                self.showToast(madeBy.map { "No changes needed · " + $0 } ?? "No changes needed.")
+                // A rejected rewrite is not "already clean": say it could not improve, with the reason.
+                if let rejection = Qwen3Polisher.lastSelectedRejection {
+                    evidenceOutcome = .rejected
+                    self.showToast(self.recordingState.polishMode.rawValue + " · " + (rejection.contains("loading") || rejection.contains("complete response") ? "Model unavailable" : "Kept original to protect meaning"))
+                } else {
+                    evidenceOutcome = .unchanged
+                    let mode = self.recordingState.polishMode.rawValue
+                    let cold = !prompt && Qwen3Polisher.lastOpt1Route?.hasPrefix("rules:model-") == true
+                    self.showToast(mode + (cold ? " · Model unavailable" : " · Kept original"))
+                }
                 return
             }
             let outcome = PolishTransaction.classify(original: text, candidate: polished,
@@ -3961,6 +4085,17 @@ extension AppDelegate {
                 }
                 self.showToast(outcome.message)
                 return
+            }
+
+            if quick {
+                guard strictPrompt && !spellingOnly ? polished == checkedPrompt : PolishIntent.safe(polished, source: text, strict: false) else {
+                    evidenceOutcome = .rejected
+                    run.decision("intent", "rejected", reason: "changed constraint or literal")
+                    self.showToast(self.recordingState.polishMode.rawValue + " · Kept original to protect meaning")
+                    return
+                }
+                guard !fnSecureInputOn() else { return }
+                if prompt { advance(.applying) }
             }
 
             // Focus-drift guard: if the user switched away to another app during a slow Opt+1 run,
@@ -3985,7 +4120,7 @@ extension AppDelegate {
                                                                              "app": selection.target.bundleId ?? "unknown"])
                     self.lastPolish = nil
                     self.lastPolishEvidenceID = saveEvidence ? operationID : nil
-                    let diff = PolishDiff(original: text, polished: polished, undoAvailable: false, model: madeBy, parts: madeParts)
+                    let diff = PolishDiff(original: text, polished: polished, mode: prompt ? .potato : .normal, undoAvailable: false, model: madeBy, parts: madeParts)
                     appliedText = polished
                     run.update { $0.settings["diffID"] = diff.id.uuidString }
                     self.recordingState.polishDiff = diff
@@ -4029,12 +4164,10 @@ extension AppDelegate {
             guard self.polishGate.isCurrent(operationID), !Task.isCancelled else { return }
             if !verified {
                 let current = self.cursorPaster.currentText(of: selection.target)
-                // 23 Nov 2026: "Paste not confirmed" fired whenever AX returned no text, because nil != expected.
-                // Electron and web editors expose no readable value, so unreadable is unknown, not failed:
-                // the paste was sent, so it stays applied with no toast. Only a readable field that still
-                // holds the original text is a known failure ("Couldn't paste"). Other readable text (the user
-                // typed, or the editor rewrote it) is also unknown: no toast.
-                // A slow editor can update just after the readback deadline, so this check runs only on a read.
+                // Electron and web editors expose no readable value, so unreadable is unknown, not failed: the paste
+                // was sent, so it stays applied with no toast. Other readable text (the user typed, or the editor
+                // rewrote it) is also unknown: no toast. A slow editor can update just after the readback deadline,
+                // so this check runs only on a read.
                 if let current, !PasteFieldContext.sameFieldText(current, expectedFull) {
                     if PasteFieldContext.sameFieldText(current, selection.fullText) {
                         evidenceOutcome = .notApplied
@@ -4050,19 +4183,18 @@ extension AppDelegate {
                                                  location: selection.range.location, candidate: polished)
             }
             self.quickPolishTimingHistory.record(modelSamples)
-            let diff = PolishDiff(original: text, polished: polished, undoAvailable: true, model: madeBy, parts: madeParts)
+            let diff = PolishDiff(original: text, polished: polished, mode: prompt ? .potato : .normal, undoAvailable: true, model: madeBy, parts: madeParts)
             appliedText = polished
             run.update { $0.settings["diffID"] = diff.id.uuidString }
             self.lastPolish = LastPolish(
                 diffID: diff.id, target: selection.target, original: text,
                 candidate: fieldCandidate?.text ?? polished,
                 candidateRange: CFRange(location: selection.range.location, length: fieldCandidate?.length ?? polished.utf16.count),
-                expectedFullText: fieldCandidate == nil ? expectedFull : (readBack ?? expectedFull), quick: quick)
+                expectedFullText: fieldCandidate == nil ? expectedFull : (readBack ?? expectedFull), quick: quick, prompt: prompt)
             self.lastPolishEvidenceID = saveEvidence ? operationID : nil
             self.recordingState.polishDiff = diff
             PillHaptics.polishFinished()
-            // Auto-dictionary: a result he keeps (no Undo) is evidence for the fixes in it.
-            if !BackgroundActivityGate.privacyMode {
+            if !prompt && !BackgroundActivityGate.privacyMode {
                 CorrectionLearner.shared.trackPolish(diffID: diff.id, original: text, polished: polished, target: selection.target)
             }
         }
@@ -4095,6 +4227,7 @@ extension AppDelegate {
 
         recordingState.polishDiff = nil
         recordingState.isPolishingSelection = true
+        recordingState.polishMode = last.prompt ? .potato : .normal
         recordingState.polishWorkStage = .restoring
         let operationID = polishGate.begin()
         polishSelectionTask = Task { @MainActor in
@@ -4102,7 +4235,7 @@ extension AppDelegate {
             defer {
                 if self.polishGate.end(operationID) {
                     self.recordingState.isPolishingSelection = false
-                    if let retrySelection { self.handlePolishSelection(retrying: retrySelection, quick: last.quick) }
+                    if let retrySelection { self.handlePolishSelection(retrying: retrySelection, quick: last.quick, prompt: last.prompt) }
                 }
             }
 
@@ -4126,8 +4259,8 @@ extension AppDelegate {
                 Opt1EvidenceLog.enqueue(Opt1Evidence(operationID: id, recordedAt: .now, outcome: .undone))
             }
             // Auto-dictionary: Undo takes out every learned fix this edit made.
-            CorrectionLearner.shared.polishUndone(diffID: last.diffID, original: last.original, candidate: last.candidate)
-            if let id = self.lastPolishRunID {
+            if !last.prompt { CorrectionLearner.shared.polishUndone(diffID: last.diffID, original: last.original, candidate: last.candidate) }
+            if !last.prompt, let id = self.lastPolishRunID {
                 FlowRunLog.followup(id: id, kind: "opt1", followup: thenRetry ? "undo-and-retry" : "undo",
                                     app: last.target.bundleId)
             }
@@ -4196,20 +4329,27 @@ extension AppDelegate {
 
         if !axOk {
             startPermissionWatcher()
-            showNotice(.permission(.accessibility))
+            showNotice(accessibilityNotice())
             return
         }
 
         if !srOk { showNotice(.permission(.screenRecording)) }
     }
 
-    /// Open the System Settings → Privacy → <pane> directly. The
-    /// `x-apple.systempreferences:` URL scheme handles both legacy and
-    /// modern (System Settings) variants — macOS picks the right one.
+    /// Open the System Settings → Privacy → <pane> directly. The `x-apple.systempreferences:` URL scheme handles both
+    /// legacy and modern (System Settings) variants — macOS picks the right one. Voice Engine is a background app, so
+    /// since macOS 14 a plain open can leave System Settings behind other windows and the button looks dead.
     fileprivate func openPrivacyPane(_ anchor: String) {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)") {
-            NSWorkspace.shared.open(url)
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)") else { return }
+        NSApp.yieldActivation(toApplicationWithBundleIdentifier: "com.apple.systempreferences")
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        NSWorkspace.shared.open(url, configuration: configuration) { _, error in
+            if let error {
+                Telemetry.log("permission.open_settings_failed", properties: ["pane": anchor, "error": error.localizedDescription])
+            }
         }
+        Telemetry.log("permission.open_settings", properties: ["pane": anchor])
     }
 
     /// Detect transcripts that landed in a non-Latin script (Greek, Cyrillic,
@@ -4222,11 +4362,9 @@ extension AppDelegate {
         DictationTextPreparation.predominantlyNonLatin(text)
     }
 
-    /// Count the spoken punctuation / structural commands the TextFormatter
-    /// will turn into characters. Conservative substring count over the raw
-    /// Parakeet transcript — matches the same vocabulary the formatter checks
-    /// (period, comma, new line, exclamation, etc.). Used by the BigMenu
-    /// stats row to populate "fixes made by voice".
+    /// Count the spoken punctuation / structural commands the TextFormatter will turn into characters. Conservative
+    /// substring count over the raw Parakeet transcript — matches the same vocabulary the formatter checks (period,
+    /// comma, new line, exclamation, etc.).
     fileprivate func countVoiceCommands(in raw: String) -> Int {
         let lowered = " " + raw.lowercased() + " "
         // Multi-word phrases first so "exclamation point" isn't counted twice
@@ -4257,14 +4395,6 @@ extension AppDelegate {
     }
 
     // MARK: - Per-app personality routing
-
-    /// Map the frontmost app's bundle ID to a personality name.
-    /// Returns nil when auto-personality is disabled, the app is unknown,
-    /// or VOICE itself is frontmost. A nil return means "use the user's
-    /// current setting unchanged".
-    fileprivate func personalityForFrontmostApp() -> String? {
-        Self.autoPersonality(forBundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
-    }
 
     /// Auto-personality for an app (nil = keep the user's setting). Shared with shadow mode.
     static func autoPersonality(forBundleID bundleID: String?) -> String? {
@@ -4313,9 +4443,7 @@ extension AppDelegate {
         return (role, windowTitle, placeholder)
     }
 
-    /// Map an AX role string to a short human-readable hint, or nil if
-    /// the role isn't informative. Goal: ~2-3 words the cloud prompt can
-    /// surface as "<app>: <field type>".
+    /// Map an AX role string to a short human-readable hint, or nil if the role isn't informative.
     fileprivate static func describeAXRole(_ role: String?) -> String? {
         guard let role else { return nil }
         switch role {
@@ -4328,13 +4456,10 @@ extension AppDelegate {
         }
     }
 
-    /// Truncate a window title to keep prompt tokens bounded. Keeps the
-    /// "interesting" half (right side after " - " / " — " / " | " when
-    /// possible, since macOS apps put doc/channel/subject AFTER the app
-    /// name, e.g. "Slack | design | Maya").
+    /// Truncate a window title to keep prompt tokens bounded. Keeps the "interesting" half (right side after " - " /
+    /// " — " / " | " when possible, since macOS apps put doc/channel/subject AFTER the app name, e.g.
     fileprivate static func compactWindowTitle(_ raw: String?, maxLen: Int = 80) -> String? {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
-        // Many app titles look like "App Name — Document" or "Document - App Name".
         // Prefer the side that doesn't match the bundle's marketing name.
         let trimmed = raw.replacingOccurrences(of: "  ", with: " ")
         if trimmed.count <= maxLen { return trimmed }
@@ -4343,19 +4468,6 @@ extension AppDelegate {
     }
 
     /// Build the rich `appContextLabel` passed to the cloud polisher.
-    ///
-    /// Combines four signals into one short line the cloud model can use
-    /// to set register, length, format:
-    ///   1. Static app→string map (Slack message, email, code editor, etc.)
-    ///   2. Focused window title (channel/subject/file)
-    ///   3. Focused element role (single-line vs multi-line)
-    ///   4. Focused element placeholder ("Compose a message", "Search…")
-    ///
-    /// Examples this produces:
-    ///   - "Slack message — Slack | design (multi-line field)"
-    ///   - "email — Inbox – Re: Q3 roadmap (multi-line field, placeholder: Compose)"
-    ///   - "code editor… — VoiceApp.swift — Voice (multi-line field)"
-    ///   - "Slack message"  (when AX is denied — degrades cleanly)
     static func buildEnrichedAppContextLabel(
         bundleID: String?,
         front: NSRunningApplication?
@@ -4410,7 +4522,12 @@ extension AppDelegate {
     /// target is whatever was previous; leaving `targetAppBundleID` nil
     /// just means paste goes wherever focus lands naturally.
     fileprivate func captureTargetApp() {
-        let nextTarget = cursorPaster.captureTargetSnapshot()
+        // The coordinator already captured this press's focused element.
+        // Release and delivery still verify the destination independently.
+        let nextTarget = coordinator.currentPasteTarget ?? cursorPaster.captureTargetSnapshot()
+        capturedRichAppContext = nil
+        capturedFieldContext = nil
+        capturedFieldTarget = nil
         let sameField: Bool
         if let previous = rollingContextTarget,
            previous.bundleId == nextTarget.bundleId,
@@ -4432,11 +4549,13 @@ extension AppDelegate {
         // else: VOICE was frontmost — keep whatever `targetAppBundleID` we
         // captured previously (might still be valid from the last session)
 
-        // Sample the text-field context NOW (recording start), not at paste.
-        // At this moment the target field reliably owns AX focus. We read up
-        // to 24 chars before the cursor — enough for the polisher to detect
-        // "ends mid-sentence", "ends with period+space", "ends with bullet 2.",
-        // etc. without burning prompt tokens.
+        // Qwen's dictation editor receives only the transcript. Avoid synchronous
+        // AX reads for unused field text, window titles and placeholders on both
+        // key-down and release (the latter checks capturedFieldTarget).
+        guard !Qwen4Local.enabled else { return }
+
+        // Sample the text-field context NOW (recording start), not at paste. At this moment the target field reliably
+        // owns AX focus.
         capturedFieldTarget = cursorPaster.captureTargetSnapshot()
         capturedFieldContext = cursorPaster.sampleFieldContextBeforeCursor(length: 600)
         print("[VOICE] field context available: \(capturedFieldContext != nil)")
@@ -4452,18 +4571,6 @@ extension AppDelegate {
         )
         print("[VOICE] app context available: \(capturedRichAppContext != nil)")
 
-
-    }
-
-    /// Bring the target app back to the foreground before pasting. No-op if
-    /// it's already frontmost or if we never captured one.
-    fileprivate func restoreTargetApp() {
-        guard let id = targetAppBundleID else { return }
-        let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        guard front != id else { return }
-        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: id).first {
-            app.activate()
-        }
     }
 
     /// Poll AXIsProcessTrusted() every 1.5s. When it flips from false → true
@@ -4504,9 +4611,61 @@ extension AppDelegate {
         // cannot replace the Copy action for the same failed delivery.
         if notice.kind == .paste, notice.recoveryText == nil,
            recordingState.flowNotice?.recoveryText != nil { return }
+        if let permission = notice.permission {
+            // Ask macOS again right now: a check made earlier (at launch, before a grant) is stale.
+            if notice.isSatisfied(by: livePermissions()) {
+                Telemetry.log("permission.notice_skipped", properties: ["permission": permission.rawValue])
+                return
+            }
+            Telemetry.log("permission.notice", properties: ["permission": permission.rawValue, "title": notice.title ?? ""])
+        }
         if !notice.quiet { SoundEffects.playNotice(notice.effectiveStatus) }
         if notice.effectiveStatus != .info { PillHaptics.error() }
         recordingState.flowNotice = notice
+        if notice.permission != nil { watchPermissionNotice() }
+        if notice.permission == .accessibility { startPermissionWatcher() }
+    }
+
+    static let everGrantedAccessibilityKey = "voice.everGrantedAccessibility"
+
+    /// The Accessibility card, worded for a copy macOS stopped trusting after an update.
+    private func accessibilityNotice() -> FlowPillNotice {
+        let trusted = AXIsProcessTrusted()
+        if trusted { UserDefaults.standard.set(true, forKey: Self.everGrantedAccessibilityKey) }
+        let everGranted = UserDefaults.standard.bool(forKey: Self.everGrantedAccessibilityKey)
+        return .permission(.accessibility, reset: FlowPillNotice.accessibilityWasReset(trusted: trusted, everGranted: everGranted))
+    }
+
+    private func livePermissions() -> FlowPillNotice.LivePermissions {
+        .init(accessibility: AXIsProcessTrusted(),
+              microphone: AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+              screenRecording: CGPreflightScreenCaptureAccess())
+    }
+
+    /// While a permission card is up, check macOS once a second and take the card down as soon as
+    /// the permission is granted. Stops by itself when the card goes.
+    private func watchPermissionNotice() {
+        guard permissionNoticeTimer == nil else { return }
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                guard let notice = self.recordingState.flowNotice, let permission = notice.permission else {
+                    self.permissionNoticeTimer?.invalidate()
+                    self.permissionNoticeTimer = nil
+                    return
+                }
+                guard notice.isSatisfied(by: self.livePermissions()) else { return }
+                Telemetry.log("permission.notice_retired", properties: ["permission": permission.rawValue])
+                self.recordingState.flowNotice = nil
+                self.permissionNoticeTimer?.invalidate()
+                self.permissionNoticeTimer = nil
+                // The Accessibility watcher (started with the card) rebinds the shortcut monitors.
+                if permission == .accessibility { UserDefaults.standard.set(true, forKey: Self.everGrantedAccessibilityKey) }
+            }
+        }
+        timer.tolerance = 0.2
+        RunLoop.main.add(timer, forMode: .common)
+        permissionNoticeTimer = timer
     }
 
     /// A newer delivery owns the pill, even if an older editor replies late.
@@ -4528,6 +4687,66 @@ extension AppDelegate {
         showNotice(notice)
     }
 
+    /// Until then they are on the clipboard too.
+    private func holdUntilBack(_ text: String, app: String) {
+        waitingDictations.add(text, app: app)
+        CursorPaster.keepForManualPaste(waitingDictations.clipboardText)
+        Telemetry.log("paste.waiting", properties: ["app": app, "chars": text.count, "waiting": waitingDictations.items.count])
+        if !flowIsYielding, !recordingState.isRecording, !recordingState.pendingRecordingStart {
+            let name = NSRunningApplication.runningApplications(withBundleIdentifier: app).first?.localizedName ?? "that app"
+            var notice = FlowPillNotice(kind: .paste, message: "", quiet: true)
+            notice.title = "Goes in when you're back in \(name)"
+            notice.status = .info
+            notice.timeout = 6
+            showNotice(notice)
+        }
+        guard waitingDictationsTask == nil else { return }
+        waitingPasteMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.keyCode == 9,
+                  event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command,
+                  event.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) != Int64(ProcessInfo.processInfo.processIdentifier)
+            else { return }
+            MainActor.assumeIsolated {
+                guard let self, !self.waitingDictations.isEmpty,
+                      NSPasteboard.general.string(forType: .string) == self.waitingDictations.clipboardText else { return }
+                Telemetry.log("paste.waiting_by_hand")
+                self.waitingDictations.removeAll()
+            }
+        }
+        waitingDictationsTask = Task { @MainActor [weak self] in
+            var looks = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(200))
+                guard let self, !Task.isCancelled else { return }
+                self.waitingDictations.expire()
+                if self.waitingDictations.isEmpty { break }
+                // Two looks in a row: a pass through the app with Command-Tab is not coming back.
+                guard !self.flowIsYielding, let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+                      self.waitingDictations.contains(app: front), let field = self.cursorPaster.editableTargetNow(),
+                      field.bundleId == front else { looks = 0; continue }
+                looks += 1
+                guard looks >= 2, let words = self.waitingDictations.take(app: front) else { continue }
+                looks = 0
+                self.deliverWaiting(words, into: field, app: front)
+            }
+            guard let self else { return }
+            if let monitor = self.waitingPasteMonitor { NSEvent.removeMonitor(monitor); self.waitingPasteMonitor = nil }
+            self.waitingDictationsTask = nil
+        }
+    }
+
+    private func deliverWaiting(_ words: String, into field: CursorPaster.PasteTargetSnapshot, app: String) {
+        cursorPaster.pasteAtCursor(words, restoreClipboard: true, preFormatted: true, expectedTarget: field,
+            onDispatched: {
+                Telemetry.log("paste.waiting_delivered", properties: ["app": app, "chars": words.count])
+                SoundEffects.playDone()
+            },
+            onFailure: { [weak self] reason in
+                guard let self else { return }
+                if reason == .appChanged { self.holdUntilBack(words, app: app) } else { self.showCopiedNotice() }
+            })
+    }
+
     private func showPasteRecovery(_ text: String, id: UUID, unconfirmed: Bool = false, secureField: Bool = false,
                                    copyOnly: Bool = false) {
         guard pasteRecoveryID == id, !flowIsYielding, !recordingState.isRecording, !recordingState.pendingRecordingStart,
@@ -4540,7 +4759,7 @@ extension AppDelegate {
         showNotice(notice)
     }
 
-    /// The old corner panel, kept only for when the pill is not on screen.
+    /// Nonactivating notice when the pill is hidden or its meeting controls need to stay visible.
     fileprivate func showCornerToast(_ message: String) {
         errorDismissTask?.cancel()
 
@@ -4695,6 +4914,12 @@ extension AppDelegate: NSWindowDelegate {
 
     private func setupOverlayPanel() {
         overlayPanel = OverlayPanel(recordingState: recordingState)
+        // The pill's microphone sign asks the recorder itself, so an automatic switch halfway shows at once.
+        PillTuningWatch.shared.start()
+        PillMicWatch.source = { [weak self] in
+            guard let capture = self?.coordinator.audioCapture else { return (false, nil) }
+            return (capture.isCapturing, capture.microphoneLost ? nil : capture.activeMicrophoneName)
+        }
 
         overlayPanel?.onTap = { [weak self] in
             self?.handlePillTap()
@@ -4760,7 +4985,6 @@ extension AppDelegate: NSWindowDelegate {
             },
         ]
         notificationTokens.append(contentsOf: cardTokens)
-        // "Don't show again" on the slow-processing card.
         let delayOffToken = NotificationCenter.default.addObserver(
             forName: Notification.Name("flow.processingDelayOff"), object: nil, queue: .main
         ) { _ in UserDefaults.standard.set(true, forKey: FlowNoticeRules.processingDelayOffKey) }
@@ -4773,6 +4997,8 @@ extension AppDelegate: NSWindowDelegate {
         }
         notificationTokens.append(undoCancelToken)
 
+        overlayPanel?.canUndoDictation = { [weak self] in self?.canUndoDictation() ?? false }
+        overlayPanel?.onUndoDictation = { [weak self] in self?.undoDictation() }
         overlayPanel?.onUndoPaste = { [weak self] in
             self?.undoLastPaste()
         }
@@ -4783,6 +5009,10 @@ extension AppDelegate: NSWindowDelegate {
 
         // The pill stays invisible until dictation would actually work (see OverlayPanel.dictationReady).
         overlayPanel?.dictationReady = { [weak self] in self?.dictationReadyForPill() ?? false }
+        PillWarmGate.shared.start(transcription: coordinator.transcription) { [weak self] in
+            self?.pillReadyCheckedAt = 0
+            self?.overlayPanel?.refreshReadiness()
+        }
         overlayPanel?.showPersistent()
     }
 
@@ -4792,23 +5022,27 @@ extension AppDelegate: NSWindowDelegate {
         if now - pillReadyCheckedAt < 1.0 { return pillReadyCached }
         pillReadyCheckedAt = now
         let transcription = coordinator.transcription
-        let modelOk = transcription.isReady || transcription.modelState == .loading
-            || transcription.canLoadInstalledModel
+        let modelOk = PillWarmGate.shared.restingAllowed(legacyReady: transcription.isReady
+            || transcription.modelState == .loading || transcription.canLoadInstalledModel)
         pillReadyCached = !flowIsYielding && modelOk
-            && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+            && pillMicAllowed(now: now)
             && AXIsProcessTrusted() && !Self.wisprFlowRunning
         return pillReadyCached
+    }
+
+    /// A yes is trusted for 30 s; a no is asked again every time.
+    private func pillMicAllowed(now: CFTimeInterval) -> Bool {
+        if now - pillMicAllowedAt < 30 { return true }
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return false }
+        pillMicAllowedAt = now
+        return true
     }
 
     /// Clicking the ready mic starts hands-free dictation, matching the
     /// reference bar. The separate wand explicitly edits selected text.
     ///
-    /// The pill is ALWAYS dedicated to dictation, even while a meeting capture
-    /// is running. Meeting capture is started exclusively via the Chrome
-    /// extension MeetBridgeServer signal, and stopped via the persistent meeting
-    /// dot (right of the pill) or the menu bar's "Stop meeting recording" item.
-    /// This lets the user dictate inside a Google Meet while the meeting is
-    /// being recorded in the background.
+    /// The pill is ALWAYS dedicated to dictation, even while a meeting capture is running. This lets the user dictate
+    /// inside a Google Meet while the meeting is being recorded in the background.
     private func handlePillTap() {
         guard !flowIsYielding else { return }
         if recordingState.showingCancelledToast {
@@ -4852,7 +5086,6 @@ extension AppDelegate: NSWindowDelegate {
     private func handleDetectedMeeting(source: String) {
         guard BackgroundActivityGate.meetingDetectionEnabled, !recordingState.isCapturingMeeting else { return }
         let isFirstSource = meetingNoticeGate.begin(source)
-        // Notes never start without the pill there to show them (and to offer Stop and "Not this one").
         if UserDefaults.standard.bool(forKey: "voice.autoStartMeetings"), overlayPanel != nil {
             startMeetingCapture()
         } else if isFirstSource {
@@ -4902,6 +5135,7 @@ extension AppDelegate: NSWindowDelegate {
 
         let captureID = UUID()
         recordingState.activeMeetingId = captureID
+        meetingAudioWarnings = MeetingAudioWarnings()
         recordingState.meetingCaptureStatus = "starting"
         recordingState.meetingCaptureProblem = nil
         meetingStartupSucceeded = false
@@ -4941,8 +5175,6 @@ extension AppDelegate: NSWindowDelegate {
                 self.recordingState.meetingAutoCaught = !manual
                 self.recordingState.meetingCanDismiss = !manual
                 if !manual {
-                    // Calm start: the pill turns into the notes face with a running clock; "Not this one" sits
-                    // beside Stop for two minutes.
                     self.showToast("Meeting recording started")
                     Task { @MainActor [weak self] in
                         try? await Task.sleep(nanoseconds: 120_000_000_000)
@@ -4998,7 +5230,12 @@ extension AppDelegate: NSWindowDelegate {
                     while self.recordingState.isCapturingMeeting,
                           self.recordingState.activeMeetingId == meetingIdForCheckpoint {
                         self.recordingState.meetingDurationSeconds = self.meetingCaptureService.durationSeconds
-                        self.recordingState.meetingLiveTranscript = self.meetingCaptureService.liveTranscript
+                        let heard = self.meetingCaptureService.liveTranscript
+                        if heard.count != self.recordingState.meetingLiveTranscript.count, let line = heard.last,
+                           MeetingLiveCaption.write(line.text, meetingId: meetingIdForCheckpoint.uuidString) {
+                            self.recordingState.meetingHeardAt = String(Int(Date().timeIntervalSince1970))
+                        }
+                        self.recordingState.meetingLiveTranscript = heard
                         self.recordingState.meetingLiveTranscriptStatus = self.meetingCaptureService.liveTranscriptStatus
                         try? await Task.sleep(nanoseconds: 500_000_000)
                     }
@@ -5006,17 +5243,19 @@ extension AppDelegate: NSWindowDelegate {
                        self.recordingState.activeMeetingId == meetingIdForCheckpoint {
                         self.recordingState.meetingDurationSeconds = 0
                         self.recordingState.meetingLiveTranscript = []
+                        self.recordingState.meetingHeardAt = ""
+                        MeetingLiveCaption.clear()
                         self.recordingState.meetingLiveTranscriptStatus = ""
                     }
                 }
 
-                // Duration warnings (30/60/120 min toasts, 4h hard stop)
+                // Duration warnings and a stop before either PCM WAV approaches 2 GiB.
                 // + crash-safety checkpoint every 5 minutes.
                 Task { @MainActor in
                     var warnedAt: Set<Int> = []
                     var lastCheckpointSeconds = 0
-                    let warnMinutes = [30, 60, 120]
-                    let hardStopSeconds = 4 * 60 * 60   // 4 hours
+                    let warnMinutes = [30, 60, 120, 240, 360, 465]
+                    let hardStopSeconds = 8 * 60 * 60   // 1.84 GB per WAV at 64 KB/s
                     let checkpointInterval = 5 * 60      // checkpoint every 5 min
                     while self.recordingState.isCapturingMeeting,
                           self.recordingState.activeMeetingId == captureID {
@@ -5026,21 +5265,32 @@ extension AppDelegate: NSWindowDelegate {
                             let threshold = minutes * 60
                             if elapsed >= threshold && !warnedAt.contains(minutes) {
                                 warnedAt.insert(minutes)
+                                if minutes == 465 {
+                                    self.showToast("15 minutes until the 8-hour recording limit.")
+                                    continue
+                                }
                                 let label = minutes >= 60 ? "\(minutes / 60)h" : "\(minutes)m"
                                 self.showToast("Meeting recording: \(label)")
                             }
                         }
-                        // Hard stop at 4h.
+                        // Leave room for the archive transaction and filesystem metadata.
+                        if let audio = self.meetingCaptureService.audioFileURL,
+                           let space = try? audio.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity,
+                           space < 256 * 1024 * 1024 {
+                            self.showToast("Storage nearly full. Saving your meeting now.")
+                            self.stopMeetingCapture(reason: "lowDiskSpace")
+                            break
+                        }
                         if elapsed >= hardStopSeconds {
-                            print("[VOICE-MEETING] Hard stop: 4h limit reached")
-                            self.showToast("Meeting recording stopped — 4h limit reached.")
-                            self.stopMeetingCapture(reason: "hardLimit4h")
+                            print("[VOICE-MEETING] Hard stop: 8h limit reached")
+                            self.showToast("Meeting recording stopped — 8h limit reached.")
+                            self.stopMeetingCapture(reason: "hardLimit8h")
                             break
                         }
                         // Crash-safety: checkpoint segments to UserDefaults every 5 min.
                         if elapsed - lastCheckpointSeconds >= checkpointInterval {
                             lastCheckpointSeconds = elapsed
-                            self.checkpointMeetingDraft()
+                            self.checkpointMeetingDraft(id: meetingIdForCheckpoint, startedAt: startedAt)
                             print("[VOICE-MEETING] Draft checkpoint: \(elapsed)s elapsed")
                         }
                         try? await Task.sleep(nanoseconds: 30_000_000_000)  // check every 30s
@@ -5097,9 +5347,8 @@ extension AppDelegate: NSWindowDelegate {
         }
     }
 
-    /// Fire (or refresh) the "Voice is recording your meeting" banner.
-    /// Idempotent on the same identifier — UN replaces an existing one with
-    /// the same id, so calling this on every start is safe.
+    /// Idempotent on the same identifier — UN replaces an existing one with the same id, so calling this on every
+    /// start is safe.
     func postMeetingRecordingNotification() {
         ensureMeetingNotificationCategoryRegistered()
         let center = UNUserNotificationCenter.current()
@@ -5161,7 +5410,6 @@ extension AppDelegate: NSWindowDelegate {
         center.removePendingNotificationRequests(withIdentifiers: [AppDelegate.kMeetingActiveNotifID])
     }
 
-    /// "Not this one": stop the caught notes, keep nothing, and leave this call alone until it ends.
     private func discardMeetingCapture() {
         guard recordingState.isCapturingMeeting || meetingStartTask != nil, !meetingStopping else { return }
         callAppDetector.suppressCurrentCall()
@@ -5214,6 +5462,8 @@ extension AppDelegate: NSWindowDelegate {
             defer {
                 self.meetingStopping = false
                 self.meetingStartupSucceeded = false
+                self.recordingState.meetingSourceBundleID = nil
+                self.bridgeMeetingSource = nil
                 if self.recordingState.meetingCaptureStatus == "saving" {
                     self.recordingState.meetingCaptureStatus = "idle"
                 }
@@ -5233,9 +5483,10 @@ extension AppDelegate: NSWindowDelegate {
             let capturedTracksURL = meetingCaptureService.lastTracksFileURL
 
             if discard {
-                // The user said this wasn't a meeting: nothing is kept, not even the draft row the checkpoint saved.
                 try? coordinator.storage.deleteMeeting(id: meetingId)
-                for url in [capturedAudioURL, capturedTracksURL].compactMap({ $0 }) {
+                // A failed track writer intentionally does not advertise an incomplete WAV.
+                let sidecar = capturedTracksURL ?? capturedAudioURL.flatMap { MeetingTrackWriter.url(forMixed: $0) }
+                for url in [capturedAudioURL, sidecar].compactMap({ $0 }) {
                     try? FileManager.default.removeItem(at: url)
                 }
                 UserDefaults.standard.removeObject(forKey: crashDraftKey)
@@ -5264,7 +5515,10 @@ extension AppDelegate: NSWindowDelegate {
             // segment-estimated duration so even audio-only saves have sane duration.
             let elapsedFromService = Double(max(stopElapsed, meetingCaptureService.durationSeconds))
             let totalDuration: TimeInterval
-            if elapsedFromService > 0 {
+            let recorded = capturedAudioURL.map { RecordingCoordinator.audioDurationSeconds(of: $0) } ?? 0
+            if recorded.isFinite, recorded > 0 {
+                totalDuration = recorded
+            } else if elapsedFromService > 0 {
                 totalDuration = elapsedFromService
             } else if let last = segments.last {
                 totalDuration = last.startTime + Double(last.text.split(separator: " ").count) / 2.5
@@ -5310,14 +5564,9 @@ extension AppDelegate: NSWindowDelegate {
             let durationMinutes = Int(totalDuration) / 60
             print("[VOICE-MEET-END] duration=\(durationMinutes)m elapsedSeconds=\(stopElapsed) audioFile=\(stopAudioFile) segments=\(segments.count) stopReason=\(stopReason)")
 
-            // LAZY-TRANSCRIBE: kick off post-hoc transcription against the
-            // saved audio file. Runs in background — user gets a toast when
-            // it lands. Only fires when segments are empty (i.e. always under
-            // the new lazy path; legacy meetings that already had segments
-            // skip this).
-            // 30 Nov 2026: the notes worker transcribes on the PC when it is awake (else this Mac), splits You and
-            // Others from the two tracks, and writes the notes locally. It retries on its own; the audio is never
-            // deleted. The in-app path below stays as the fallback when the worker is unavailable.
+            // LAZY-TRANSCRIBE: kick off post-hoc transcription against the saved audio file. Runs in background —
+            // user gets a toast when it lands. It retries on its own; the audio is never deleted. The in-app path
+            // below stays as the fallback when the worker is unavailable.
             if segments.isEmpty,
                let audioPath = capturedAudioURL?.path,
                FileManager.default.fileExists(atPath: audioPath),
@@ -5358,8 +5607,6 @@ extension AppDelegate: NSWindowDelegate {
 
     // MARK: - Meeting Capture Helpers
 
-    /// Build a human title like "Night May 20th, Meet with Alice and Bob".
-    ///
     /// Title shape:
     ///   `<TimeOfDay> <Month> <DayOrdinal>[, Meet with <Names>]`
     ///
@@ -5445,11 +5692,6 @@ extension AppDelegate: NSWindowDelegate {
         }
     }
 
-    /// Format participant names for inclusion in the meeting title.
-    /// - 1 name:  "Alice"
-    /// - 2 names: "Alice and Bob"
-    /// - 3 names: "Alice, Bob, and Charlie"
-    /// - 4+ names: "Alice, Bob, and 2 others"
     private static func formatNameList(_ names: [String]) -> String {
         switch names.count {
         case 0: return ""
@@ -5526,9 +5768,6 @@ extension AppDelegate: NSWindowDelegate {
             }
         }
         // Require at least 2 occurrences to be confident it's a name.
-        // If nothing survives the stoplist + frequency filter, return [] so the
-        // caller falls back to "Night May 20th, Meet" instead of e.g.
-        // "Night May 20th, Meet with Today and Slack".
         let candidates = freq
             .filter { $0.value >= 2 }
             .sorted { $0.value > $1.value }
@@ -5543,10 +5782,18 @@ extension AppDelegate: NSWindowDelegate {
 
     /// Called every 5 minutes during a capture session. Encodes live segments
     /// to UserDefaults so a crash / power-loss doesn't lose the recording.
-    private func checkpointMeetingDraft() {
+    private struct CaptionBackup: Codable {
+        let id: UUID
+        let date: Date
+        let path: String?
+        let segments: [TranscriptSegment]
+    }
+
+    private func checkpointMeetingDraft(id: UUID, startedAt: Date) {
         let segments = meetingCaptureService.liveTranscript
         guard !segments.isEmpty else { return }
-        if let data = try? JSONEncoder().encode(segments) {
+        let backup = CaptionBackup(id: id, date: startedAt, path: meetingCaptureService.audioFileURL?.path, segments: segments)
+        if let data = try? JSONEncoder().encode(backup) {
             UserDefaults.standard.set(data, forKey: crashDraftKey)
         }
     }
@@ -5554,8 +5801,9 @@ extension AppDelegate: NSWindowDelegate {
     /// Called on next launch. If a crash draft exists, recover it as a
     /// saved (unsummarized) meeting and clear the draft.
     private func recoverCrashedMeetingIfNeeded() {
-        guard let data = UserDefaults.standard.data(forKey: crashDraftKey),
-              let segments = try? JSONDecoder().decode([TranscriptSegment].self, from: data),
+        guard let data = UserDefaults.standard.data(forKey: crashDraftKey) else { return }
+        let backup = try? JSONDecoder().decode(CaptionBackup.self, from: data)
+        guard let segments = backup?.segments ?? (try? JSONDecoder().decode([TranscriptSegment].self, from: data)),
               !segments.isEmpty else { return }
 
         let title = generateMeetingTitle(from: segments) + " (recovered)"
@@ -5563,14 +5811,25 @@ extension AppDelegate: NSWindowDelegate {
             $0.startTime + Double($0.text.split(separator: " ").count) / 2.5
         } ?? 0
 
-        let meeting = Meeting(
-            id: UUID(),
-            title: title,
-            date: Date(),
-            duration: totalDuration,
-            segments: segments,
-            kind: .meeting
-        )
+        var meeting = Meeting(id: backup?.id ?? UUID(), title: title, date: backup?.date ?? Date(),
+                              duration: totalDuration, segments: segments, audioFilePath: backup?.path, kind: .meeting)
+        if let backup {
+            do {
+                if let saved = try coordinator.storage.fetchMeeting(id: backup.id) {
+                    // Keep the durable row eligible for full retranscription. Partial captions
+                    // are a last resort when the recording cannot be read.
+                    if !saved.segments.isEmpty || saved.audioFilePath.map({
+                        RecordingCoordinator.audioDurationSeconds(of: URL(fileURLWithPath: $0)) > 0
+                    }) == true {
+                        UserDefaults.standard.removeObject(forKey: crashDraftKey)
+                        return
+                    }
+                    meeting = saved
+                    meeting.segments = segments
+                    meeting.duration = max(saved.duration, totalDuration)
+                }
+            } catch { return }
+        }
         guard saveMeetingToStorage(meeting) else {
             showToast("Couldn’t save recovered meeting. It will remain available for recovery.")
             return
@@ -5593,15 +5852,6 @@ extension AppDelegate: NSWindowDelegate {
         }
     }
 
-    /// Single funnel for "(re)read meetings from disk and push into UI state".
-    ///
-    /// Calls the *throwing* `storage.fetchAllMeetings()` directly so it can
-    /// distinguish between "read returned zero rows" (.loaded with empty array
-    /// → empty-state UI) and "read threw" (.error with the underlying message
-    /// → error-state UI with Retry). The error path is what the BigMenuWindow
-    /// Meetings tab surfaces — without this, every storage failure would
-    /// silently render as "no meetings yet" which is misleading and hides
-    /// real DB problems.
     @MainActor
     func fetchMeetingsIntoState() {
         recordingState.meetingsLoadState = .loading
@@ -5627,32 +5877,8 @@ extension AppDelegate: NSWindowDelegate {
         fetchMeetingsIntoState()
     }
 
-    /// Return a friendly name ("Spotify", "Music") if a music app is currently
-    /// running with audio likely playing. Heuristic: any of the known media
-    /// bundle IDs is in NSWorkspace.runningApplications. We can't tell from
-    /// here whether it's *actually* playing (would need AppleScript or
-    /// per-app audio APIs), so we err on the side of the warning fires when
-    /// the app is open — easy enough for the user to dismiss.
-    private func currentlyPlayingMusicApp() -> String? {
-        let musicApps: [(bundleID: String, friendly: String)] = [
-            ("com.spotify.client", "Spotify"),
-            ("com.apple.Music", "Music"),
-            ("io.mpv", "mpv"),
-            ("org.videolan.vlc", "VLC"),
-            ("com.apple.podcasts", "Podcasts"),
-            ("com.apple.TV", "TV"),
-        ]
-        let running = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleIdentifier })
-        for app in musicApps where running.contains(app.bundleID) {
-            return app.friendly
-        }
-        return nil
-    }
-
-    /// Replace stuck checkpoint titles ("Live meeting (in progress) — …" /
-    /// "Recording — …") with a clean derived title. Runs at launch so the
-    /// meetings list never shows the in-flight placeholder once a session is
-    /// over. Keeps the row's date + source app + duration intact.
+    /// Runs at launch so the meetings list never shows the in-flight placeholder once a session is over. Keeps the
+    /// row's date + source app + duration intact.
     @MainActor
     private func cleanUpStaleMeetingTitles() {
         let stalePrefixes = [
@@ -5738,7 +5964,6 @@ extension AppDelegate: NSWindowDelegate {
     }
 
     /// Build a clean fallback title for a meeting that doesn't have one yet.
-    /// Examples: "Morning meeting · May 25", "Untranscribed recording · May 25".
     private func humanReadableMeetingFallbackTitle(for m: Meeting) -> String {
         let fmt = DateFormatter()
         fmt.dateFormat = "MMM d"
@@ -5765,11 +5990,9 @@ extension AppDelegate: NSWindowDelegate {
         return "\(timeBucket) \(appLabel) · \(dateStr)"
     }
 
-    /// Walk every meeting's audioFilePath and rewrite a valid WAV header for
-    /// any file whose RIFF chunk-size field still says "0 bytes" (the file
-    /// was killed mid-write before MeetingCaptureService got to flush the
-    /// final header). Without this, AVFoundation refuses to decode the file
-    /// and "Couldn't transcribe — audio may be corrupted" fires forever.
+    /// Walk every meeting's audioFilePath and rewrite a valid WAV header for any file whose RIFF chunk-size field
+    /// still says "0 bytes" (the file was killed mid-write before MeetingCaptureService got to flush the final
+    /// header).
     @MainActor
     private func repairBrokenWAVHeaders() async {
         for var meeting in coordinator.fetchAllMeetings() {
@@ -5777,16 +6000,26 @@ extension AppDelegate: NSWindowDelegate {
             guard let path = meeting.audioFilePath, path.hasSuffix(".wav"),
                   FileManager.default.fileExists(atPath: path) else { continue }
             let original = URL(fileURLWithPath: path)
+            guard meeting.id != recordingState.activeMeetingId,
+                  let modified = try? original.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+                  modified < recoveryCutoff else { continue }
             // Only copy files that appear undecodable or truncated. The meeting
             // writer uses mono float32 PCM; allow room for its padded WAV header.
             let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.int64Value ?? 0
             if let readable = try? AVAudioFile(forReading: original), readable.length > 0,
                Int64(readable.length) * 4 + 8192 >= size { continue }
-            let copy = original.deletingLastPathComponent().appendingPathComponent("repair-" + original.lastPathComponent)
+            let directory = original.deletingLastPathComponent()
+            var copy = directory.appendingPathComponent("repair-" + original.lastPathComponent)
+            if FileManager.default.fileExists(atPath: copy.path) {
+                copy = directory.appendingPathComponent("repair-" + UUID().uuidString + "-" + original.lastPathComponent)
+            }
             do {
                 try FileManager.default.copyItem(at: original, to: copy)
                 try WAVHeaderRepair.repairIfNeeded(at: copy)
                 guard let repaired = try? AVAudioFile(forReading: copy), repaired.length > 0 else { continue }
+                let rate = repaired.processingFormat.sampleRate
+                guard rate.isFinite, rate > 0 else { continue }
+                meeting.duration = Double(repaired.length) / rate
                 meeting.audioFilePath = copy.path
                 guard saveMeetingToStorage(meeting) else { continue }
             } catch {
@@ -5818,6 +6051,7 @@ extension AppDelegate: NSWindowDelegate {
             recordingState.sessionCancelled = false
             recordingState.cancelledSessionID = nil
             coordinator.startRecording()
+            guard recordingState.isRecording else { exitLockMode(); return }
             playStartCueWhenWarm()
         }
         // Start live preview — only meaningful for long recordings; short PTT
@@ -5833,18 +6067,16 @@ extension AppDelegate: NSWindowDelegate {
 
     /// X button — stop transcribing, but RETAIN the recording.
     ///
-    /// Cancel no longer throws the user's words away. We stop active
-    /// transcription/CPU work (claim the recording synchronously, which tears
-    /// down the audio engine) but KEEP the audio file on disk and save a record
-    /// to the dictation History marked as cancelled/unpolished — with whatever
-    /// partial transcript we already have. The result still shows up in the
-    /// BigMenu History (audio retained, recoverable); it just isn't pasted and
-    /// isn't fully polished. The "Transcript cancelled / Undo" toast still works
-    /// exactly as before for an immediate re-paste.
+    /// Cancel no longer throws the user's words away. We stop active transcription/CPU work (claim the recording
+    /// synchronously, which tears down the audio engine) but KEEP the audio file on disk and save a record to the
+    /// dictation History marked as cancelled/unpolished — with whatever partial transcript we already have. The
+    /// result still shows up in the BigMenu History (audio retained, recoverable); it just isn't pasted and isn't
+    /// fully polished.
     private func cancelRecording(afterHandsFreeSilence: Bool = false) {
         // Escape must end the same key session
         // as the pill buttons. Keep a physically held key latched until key-up.
         hotkeyService.endSessionFromUI()
+        DrawCapture.shared.discard()
         // Restore auto-personality override if one was in effect — cancel
         // never pastes so we never enter finishRecording()'s defer.
         if let saved = previousPersonality {
@@ -5968,11 +6200,6 @@ extension AppDelegate: NSWindowDelegate {
     ///     yet will bail, and whatever partial transcript exists is persisted
     ///     to History as a cancelled dictation so the user doesn't lose work.
     ///   * Polish-selection (Opt+1 in flight) → cancel that one too.
-    ///
-    /// Audio is already on disk by the time we get here (every code path
-    /// flushes via claimRecordingSync / stopRecording before this point), so
-    /// "save it but cancel it" reduces to: don't paste, don't keep spinning
-    /// the CPU, but do write the History row.
     fileprivate func cancelInFlightProcessing() {
         // Phase 1: still recording → defer to the existing cancel path.
         // That code already retains audio + writes a cancelled-dictation row.
@@ -6096,12 +6323,22 @@ extension AppDelegate: NSWindowDelegate {
         print("[VOICE-TIMING] finishRecording entered at \(Date())")
         let wasRecording = recordingState.isRecording
         let started = recordingStartedAt
-        // Snapshot the session ID at entry. Task A below uses this to detect
-        // whether a NEW recording has started in the meantime — if so, the
-        // stale finish bails out before it can mutate state belonging to the
-        // new session (see 5.2 "race between finishRecording and re-press").
+        // Snapshot the session ID at entry.
         let mySession = recordingState.recordingSessionID
         recordingState.noteSessionInFlight(mySession)
+        let drawings = DrawCapture.shared.claim()
+        if !drawings.isEmpty {
+            // Drew without speaking, or the words never landed: the picture must not get lost.
+            Task { @MainActor [weak self] in
+                for _ in 0..<60 {
+                    try? await Task.sleep(for: .seconds(2))
+                    guard let self, !self.recordingState.isCancelled(for: mySession) else { return }
+                    if !self.recordingState.isTranscribing { break }
+                }
+                try? await Task.sleep(for: .seconds(2))
+                await DrawCapture.shared.rescue(drawings)
+            }
+        }
         print("[VOICE-HK] finishRecording: wasRecording=\(wasRecording)  started=\(started?.description ?? "nil")  session=\(mySession)")
         Telemetry.signal("recording.finish", wasRecording ? "commit" : "noop", [
             "session": mySession,
@@ -6127,6 +6364,24 @@ extension AppDelegate: NSWindowDelegate {
         // then calls stopRecording(claiming:) with the pre-captured context and
         // transcribes the right audio file regardless of what the new recording is doing.
         let claimed: RecordingCoordinator.ClaimedRecording? = wasRecording ? coordinator.claimRecordingSync() : nil
+        // Drawings follow the words into the history, except from a password field or in privacy mode: then they stay
+        // loose captures that go after three days.
+        if let claimed, !drawings.isEmpty, !BackgroundActivityGate.privacyMode, !fnSecureInputOn(),
+           !cursorPaster.isFocusedElementSecure() {
+            let date = started ?? Date()
+            let duration = Date().timeIntervalSince(date)
+            let source = targetAppBundleID
+            let storage = coordinator.storage
+            Task { @MainActor [weak self] in
+                do {
+                    try await drawings.archive(in: storage, dictationID: claimed.sessionId,
+                                               started: date, duration: duration,
+                                               audioPath: claimed.audioURL?.path, sourceApp: source)
+                } catch {
+                    self?.showToast("Couldn't add drawings to history.")
+                }
+            }
+        }
         print("[VOICE-TIMING] claimRecordingSync done at \(Date()) (claimed=\(claimed != nil))")
 
         // === ATOMIC STATE TRANSITION: recording → transcribing ===
@@ -6165,8 +6420,7 @@ extension AppDelegate: NSWindowDelegate {
         // owns its own copy of where its transcript belongs.
         let recoveryID = beginPasteRecoveryWindow()
         let capturedTargetForTask = targetAppBundleID
-        // The user may have typed in the same field while dictating. Re-read the context
-        // from that field now, so the polisher sees the current text before the cursor.
+        // Re-read the context from that field now, so the polisher sees the current text before the cursor.
         let capturedFieldContextForTask: String? = {
             guard let startField = capturedFieldTarget?.focusedElement,
                   let liveField = cursorPaster.captureTargetSnapshot().focusedElement,
@@ -6202,8 +6456,8 @@ extension AppDelegate: NSWindowDelegate {
                 self.recordingState.transcribingCount = max(0, self.recordingState.transcribingCount - 1)
                 // Ensure live partials are always cleaned up regardless of
                 // which code path triggered finishRecording (silence timeout,
-                // hotkey, or confirm button — all paths end here).
-                coordinator.stopLivePartials()
+                // hotkey, or confirm button — all paths end here). A newer recording owns them by now, if there is one.
+                if self.recordingState.recordingSessionID == mySession { coordinator.stopLivePartials() }
                 // Restore the user's saved personality if auto-override applied.
                 if let saved = personalityToRestore {
                     UserDefaults.standard.set(saved, forKey: "personalityStyle")
@@ -6235,11 +6489,8 @@ extension AppDelegate: NSWindowDelegate {
             // (currentTranscript, livePartialText, the per-clip polish flags,
             // the "last dictation" stats) now belong to the NEW session B.
             //
-            // We do NOT abandon anymore. The earlier "lost first dictation"
-            // bug came from returning here and silently discarding A's
-            // transcript. A's audio was already claimed synchronously above
-            // (via claimRecordingSync) and the coordinator now returns A's OWN
-            // segments (see RecordingCoordinator's per-session return), so
+            // We do NOT abandon anymore. A's audio was already claimed synchronously above (via claimRecordingSync)
+            // and the coordinator now returns A's OWN segments (see RecordingCoordinator's per-session return), so
             // there is no longer any reason to throw A away.
             //
             // Instead we compute `iOwnLiveState`: true only while THIS task
@@ -6272,8 +6523,23 @@ extension AppDelegate: NSWindowDelegate {
                 guard !Task.isCancelled else { return }
                 fputs("[LATENCY] ASR warning threshold reached; still waiting for the transcript\n", stderr)
             }
-            let segments = await coordinator.stopRecording(claiming: claimed)
+            var segments = await coordinator.stopRecording(claiming: claimed)
             slowWarning.cancel()
+            // English only: that is what the second recogniser knows.
+            if let audio = claimed?.audioURL,
+               ShortClipSecondOpinion.languageHint(words: segments.flatMap { $0.wordConfidences ?? [] }) == "en" {
+                let heard = segments, primary = coordinator.transcription.activeModelID
+                let cleaned = await Task.detached(priority: .userInitiated) {
+                    await FarSpeechGuard.clean(heard, samples: { try? TranscriptionService.readSamplesAnyWay(url: audio) },
+                                               second: { await UnifiedSecondOpinion.shared.transcribe(samples: $0, primary: primary) })
+                }.value
+                if !cleaned.dropped.isEmpty {
+                    segments = cleaned.segments
+                    for line in cleaned.dropped { run.decision("far-speech", "left-out", reason: line) }
+                    Telemetry.log("farspeech.left_out", properties: ["places": cleaned.dropped.count,
+                                                                     "words": cleaned.dropped.reduce(0) { $0 + $1.split(separator: " ").count }])
+                }
+            }
             let parakeetMs = (CFAbsoluteTimeGetCurrent() - tPipelineStart) * 1000
             let transcriptAtMs = Int((CFAbsoluteTimeGetCurrent() - keyUpAt) * 1000)
             fputs("[LATENCY] Parakeet (drain+ASR): \(Int(parakeetMs))ms\n", stderr)
@@ -6304,9 +6570,10 @@ extension AppDelegate: NSWindowDelegate {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let wordConfidences = segments.flatMap { $0.wordConfidences ?? [] }
             let spokenGoal = DictationTextPreparation.spokenT3Goal(rawText, targetBundleID: capturedTargetForTask)
+            let polishContext = CursorPaster.polishContext(forBundleID: capturedTargetForTask)
             // Whisper's second opinion on a short dictation with an unsure word ("Yeah" for "yo"), beside cleanup.
             let secondOpinionBox: ShortClipSecondOpinion.Box? = {
-                guard spokenGoal == nil, ShortClipSecondOpinion.wanted(duration: duration, words: wordConfidences),
+                guard polishContext != .code, spokenGoal == nil, ShortClipSecondOpinion.wanted(duration: duration, words: wordConfidences),
                       let audio = claimed?.audioURL else { return nil }
                 let box = ShortClipSecondOpinion.Box()
                 let hint = ShortClipSecondOpinion.languageHint(words: wordConfidences)
@@ -6344,14 +6611,18 @@ extension AppDelegate: NSWindowDelegate {
             }
 
             if rawText.isEmpty {
-                run.update { $0.outcome = "empty-transcript" }
+                let unread = claimed.map { coordinator.unfinished.contains($0.sessionId) } ?? false
+                run.update { $0.outcome = unread ? "transcribe-failed" : "empty-transcript" }
                 vlog("[VOICE] Empty transcript")
                 // A quick tap with nothing heard ends quietly; a real hold still names the microphone.
-                if let notice = DictationRecoveryRules.emptyTranscriptNotice(
-                    mic: coordinator.audioCapture.activeMicrophoneName, heldSeconds: duration) {
+                if unread {
+                    run.decision("notice", "none", reason: "recording saved, trying again")
+                } else if let notice = DictationRecoveryRules.emptyTranscriptNotice(
+                    mic: coordinator.audioCapture.activeMicrophoneName, heldSeconds: duration,
+                    newerRecording: recordingState.recordingSessionID != mySession) {
                     showToast(notice)
                 } else {
-                    run.decision("notice", "none", reason: "tap under 1 s with no speech")
+                    run.decision("notice", "none", reason: "tap under 1 s, or a newer recording is running")
                 }
                 // STALE-FLAG GUARD: the coordinator may have set
                 // skipPolishForCurrent for THIS session before we discovered the
@@ -6492,7 +6763,6 @@ extension AppDelegate: NSWindowDelegate {
                 autoPaste: autoPaste,
                 endedByVoiceStop: coordinator.lastVoiceStopSession == mySession)
             let pressEnterCommand = preparation.command
-            let polishContext = CursorPaster.polishContext(forBundleID: capturedTargetForTask)
             let polishEnabledByUser: Bool = {
                 if UserDefaults.standard.object(forKey: "polishEnabled") == nil { return true }
                 return UserDefaults.standard.bool(forKey: "polishEnabled")
@@ -6529,22 +6799,6 @@ extension AppDelegate: NSWindowDelegate {
             // polisher itself reads) — that one stays for backward compat,
             // this one is the new user-visible setting wired into the UI.
             // ============================================================
-            // ============================================================
-            // OPTIMISTIC PASTE — "type now, refine after".
-            // Storage key `optimisticPaste` (defaults to false). When true
-            // AND polish is enabled AND polish hasn't been short-circuited
-            // for any reason, paste the TextFormatter output IMMEDIATELY,
-            // then run Qwen3 in background and try to swap. Swap only
-            // happens when the pasteboard fingerprint hasn't changed since
-            // our optimistic write (a rough "user hasn't typed over us" gate)
-            // — otherwise the polished text is dropped and the unpolished
-            // text remains. Opt-in because the swap involves Cmd+Z which
-            // can feel disruptive if the user is fast-typing.
-            // ============================================================
-            let optimisticPasteEnabled: Bool = {
-                if UserDefaults.standard.object(forKey: "optimisticPaste") == nil { return false }
-                return UserDefaults.standard.bool(forKey: "optimisticPaste")
-            }()
             // LLM polish runs only if enabled+available; otherwise returns
             // `formatted` unchanged after a near-zero check. 800ms hard
             // timeout inside the polisher guards paste latency (warm
@@ -6600,78 +6854,22 @@ extension AppDelegate: NSWindowDelegate {
                 graniteTranscript = nil
                 moonshineTranscript = nil
             }
+            // Text-based skips the byte window cannot see: a 1-3 word clip the formatter already
+            // finished clean (no model work to do), and fully Dutch dictation (the English cleanup
+            // model must never "correct" Dutch into English; pasted as rules/formatter output).
+            // The Dutch route is only consulted when a Dutch marker word is present.
+            let shortCleanSkip = DictationTextPreparation.isShortCleanClip(formatted)
+                || (Qwen4Local.backend == .mac && !recognizedT2 && spokenGoal == nil && DictationTextPreparation.isAlreadyClean(formatted))
+            let dutchSkip = !Qwen4Local.enabled && DictationLanguage.shouldSkipCleanupAsDutch(formatted)
             // Decide up-front whether this dictation will actually hit the LLM.
-            // Used to gate optimistic paste: there's no point doing the
-            // "paste-now, replace-after" dance if polish was going to be a
-            // no-op anyway (short clip, polish disabled, non-English, etc.).
-            let polishWillRun = spokenGoal == nil && CleanupLevel.current != .none && polishEnabledByUser && !skipPolish
+            let polishWillRun = spokenGoal == nil && CleanupLevel.current != .none && polishEnabledByUser && !skipPolish && !shortCleanSkip && !dutchSkip
 
-            // Optimistic paste: paste TextFormatter output immediately, BEFORE
-            // the LLM round trip. The post-polish replace is best-effort.
-            //
-            // We push the optimistic paste onto pasteChain so it serializes
-            // with any in-flight prior dictation's paste — we don't want two
-            // pastes racing the clipboard. The swap task is fired LATER after
-            // polish completes.
-            //
-            // `optimisticPasteSnapshot` is the SHA-like fingerprint we use to
-            // verify the field hasn't changed before we attempt Cmd+Z + repaste.
-            // (Plain string equality on the pasteboard contents is good enough
-            // — if anything else clobbered our paste, we abort the swap.)
-            let optimisticActive = false // Avoid undoing edits made while cleanup runs.
-            var optimisticPasteboardSig: String? = nil
-            // BUGFIX: hold our own optimistic-paste task locally. The Qwen3
-            // polish below has an `await` and during that await another
-            // finishRecording can overwrite `pasteChain`. If we read
-            // `pasteChain` after the await, we may pick up a NEWER session's
-            // chain link and lose serialization with our own optimistic write.
-            // Capturing it here keeps the swap correctly ordered behind our
-            // own pre-polish paste.
-            var ourOptimisticTask: Task<Void, Never>? = nil
-            if optimisticActive {
-                // BUGFIX (Category 4): chain off the anchor reserved at Parakeet-return,
-                // not pasteChain-now. Otherwise a faster recording B could overwrite
-                // pasteChain between Parakeet and here, and our optimistic paste would
-                // skip past it. The anchor preserves enqueue (chronological) order.
-                let priorChain = pasteOrderAnchor
-                let snapshotTarget = capturedTargetForTask
-                let optimisticText = formatted
-                let optimisticPolishOwnedFormatting = false  // pre-polish — paster runs its rule-based adjuster
-                let optimisticTask: Task<Void, Never> = Task { @MainActor in
-                    _ = await priorChain.value
-                    guard !self.recordingState.isCancelled(for: mySession) else { return }
-                    var didReactivate = false
-                    if let id = snapshotTarget,
-                       let app = NSRunningApplication.runningApplications(withBundleIdentifier: id).first,
-                       !app.isActive {
-                        app.activate()
-                        didReactivate = true
-                    }
-                    // LATENCY: only pay the 80ms activation settle when we
-                    // actually switched apps (see final-paste path for rationale).
-                    if didReactivate { try? await Task.sleep(nanoseconds: 80_000_000) }
-                    let pb = NSPasteboard.general
-                    pb.clearContents()
-                    pb.setString(optimisticText, forType: .string)
-                    self.cursorPaster.pasteAtCursor(
-                        optimisticText,
-                        restoreClipboard: false,
-                        preFormatted: optimisticPolishOwnedFormatting
-                    )
-                    try? await Task.sleep(nanoseconds: 60_000_000)
-                    vlog("[VOICE] OPTIMISTIC paste DONE")
-                }
-                pasteChain = optimisticTask
-                ourOptimisticTask = optimisticTask
-                // Snapshot the pasteboard once the optimistic write has landed,
-                // so the post-polish swap can detect "user typed over our paste".
-                optimisticPasteboardSig = optimisticText
-            }
             // var (not let) — see the empty-polish guard below that may
             // fall back to `formatted` if Qwen3 returns whitespace/empty.
             // Dictation trace (numbers and labels only): which engine was asked, and why a fallback was used.
             var traceEngine: String = {
                 if CleanupLevel.current == .none || !polishEnabledByUser { return "off" }
+                if Qwen4Local.enabled { return "qwen4-mac" }
                 if let general = GeneralCleanupModel.selectedEntry, GeneralCleanupModel.isInstalled(general) {
                     return general.id
                 }
@@ -6696,9 +6894,13 @@ extension AppDelegate: NSWindowDelegate {
             }()
             var traceModelWillRun = polishWillRun
             var traceFallback: String? = (CleanupLevel.current == .none || !polishEnabledByUser) ? "level-off"
-                : (skipPolish ? "short-clip" : nil)
+                : (skipPolish ? "short-clip" : shortCleanSkip ? "short-clean" : dutchSkip ? "dutch" : nil)
             let t2OutcomeObserver = recognizedT2 ? ShadowCleanupObserver() : nil
             let longProse = formatted.count > 1_200
+            let hediSource: String? = Qwen4Local.backend == .mac && !recognizedT2 && polishContext != .code && spokenGoal == nil
+                && Qwen3Polisher.isEnabled && !pressEnterCommand.shouldSubmit && coordinator.lastVoiceStopSession != mySession
+                ? HediDraft.source(raw: rawText, formatted: formatted) : nil
+            var reference = formatted
             var editedBySection = false
             var finalText: String
             var cleanupRoute = "skipped-level-off"
@@ -6708,19 +6910,17 @@ extension AppDelegate: NSWindowDelegate {
             } else if (recognizedT2 ? cleanupForTask == "none" : CleanupLevel.current == .none) || !polishEnabledByUser {
                 vlog("[VOICE] Polish skipped (cleanupLevel=none or polishEnabled=false) — rule-based only")
                 finalText = formatted
-            } else if skipPolish {
-                vlog("[VOICE] Short clip — skipping LLM polish (rule-based only)")
-                cleanupRoute = "skipped-short-clip"
+            } else if skipPolish || shortCleanSkip || dutchSkip {
+                vlog("[VOICE] Skipping LLM polish (rule-based only)")
+                cleanupRoute = dutchSkip ? "skipped-dutch" : "skipped-short-clip"
                 finalText = formatted
-            } else if !recognizedT2 && (graniteTranscript != nil || moonshineTranscript != nil) {
+            } else if !Qwen4Local.enabled && !recognizedT2 && (graniteTranscript != nil || moonshineTranscript != nil) {
                 // Triple-model path: Qwen3 merges Parakeet v2 + Granite 4.0 + Moonshine Tiny outputs.
                 cleanupRoute = "triple-merge"
                 run.update {
                     if let graniteTranscript { $0.settings["graniteTranscript"] = graniteTranscript }
                     if let moonshineTranscript { $0.settings["moonshineTranscript"] = moonshineTranscript }
                 }
-                let graniteLabel = graniteTranscript.map { "'\($0.prefix(40))'" } ?? "nil"
-                let moonshineLabel = moonshineTranscript.map { "'\($0.prefix(40))'" } ?? "nil"
                 finalText = await Qwen3Polisher.shared.merge(
                     parakeet: formatted,
                     granite: graniteTranscript,
@@ -6786,17 +6986,49 @@ extension AppDelegate: NSWindowDelegate {
                         )
                     } }
                 }
-                // The short path retains the key-up deadline. A long draft can
-                // already have spent that much on recognition. Give its editor a
-                // separate bounded window and preserve each unedited section.
-                // Longer drafts earn more time (1.5 s + 12 ms a word, at most 6 s): mid-length dictations
-                // used to miss the flat 1.5 s about two times in three and paste rules-only text (21 Nov 2026).
+                // The short path retains the key-up deadline. A long draft can already have spent that much on
+                // recognition. Give its editor a separate bounded window and preserve each unedited section.
                 let draftWords = formatted.split(whereSeparator: { $0.isWhitespace }).count
                 let shortBudget = DictationDeadline.remainingSeconds(sinceKeyRelease: CFAbsoluteTimeGetCurrent() - keyUpAt,
                                                                      words: draftWords)
                 // Long dictations try the PC first (RemoteCleanup); its time counts inside the same budgets below.
                 let remoteStarted = ContinuousClock.now
-                if !recognizedT2, polishContext != .code, Qwen3Polisher.isEnabled,
+                if let hediSource {
+                    editedBySection = true
+                    cleanupRoute = "hedi"
+                    reference = hediSource
+                    let ranges = DictationTextPreparation.cleanupSections(in: hediSource, limit: HediDraft.sectionLimit)
+                    let resting = HediDraft.isResting(lastUse: Qwen4Local.lastUse)
+                    let budget = HediDraft.budgetSeconds(words: draftWords, resting: resting)
+                    run.update { $0.settings["budgetSeconds"] = String(format: "%.2f", budget) }
+                    let deadline = ContinuousClock.now + .seconds(budget)
+                    var rulesParts = 0
+                    let result = await CleanupClock.$endsAt.withValue(CFAbsoluteTimeGetCurrent() + budget) {
+                        await DictationTextPreparation.cleanSections(in: hediSource, ranges: ranges, deadline: deadline,
+                            maxConcurrency: 1, fallback: { part in
+                                rulesParts += 1
+                                return ranges.count == 1 ? formatted : self.textFormatter.format(part)
+                            }, using: { section in
+                                guard let edited = await HediDraft.clean(section, secondsLeft: { CleanupClock.secondsLeft() ?? budget },
+                                          rules: { self.textFormatter.format($0) }, model: { part, seconds in
+                                              await Qwen3Polisher.shared.hediSection(part, userVocabulary: userVocab,
+                                                  personalityStyle: personalityForTask, seconds: seconds)
+                                          }),
+                                      DictationTextPreparation.preservesT3ProjectNames(
+                                          edited, original: section, targetBundleID: capturedTargetForTask) else { return nil }
+                                return await DraftDecisionGate.shouldKeepOriginal(section, edited: edited, deadline: deadline, run: run)
+                                    ? nil : edited
+                            }, sectionTimeout: { WhisperNowTunedPolisher.timeout(for: $0) + (resting ? 0.8 : 0) })
+                    }
+                    finalText = result.text
+                    if rulesParts == ranges.count {
+                        finalText = formatted
+                        reference = formatted
+                    }
+                    if rulesParts > 0 { run.decision("hedi", "rules-parts", reason: "\(rulesParts) of \(ranges.count)") }
+                    if result.timedOut { traceFallback = rulesParts == ranges.count ? "deadline" : "partial-deadline" }
+                    PolishStatus.shared.lastEngine = rulesParts == ranges.count ? "rules:qwen4-unavailable-or-rejected" : "local:qwen4-mac"
+                } else if !Qwen4Local.enabled, !recognizedT2, polishContext != .code, Qwen3Polisher.isEnabled,
                    let pcText = await RemoteCleanup.cleanedText(formatted, cleanupLevel: cleanupForTask,
                         userVocabulary: userVocab.isEmpty ? nil : userVocab, personalityStyle: personalityForTask,
                         appContextLabel: capturedRichAppContextForTask ?? Qwen3Polisher.appContextLabel(forBundleID: capturedTargetForTask),
@@ -6820,8 +7052,10 @@ extension AppDelegate: NSWindowDelegate {
                         return max(base, entry.timeout(words: words))
                     }
                     let result = await CleanupClock.$endsAt.withValue(sectionEnds) {
+                        // Parallel sections only pay off on the PC server. The Mac editor serializes every
+                        // edit behind one lock, so queued sections would burn their own deadline waiting.
                         await DictationTextPreparation.cleanSections(in: formatted, ranges: ranges, deadline: deadline,
-                            maxConcurrency: 1, using: { section in
+                            maxConcurrency: Qwen4Local.backend == .mac ? 1 : 3, using: { section in
                             let edited = await polishDraft(section, true)
                             guard DictationTextPreparation.preservesT3ProjectNames(
                                 edited, original: section, targetBundleID: capturedTargetForTask) else { return nil }
@@ -6835,7 +7069,8 @@ extension AppDelegate: NSWindowDelegate {
                 } else {
                     cleanupRoute = "local"
                     run.update { $0.settings["budgetSeconds"] = String(format: "%.2f", shortBudget) }
-                    let localLeft = max(0.05, shortBudget - RemoteCleanup.seconds(since: remoteStarted))
+                    // The extra wait only binds on those already-slow dictations.
+                    let localLeft = max(0.25, shortBudget - RemoteCleanup.seconds(since: remoteStarted))
                     let cleanupEnds = CFAbsoluteTimeGetCurrent() + localLeft
                     let answer = await CleanupClock.$endsAt.withValue(cleanupEnds) {
                         await DictationDeadline.run(seconds: localLeft) { await polishDraft(formatted, false) }
@@ -6925,12 +7160,12 @@ extension AppDelegate: NSWindowDelegate {
             let modelOutputForTraining = finalText
             finalText = T2CleanupOptions.finalizedTranscript(candidate: finalText, preparedASR: formatted,
                 level: cleanupForTask, recognizedT2: usesModelTranscript)
-                ?? DictationTextPreparation.finalize(polished: finalText, formatted: formatted)
+                ?? DictationTextPreparation.finalize(polished: finalText, formatted: reference)
             if polishContext != .code && personalityForTask != PersonalityStyle.excited.rawValue {
-                finalText = DictationTextPreparation.calmAutomaticExclamations(finalText, original: formatted)
+                finalText = DictationTextPreparation.calmAutomaticExclamations(finalText, original: reference)
             }
             run.stage("finalize", text: finalText)
-            finalText = DictationTextPreparation.finishAutomaticDictation(finalText, original: formatted,
+            finalText = DictationTextPreparation.finishAutomaticDictation(finalText, original: reference,
                 formatter: textFormatter, cleanupEnabled: polishEnabledByUser && cleanupForTask != "none",
                 isCode: polishContext == .code, targetBundleID: capturedTargetForTask)
             run.stage("final-pass", text: finalText)
@@ -6938,7 +7173,8 @@ extension AppDelegate: NSWindowDelegate {
                 // Only hesitations were said ("um"): nothing to paste. Same outcome as no speech.
                 run.update { $0.outcome = "no-speech" }
                 if let notice = DictationRecoveryRules.emptyTranscriptNotice(
-                    mic: coordinator.audioCapture.activeMicrophoneName, heldSeconds: duration) {
+                    mic: coordinator.audioCapture.activeMicrophoneName, heldSeconds: duration,
+                    newerRecording: recordingState.recordingSessionID != mySession) {
                     showToast(notice)
                 }
                 if iOwnLiveState {
@@ -6949,8 +7185,6 @@ extension AppDelegate: NSWindowDelegate {
                 return
             }
             // Real-word pass (tinyfix): their/there, its/it's, then/than in English sentences. Off with cleanup.
-            // TinyFix, sound-alike and the TinyNext recheck changed 0 words in 129 live dictations and 0 in a replay
-            // of 5,518 (26 Nov 2026 verdict), so they are off in dictation unless `voice.dictationTinyModels` is set.
             // Opt+1 keeps TinyNext. The cleanup model still runs.
             let dictationTinyModels = UserDefaults.standard.bool(forKey: "voice.dictationTinyModels")
             if dictationTinyModels && polishEnabledByUser && cleanupForTask != "none" {
@@ -6989,9 +7223,7 @@ extension AppDelegate: NSWindowDelegate {
                 // Whisper has been running beside cleanup. Past this point it gets a short, bounded wait:
                 // a late answer is skipped, never waited for.
                 let patience = ShortClipSecondOpinion.waitAfterCleanup(duration: duration, wordCount: wordConfidences.count)
-                while !secondOpinionBox.isDone && CFAbsoluteTimeGetCurrent() - started < patience {
-                    try? await Task.sleep(nanoseconds: 20_000_000)
-                }
+                await secondOpinionBox.waitForResult(seconds: patience)
                 let heard = secondOpinionBox.result
                 let swaps = heard.map { ShortClipSecondOpinion.swaps(parakeet: wordConfidences, whisper: $0) } ?? []
                 if !swaps.isEmpty {
@@ -7017,7 +7249,7 @@ extension AppDelegate: NSWindowDelegate {
             }
             if polishEnabledByUser && cleanupForTask != "none" {
                 if polishContext != .code {
-                    finalText = DictationParagraphs.flattenHallucinatedBullets(candidate: finalText, original: formatted)
+                    finalText = DictationParagraphs.flattenHallucinatedBullets(candidate: finalText, original: reference)
                     finalText = DictationParagraphs.normalizeLists(finalText)
                 }
                 finalText = polishContext == .code
@@ -7029,11 +7261,15 @@ extension AppDelegate: NSWindowDelegate {
                 run.stage("layout", text: finalText, detail: ["context": polishContext.rawValue,
                     "paragraphs": "\(finalText.components(separatedBy: "\n\n").count)"])
             }
-            if !DictationTextPreparation.preservesT3ProjectNames(finalText, original: formatted,
-                                                                 targetBundleID: capturedTargetForTask) {
-                finalText = formatted
+            let checked = DictationTextPreparation.lastCheck(finalText, cleaned: modelOutputForTraining, reference: reference,
+                rules: formatted, bySection: editedBySection, targetBundleID: capturedTargetForTask)
+            if let reason = checked.reason {
+                finalText = checked.text
+                run.decision("last-check", reason, reason: "names, negations or links differed")
+                run.stage("last-check", text: finalText)
             }
             if let spokenGoal { finalText = spokenGoal }
+            finalText = DictationFinalPass.plainDashes(finalText)
             // ESC-cancel checkpoint: if cancelInFlightProcessing() fired
             // during the polish round-trip, don't enqueue the paste step.
             // The cancelled-dictation History row was already written by
@@ -7049,9 +7285,6 @@ extension AppDelegate: NSWindowDelegate {
             lastTranscript.remember(finalText, raw: formatted)
             let polishChanged = finalText != formatted
             // Classify the polish outcome from the call-site's perspective.
-            // The Polisher itself logs the granular reason ("rejected: word
-            // drift", "TIMEOUT", "skipped: disabled", etc.); we tag the
-            // observable outcome here so telemetry has a single source of truth.
             let polishOutcome: String
             if !Qwen3Polisher.isEnabled {
                 polishOutcome = "disabled"
@@ -7090,6 +7323,10 @@ extension AppDelegate: NSWindowDelegate {
             // additive (order-independent) and not live-preview state.
             recordingState.recordDictation(words: wordCount, durationSeconds: durationSeconds)
 
+            await drawings.settle()
+            if !drawings.isEmpty, let started, duration > 0 {
+                finalText = DrawFrame.mark(finalText, moments: drawings.moments(started: started, duration: duration, spoken: claimed?.voicedSeconds))
+            }
             print("[VOICE] About to handle copy/paste... autoCopy=\(autoCopy), autoPaste=\(autoPaste)")
 
             // Hand the clipboard + paste step off to the serial pasteChain.
@@ -7103,33 +7340,10 @@ extension AppDelegate: NSWindowDelegate {
                 skipPolish: skipPolish, formatted: formatted, final: finalText,
                 fieldContextProvided: capturedFieldContextForTask != nil, command: pressEnterCommand)
             let polishOwnedFormatting = deliveryIntent.preFormatted
-            // BUGFIX (Category 4): if we ran optimistic paste, chain off THAT task
-            // (most-recent pasteChain) so our final paste serializes after our own
-            // optimistic write. Otherwise chain off the parakeet-return anchor so
-            // paste order = finish-call order, not polish-completion order.
-            // BUGFIX: reading `pasteChain` here was racy — during the polish
-            // await another session can mutate it. Use the local snapshot of
-            // our own optimistic task instead so we always serialize behind
-            // our own pre-polish write.
-            let prior: Task<Void, Never>? = optimisticActive
-                ? (ourOptimisticTask ?? pasteOrderAnchor)
-                : pasteOrderAnchor
+            // Behind the place this dictation took when it was recognised, so texts land in the order they were spoken,
+            // not in the order cleanup finished.
+            let prior: Task<Void, Never>? = pasteOrderAnchor
             print("[VOICE-TIMING] polish returned at \(Date()) chars=\(finalText.count)")
-            // OPTIMISTIC SWAP PATH: optimistic paste already wrote `formatted`
-            // to the field above. If polish completed and produced something
-            // genuinely different, attempt a Cmd+Z then paste the polished
-            // version. Bail out and leave the unpolished text in place when:
-            //   - polish didn't change anything (no swap needed)
-            //   - polish was disabled / short / non-English (finalText==formatted)
-            //   - the system pasteboard contents differ from what we wrote
-            //     (something else clobbered it — could be the user typing
-            //     manually, another paste source, etc.)
-            //
-            // The Cmd+Z + repaste is best-effort: if Cmd+Z can't undo (the
-            // app doesn't support it) the user ends up with both versions
-            // visible, which is a less bad outcome than losing their text.
-            let optimisticSwapNeeded = optimisticActive && polishChanged
-            let optimisticSig = optimisticPasteboardSig
             // The pill's glow learns how long processing took for this much speech.
             PillWorkTiming.recordDictation(words: wordCount, audioSeconds: duration,
                                            seconds: CFAbsoluteTimeGetCurrent() - keyUpAt)
@@ -7145,91 +7359,8 @@ extension AppDelegate: NSWindowDelegate {
             Task { @MainActor in
                 defer { deliverySlot.finish() }
                 _ = await prior?.value
-                // ESC-cancel checkpoint: unlike the optimistic first paste, the
-                // swap (Cmd+Z undo + repaste) had no early guard — so an ESC
-                // could still trigger an undo/repaste after cancellation. Bail.
                 guard !Task.isCancelled, !self.recordingState.isCancelled(for: mySession) else { return }
                 let tPasteStart = CFAbsoluteTimeGetCurrent()
-                if optimisticSwapNeeded, let sig = optimisticSig {
-                    // SWAP PATH — optimistic paste already ran, try to replace.
-                    let pb = NSPasteboard.general
-                    let currentClipboard = pb.string(forType: .string) ?? ""
-                    if currentClipboard != sig {
-                        print("[VOICE] OPTIMISTIC swap SKIPPED — clipboard changed since paste (current!=sig)")
-                        if autoCopy {
-                            DictationPasteboard.write(finalText, to: pb)
-                        }
-                    } else {
-                        if let id = capturedTargetForTask,
-                           let app = NSRunningApplication.runningApplications(withBundleIdentifier: id).first,
-                           !app.isActive {
-                            app.activate()
-                        }
-                        try? await Task.sleep(nanoseconds: 60_000_000)
-                        self.cursorPaster.undoLastPaste()
-                        try? await Task.sleep(nanoseconds: 60_000_000)
-                        // TRANSCRIPT-LOSS SAFETY NET (mirrors the final-paste
-                        // path): keep the polished text on the clipboard as the
-                        // recovery net whether or not auto-copy is on, and never
-                        // restore the prior clipboard over it. If the synthetic
-                        // repaste fails, CursorPaster's toast tells the user to
-                        // press Cmd+V — that must actually paste their transcript.
-                        DictationPasteboard.write(finalText, to: pb)
-                        self.cursorPaster.pasteAtCursor(
-                            finalText,
-                            restoreClipboard: false,
-                            preFormatted: polishOwnedFormatting
-                        )
-                        try? await Task.sleep(nanoseconds: 60_000_000)
-                    }
-                    Qwen3Polisher.shared.updateRollingContext(finalText)
-                    let pasteMs = (CFAbsoluteTimeGetCurrent() - tPasteStart) * 1000
-                    let totalMs = (CFAbsoluteTimeGetCurrent() - tPipelineStart) * 1000
-                    fputs("[LATENCY] Paste (optimistic-swap branch): \(Int(pasteMs))ms\n", stderr)
-                    run.finish(outcome: "optimistic-swap", output: finalText, fallback: traceFallback)
-                    fputs("[LATENCY] TOTAL pipeline (optimistic): \(Int(totalMs))ms (parakeet=\(Int(parakeetMs)) formatter=\(Int(formatterMs)) polish=\(polishMs) paste=\(Int(pasteMs)))\n", stderr)
-                    Telemetry.log("latency.pipeline", properties: [
-                        "total_ms": Int(totalMs),
-                        "parakeet_ms": Int(parakeetMs),
-                        "formatter_ms": Int(formatterMs),
-                        "polish_ms": polishMs,
-                        "paste_ms": Int(pasteMs),
-                        "polish_enabled": polishEnabledByUser,
-                        "polish_skipped_short": skipPolish,
-                        "input_chars": formatted.count,
-                        "output_chars": finalText.count,
-                        "optimistic_paste": true
-                    ])
-                    return
-                }
-                if optimisticActive && !optimisticSwapNeeded {
-                    // Optimistic paste already landed the right text — nothing to do.
-                    print("[VOICE] OPTIMISTIC paste was sufficient — polish unchanged")
-                    if autoCopy {
-                        let pb = NSPasteboard.general
-                        DictationPasteboard.write(finalText, to: pb)
-                    }
-                    Qwen3Polisher.shared.updateRollingContext(finalText)
-                    let pasteMs = (CFAbsoluteTimeGetCurrent() - tPasteStart) * 1000
-                    let totalMs = (CFAbsoluteTimeGetCurrent() - tPipelineStart) * 1000
-                    fputs("[LATENCY] Paste (optimistic-noop branch): \(Int(pasteMs))ms\n", stderr)
-                    run.finish(outcome: "optimistic", output: finalText, fallback: traceFallback)
-                    fputs("[LATENCY] TOTAL pipeline (optimistic-noop): \(Int(totalMs))ms (parakeet=\(Int(parakeetMs)) formatter=\(Int(formatterMs)) polish=\(polishMs) paste=\(Int(pasteMs)))\n", stderr)
-                    Telemetry.log("latency.pipeline", properties: [
-                        "total_ms": Int(totalMs),
-                        "parakeet_ms": Int(parakeetMs),
-                        "formatter_ms": Int(formatterMs),
-                        "polish_ms": polishMs,
-                        "paste_ms": Int(pasteMs),
-                        "polish_enabled": polishEnabledByUser,
-                        "polish_skipped_short": skipPolish,
-                        "input_chars": formatted.count,
-                        "output_chars": finalText.count,
-                        "optimistic_paste": true,
-                        "optimistic_noop": true
-                    ])
-                    return
-                }
                 if autoCopy {
                     print("[VOICE] Copying to clipboard...")
                     let pb = NSPasteboard.general
@@ -7256,7 +7387,10 @@ extension AppDelegate: NSWindowDelegate {
                     let secure = pasteTargetSecure || verdict == "secure-field"
                     trace.pasteVerdict = verdict
                     DictationTraceLog.append(trace)
-                    run.timing("pasteAtMs", Int((CFAbsoluteTimeGetCurrent() - keyUpAt) * 1000))
+                    // pasteAtMs is when the paste was sent. The look at whether it landed comes ~0.3 s later and is not a wait.
+                    let checkedAt = Int((CFAbsoluteTimeGetCurrent() - keyUpAt) * 1000)
+                    if let sentAt = trace.stagesMs["pasteSentAtMs"] { run.timing("pasteAtMs", sentAt) }
+                    run.timing("pasteCheckedAtMs", checkedAt)
                     run.finish(outcome: verdict, output: finalText, fallback: trace.fallbackReason, secureField: secure)
                     let runID = run.snapshot.id
                     Task { @MainActor in self.lastDictationRunID = runID }
@@ -7286,6 +7420,7 @@ extension AppDelegate: NSWindowDelegate {
                         recordPaste("cancelled")
                         return
                     }
+                    if !drawings.isEmpty { await self.cursorPaster.returnForDrawings(started: claimed?.startedTarget) }
                     print("[VOICE] Calling pasteAtCursor...")
                     print("[VOICE-TIMING] paste scheduled at \(Date()) chars=\(finalText.count)")
                     // CursorPaster performs delayed target validation and owns clipboard
@@ -7297,9 +7432,11 @@ extension AppDelegate: NSWindowDelegate {
                         finalText,
                         restoreClipboard: deliveryIntent.restoreClipboard,
                         preFormatted: polishOwnedFormatting,
-                        expectedTarget: claimed?.pasteTarget,
+                        expectedTarget: drawings.isEmpty ? claimed?.pasteTarget
+                            : CursorPaster.targetWithDrawings(started: claimed?.startedTarget, stopped: claimed?.pasteTarget,
+                                                              front: NSWorkspace.shared.frontmostApplication?.bundleIdentifier),
                         requireCapturedTarget: deliveryIntent.requireCapturedTarget,
-                        submitAfterVerifiedPaste: deliveryIntent.shouldSubmit,
+                        submitAfterVerifiedPaste: deliveryIntent.shouldSubmit && drawings.isEmpty,
                         maySubmit: { [weak self] in
                             guard let self else { return false }
                             return self.recordingState.recordingSessionID == mySession &&
@@ -7323,13 +7460,23 @@ extension AppDelegate: NSWindowDelegate {
                             }
                         },
                         onDispatched: { [weak self] in
-                            // Stamped when Cmd+V is posted. `completion` waits for the clipboard restore (0.6 s),
-                            // which made the cue late and dropped every readback verdict that arrived before it
-                            // (28 Nov to 2 Dec 2026: 52 verified pastes logged as "unverified", 3 s late).
+                            // Stamped when Cmd+V is posted. Completion fires at dispatch now (the
+                            // 0.6 s clipboard restore runs in the background), so this cue is on time.
                             trace.stagesMs["pasteSentAtMs"] = Int((CFAbsoluteTimeGetCurrent() - keyUpAt) * 1000)
                             // Wispr plays its paste cue once a dictation is pasted.
                             SoundEffects.playDone()
-                            // Wispr's auto-cleanup nudge: "Cleaned up! See what's changed".
+                            // Pictures and a pressed Enter are more than one step, so one Undo would not be enough.
+                            if let self, drawings.isEmpty, !deliveryIntent.shouldSubmit, self.lastTranscript.text == finalText {
+                                self.lastTranscript.markPasted(app: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+                            }
+                            if let self, !drawings.isEmpty {
+                                // The words need their clipboard for 0.6 s. The pictures follow.
+                                Task { @MainActor in
+                                    await DrawCapture.shared.deliver(drawings, words: finalText, wordsSettled: 0.9,
+                                        press: { self.cursorPaster.pressPasteForDrawing() },
+                                        mayDeliver: { !self.recordingState.isCancelled(for: mySession) })
+                                }
+                            }
                             if let self, let diff = PolishDiff.autoCleanupNudge(raw: rawText, final: finalText,
                                                                                  level: CleanupLevel.current.rawValue) {
                                 self.recordingState.polishDiff = diff
@@ -7345,20 +7492,38 @@ extension AppDelegate: NSWindowDelegate {
                                 case .unknown: recordPaste("unverified")
                                 }
                             }
-                            // Learning starts only after the paste is verified in the field.
-                            // A sent event is not enough, and unknown or not-landed starts nothing.
-                            guard verdict == .verified, let target = claimed?.pasteTarget else { return }
+                            // Learning starts once the paste is known to be in the field. An "unknown"
+                            // readback still starts it: CorrectionLearner.track re-reads the field and
+                            // refuses unless the pasted text is actually there, so starting on unknown
+                            // only loses the unverified cases (nothing is learned from a paste that
+                            // never landed). "notLanded" starts nothing.
+                            if verdict == .notLanded {
+                                // Nothing went in, so an Undo would take back something else.
+                                Task { @MainActor in if self.lastTranscript.text == finalText { self.lastTranscript.markUndone() } }
+                            }
+                            guard verdict != .notLanded, let target = claimed?.pasteTarget else { return }
                             CorrectionLearner.shared.track(pastedText: finalText, snapshot: target,
                                                            dictationID: claimed?.sessionId.uuidString)
                         },
                         onFailure: { [weak self] reason in
                             skippedInSecureField = reason == .secureField
                             if reason == .secureField { pasteTargetSecure = true }
+                            // Before the check below: a newer recording must not make these words disappear.
+                            if reason == .appChanged, drawings.isEmpty, let self,
+                               !self.recordingState.isCancelled(for: mySession), let app = claimed?.pasteTarget?.bundleId {
+                                self.holdUntilBack(finalText, app: app)
+                                return
+                            }
                             guard let self,
                                   self.recordingState.recordingSessionID == mySession,
                                   !self.recordingState.isCancelled(for: mySession) else { return }
                             if reason == .notConfirmed {
                                 self.showCopiedNotice()
+                                return
+                            }
+                            if !drawings.isEmpty, reason != .secureField {
+                                DrawCapture.shared.follow(drawings, words: finalText,
+                                                          press: { self.cursorPaster.pressPasteForDrawing() })
                                 return
                             }
                             self.showPasteRecovery(finalText, id: recoveryID, secureField: reason == .secureField)
@@ -7394,20 +7559,15 @@ extension AppDelegate: NSWindowDelegate {
                 ])
             }
 
-            // Record for the Recent Dictations submenu. We persist BOTH the
-            // pre-polish formatted text and the final polished text so the
-            // BigMenu's History view can show a before/after compare. When
-            // polish was a no-op (disabled / unavailable / didn't change
-            // anything) the storage helper drops `raw` to avoid duplication.
-            // Count how many spoken voice-commands the formatter turned into
-            // actual punctuation/formatting. Heuristic: count standalone-word
-            // matches in the raw Parakeet text. Conservative — keeps it cheap
-            // and predictable. Drives the "fixes made by voice" stats card.
+            // Record for the Recent Dictations submenu. We persist BOTH the pre-polish formatted text and the final
+            // polished text so the BigMenu's History view can show a before/after compare. When polish was a no-op
+            // (disabled / unavailable / didn't change anything) the storage helper drops `raw` to avoid duplication.
+            // Count how many spoken voice-commands the formatter turned into actual punctuation/formatting.
+            // Heuristic: count standalone-word matches in the raw Parakeet text. Conservative — keeps it cheap and
+            // predictable.
             let commandCount = countVoiceCommands(in: rawText)
-            // Diff the pre-polish formatted text against the polished output to
-            // count real fix-events (spelling, capitalization, grammar, filler
-            // removal). Zero when polish was a no-op / disabled / skipped.
-            // Drives the BigMenu "fixes by voice" stat card.
+            // Diff the pre-polish formatted text against the polished output to count real fix-events (spelling,
+            // capitalization, grammar, filler removal). Zero when polish was a no-op / disabled / skipped.
             let fixCount: Int? = {
                 let trimmedPol = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
                 let trimmedRaw = formatted.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -7520,7 +7680,23 @@ extension AppDelegate: NSWindowDelegate {
         guard !recordingState.lastPastedText.isEmpty else { return }
         if let id = lastDictationRunID { FlowRunLog.followup(id: id, kind: "dictation", followup: "undo-paste") }
         dismissUndoPasteToast()
-        showToast("Use Undo in the original app")
+        if canUndoDictation() { undoDictation() } else { showToast("Use Undo in the original app") }
+    }
+
+    private func canUndoDictation() -> Bool {
+        lastTranscript.canUndoPaste(
+            isRecording: recordingState.isRecording,
+            frontApp: NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+            sinceTyping: CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown))
+    }
+
+    /// Takes the last dictation out of the field again.
+    private func undoDictation() {
+        guard canUndoDictation() else { showToast("Use Undo in the original app"); return }
+        if let id = lastDictationRunID { FlowRunLog.followup(id: id, kind: "dictation", followup: "undo-paste") }
+        lastTranscript.markUndone()
+        cursorPaster.undoLastPaste()
+        showToast("Dictation undone")
     }
 
     /// Undo button on the cancelled toast — paste the discarded transcript.
@@ -7536,6 +7712,7 @@ extension AppDelegate: NSWindowDelegate {
         switch plan {
         case .nothing:
             print("[VOICE] Undo → nothing kept from the cancelled dictation")
+            DrawCapture.shared.restoreCancelled(words: "", press: { false })
             showToast("Nothing to restore")
         case .pasteText(let text):
             pasteRestored(text)
@@ -7574,7 +7751,8 @@ extension AppDelegate: NSWindowDelegate {
     }
 
     private func pasteRestored(_ text: String) {
-        cursorPaster.pasteFormatted(DictationFinalPass.apply(text), formatter: textFormatter)
+        cursorPaster.pasteFormatted(DictationFinalPass.plainDashes(DictationFinalPass.apply(text)), formatter: textFormatter)
+        DrawCapture.shared.restoreCancelled(words: text, press: { [weak self] in self?.cursorPaster.pressPasteForDrawing() ?? false })
     }
 
     // MARK: - Hotkey
@@ -7592,6 +7770,27 @@ extension AppDelegate: NSWindowDelegate {
             }
         }
         hotkeyService.startMonitoring()
+        // Draw: double-tap and hold Left Shift. Starts a hands-free dictation when none is running.
+        DrawCapture.shared.ensureRecording = { [weak self] in
+            guard let self, !self.flowIsYielding else { return false }
+            if self.recordingState.isRecording { return true }
+            guard self.checkModelsReadyOrToast() else { return false }
+            self.hotkeyService.fnSpacePressed()
+            return self.recordingState.isRecording
+        }
+        DrawCapture.shared.discardStarted = { [weak self] in
+            guard let self, self.recordingState.isRecording || self.recordingState.pendingRecordingStart else { return }
+            Telemetry.log("draw.chord_cancel")
+            self.hotkeyService.endSessionFromUI()
+            self.exitLockMode()
+            self.discardUnconfirmedShortcut()
+        }
+        DrawCapture.shared.isListening = { [weak self] in self?.recordingState.isRecording ?? false }
+        DrawCapture.shared.spokenSeconds = { [weak self] in self?.coordinator.audioCapture.voicedDurationSeconds ?? 0 }
+        DrawCapture.shared.archivedFiles = { [weak self] in self?.coordinator.storage.latestDrawingFiles() ?? [] }
+        DrawCapture.shared.notify = { [weak self] in self?.showToast($0) }
+        DrawCapture.shared.start()
+        SelectionWake.shared.start()
     }
 
     /// Control+Command+V gate: a remembered transcript exists and nothing is recording.
@@ -7599,24 +7798,23 @@ extension AppDelegate: NSWindowDelegate {
         lastTranscript.shouldHandlePasteLast(isRecording: recordingState.isRecording)
     }
 
-    /// The start cue plays once the microphone has delivered its first buffer, or after 250 ms at most, so it marks
-    /// the moment audio is really recording (a cold engine start took about 100 ms on 22 Nov 2026).
     private func playStartCueWhenWarm() {
         Task { @MainActor [weak self] in
+            guard let session = self?.recordingState.recordingSessionID else { return }
             let deadline = ContinuousClock.now + .milliseconds(250)
             while let self, !self.coordinator.audioCapture.hasCapturedBuffer, ContinuousClock.now < deadline {
                 try? await Task.sleep(for: .milliseconds(10))
             }
+            guard let self, self.recordingState.isRecording,
+                  self.recordingState.recordingSessionID == session else { return }
             SoundEffects.playStart()
         }
     }
 
-    /// Control+Command+V: paste the last finished dictation again through the
-    /// same CursorPaster path as normal dictation. The text is already final, so
-    /// it is pasted verbatim (preFormatted) rather than re-adjusted for spacing.
-    /// Control+Command+Z: the last dictation was polished, and the speaker wants what they said.
-    /// Undo the paste in the app (one Command+Z), then paste the pre-polish text. Works once per
-    /// dictation; logged as a follow-up so it counts as a label for training (26 Nov 2026).
+    /// Control+Command+V: paste the last finished dictation again through the same CursorPaster path as normal
+    /// dictation. The text is already final, so it is pasted verbatim (preFormatted) rather than re-adjusted for
+    /// spacing. Control+Command+Z: the last dictation was polished, and the speaker wants what they said. Undo the
+    /// paste in the app (one Command+Z), then paste the pre-polish text.
     private func handleUseRawTranscript() {
         guard lastTranscript.shouldHandleUseRaw(isRecording: recordingState.isRecording),
               let raw = lastTranscript.raw else { return }
@@ -7643,6 +7841,9 @@ extension AppDelegate: NSWindowDelegate {
         let recoveryID = beginPasteRecoveryWindow()
         let autoCopy = UserDefaults.standard.object(forKey: "autoCopy") as? Bool ?? true
         cursorPaster.pasteAtCursor(text, restoreClipboard: !autoCopy, preFormatted: true,
+                                  onDispatched: { [weak self] in
+                                      DrawCapture.shared.wordsPasted(again: text, press: { self?.cursorPaster.pressPasteForDrawing() ?? false })
+                                  },
                                   onFailure: { [weak self] reason in
             self?.showPasteRecovery(text, id: recoveryID, secureField: reason == .secureField)
         })
@@ -7767,10 +7968,12 @@ extension AppDelegate: NSWindowDelegate {
             showToast("Dictation waits while Wispr Flow is open.")
             return false
         }
-        if Qwen3Polisher.isEnabled { Qwen3Polisher.shared.prewarm() }
-        // Opt+1 is likely next: have its model loaded (or its idle clock restarted) by then.
-        Task { await TypoFixModel.shared.warmOnActivity() }
         if coordinator.transcription.admitRetainedCapture() {
+            if Qwen3Polisher.isEnabled, CleanupLevel.current != .none {
+                if Qwen4Local.backend == .mac { Qwen4Local.warmForCapture() }
+                else { Qwen3Polisher.shared.prewarm() }
+            }
+            if !Qwen4Local.enabled { Task { await TypoFixModel.shared.warmOnActivity() } }
             if recordingState.flowNotice?.kind == .preparing { recordingState.flowNotice = nil }
             return true
         }
@@ -7840,6 +8043,8 @@ extension AppDelegate: HotkeyServiceDelegate {
         // === Model readiness gate ===
         // Require speech recognition; cleanup can use its safe fallback while warming.
         guard checkModelsReadyOrToast() else { return }
+        let provisional = hotkeyService.isStartingStandaloneFn
+        recordingState.isShortcutProvisional = provisional
         WakeWordService.shared.pauseWhileRecording()
 
         // [VOICE-TIMING] hotkey press received at the gate-passed boundary
@@ -7890,7 +8095,7 @@ extension AppDelegate: HotkeyServiceDelegate {
             // the OR in pillPhase keeps the pill in .recording across that handover.
             coordinator.startRecording()
             print("[VOICE-TIMING] startRecording() returned (Path 2) at \(Date())")
-            playStartCueWhenWarm()
+            presentHotkeyCapture(provisional: provisional)
             captureTargetApp()
             print("[VOICE-HK] Path 2: post-startRecording isRecording=\(recordingState.isRecording)")
             return
@@ -7922,7 +8127,7 @@ extension AppDelegate: HotkeyServiceDelegate {
         // the icon immediately so the waveform symbol appears without lag.
         scheduleMenuBarIconTimer()
         refreshMenuBarIcon()
-        playStartCueWhenWarm()
+        presentHotkeyCapture(provisional: provisional)
         captureTargetApp()
         // Safety timer: if the audio engine never flips isRecording=true within 2s,
         // clear pendingRecordingStart so the pill doesn't latch in .recording forever.
@@ -7945,10 +8150,8 @@ extension AppDelegate: HotkeyServiceDelegate {
     /// machine gates this). No need for an additional duration check.
     /// Always commit.
     func hotkeyDidDeactivate() {
-        // Unconditional clear FIRST — covers the case where the user releases
-        // during audio-engine spin-up. If we wait for any other state check
-        // and bail out, the pending flag stays true forever and the pill
-        // latches in .recording (see 5.1 "stays on after release").
+        // Unconditional clear FIRST — covers the case where the user releases during audio-engine spin-up.
+        recordingState.isShortcutProvisional = false
         recordingState.pendingRecordingStart = false
         recordingState.pendingRecordingStartAt = nil
         print("[VOICE-HK] >>> hotkeyDidDeactivate ENTER  thread=\(Thread.isMainThread ? "main" : "BG")  isRecording=\(recordingState.isRecording)  isLocked=\(recordingState.isLocked)  isTranscribing=\(recordingState.isTranscribing)")
@@ -7988,44 +8191,29 @@ extension AppDelegate: HotkeyServiceDelegate {
         finishRecording()
     }
 
-    /// Double-tap window expired without a second tap. The recording that
-    /// started on the first keyDown has been running this whole time —
-    /// discard it silently.
-    func hotkeyDidQuickRelease() {
-        // Unconditional clear FIRST — same rationale as hotkeyDidDeactivate.
-        // Any early-return path below would otherwise leave the pending flag
-        // stuck true and the pill latched in .recording.
+    func hotkeyDidQuickRelease() { discardUnconfirmedShortcut() }
+
+    func hotkeyDidCancelChord() { discardUnconfirmedShortcut() }
+
+    private func discardUnconfirmedShortcut() {
+        guard !recordingState.isLocked else { return }
         recordingState.pendingRecordingStart = false
         recordingState.pendingRecordingStartAt = nil
-        print("[VOICE-HK] >>> hotkeyDidQuickRelease ENTER  thread=\(Thread.isMainThread ? "main" : "BG")  isRecording=\(recordingState.isRecording)  isLocked=\(recordingState.isLocked)")
-        defer { print("[VOICE-HK] <<< hotkeyDidQuickRelease EXIT") }
-        if recordingState.isLocked {
-            print("[VOICE-HK] hotkeyDidQuickRelease: locked, bailing")
-            return
-        }
-        guard recordingState.isRecording else {
-            print("[VOICE-HK] hotkeyDidQuickRelease: NOT recording, bailing (state desync?)")
-            return
-        }
-        print("[VOICE-HK] Quick tap → discard, Wispr's Debounce card when eligible")
-        if let notice = FlowNoticeRules.debounce(shortcut: FlowShortcutName.dictation) {
-            SoundEffects.playNotice(.alert)
-            recordingState.flowNotice = notice
-        }
         recordingStartedAt = nil
-        // (pendingRecordingStart was already cleared unconditionally at the
-        // top of this handler — see the 5.1 fix.)
-        // BUGFIX (Category 8): claim + explicitly delete the tiny audio file so
-        // quick taps don't accumulate orphan .caf files on disk.
-        let claimedForQuick = coordinator.claimRecordingSync()
-        let urlToDeleteQuick = claimedForQuick?.audioURL
+        coordinator.discardUnconfirmedShortcut()
+        recordingState.isShortcutProvisional = false
+        WakeWordService.shared.resume()
+    }
+
+    private func presentHotkeyCapture(provisional: Bool) {
+        guard provisional else { playStartCueWhenWarm(); return }
+        let session = recordingState.recordingSessionID
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            _ = await self.coordinator.stopRecording(claiming: claimedForQuick)
-            if let url = urlToDeleteQuick {
-                try? FileManager.default.removeItem(at: url)
-            }
-            self.recordingState.currentTranscript = []
+            try? await Task.sleep(for: .milliseconds(Int(FnKeyTap.quietWindow * 1000)))
+            guard let self, self.recordingState.recordingSessionID == session,
+                  self.recordingState.isRecording, self.recordingState.isShortcutProvisional else { return }
+            self.recordingState.isShortcutProvisional = false
+            self.playStartCueWhenWarm()
         }
     }
 
@@ -8043,7 +8231,10 @@ extension AppDelegate: HotkeyServiceDelegate {
               AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
               AXIsProcessTrusted(), checkModelsReadyOrToast() else { return }
         if recordingState.showingCancelledToast { dismissCancelledToast() }
-        print("[VOICE-HK] Double-tap → enter lock mode")
+        if recordingState.isShortcutProvisional {
+            recordingState.isShortcutProvisional = false
+            playStartCueWhenWarm()
+        }
         enterLockMode()
     }
 }
@@ -8057,6 +8248,7 @@ class RecordingState {
     var micHint: String?
     var flowWindowRequest: FlowWindowRequest?
     var isRecording = false
+    var isShortcutProvisional = false
     var isPaused = false
     var isLocked = false                  // lock mode (X/✓ buttons or double-tap hotkey)
     /// Number of finish tasks currently in the transcribe/polish phase.
@@ -8086,12 +8278,9 @@ class RecordingState {
     /// Set true the moment cancel fires. Checked by finishRecording() before
     /// pasting — if true, the paste is skipped. Cleared when a new recording starts.
     var sessionCancelled = false
-    /// The session ID that the in-flight cancel was meant for. Set alongside
-    /// `sessionCancelled` so the cancel is SESSION-SCOPED: an ESC aimed at the
-    /// current recording must not silently drop an UNRELATED background finish
-    /// task that's still legitimately in flight. `nil` means "cancel applies to
-    /// whatever session is current" (legacy/global semantics). Cleared when a
-    /// new recording starts.
+    /// The session ID that the in-flight cancel was meant for. Set alongside `sessionCancelled` so the cancel is
+    /// SESSION-SCOPED: an ESC aimed at the current recording must not silently drop an UNRELATED background finish
+    /// task that's still legitimately in flight. Cleared when a new recording starts.
     var cancelledSessionID: UUID? = nil
     /// Session-scoped cancel check. True only when a cancel is active AND it
     /// targets `session` (or was a global cancel with no specific session).
@@ -8099,9 +8288,8 @@ class RecordingState {
         cancelledSessions.contains(session)
             || (sessionCancelled && (cancelledSessionID == nil || cancelledSessionID == session))
     }
-    /// Sessions whose finish task may still be running (newest last, capped) and the ones an Escape after
-    /// recording cancelled. Escape while nothing is recording means "paste nothing": at 17:03 on 28 Nov 2026 Esc
-    /// cancelled only the newest (empty) session and the slow one before it still pasted.
+    /// Sessions whose finish task may still be running (newest last, capped) and the ones an Escape after recording
+    /// cancelled.
     var recentSessions: [UUID] = []
     var cancelledSessions: Set<UUID> = []
     func noteSessionInFlight(_ session: UUID) {
@@ -8111,8 +8299,6 @@ class RecordingState {
         cancelledSessions.formIntersection(Set(recentSessions))
     }
     var showingUndoPasteToast = false
-    /// Set for five seconds after a polish changed the selection: the pill reads
-    /// "Done. See changes" and a click shows what changed.
     var polishDiff: PolishDiff? = nil
     /// Wispr's `error` bar state: a red-edged bar for 500 ms after a dictation error.
     var showingErrorPill = false
@@ -8157,7 +8343,8 @@ class RecordingState {
     /// a stale finish from a previous session from clobbering a new recording
     /// (e.g., re-pressing the hotkey while the prior pipeline is still draining).
     var recordingSessionID: UUID = UUID()
-    /// True while an Opt+1 "polish selected text" operation is in flight.
+    var polishMode: PillPolishMode = .normal
+    /// True from selection capture through application.
     var isPolishingSelection: Bool = false {
         didSet {
             guard oldValue != isPolishingSelection else { return }
@@ -8180,9 +8367,7 @@ class RecordingState {
     /// Used to tint the idle pill and route a tap to startMeetingCapture() instead
     /// of starting a regular dictation.
     var isMeetingAppActive: Bool = false
-    /// The running notes were started by the call detector, not by the user.
     var meetingAutoCaught: Bool = false
-    /// The pill shows "Not this one" beside Stop while this is true (the first two minutes of caught notes).
     var meetingCanDismiss: Bool = false
     /// Live elapsed seconds of the active meeting capture session, mirrored from
     /// MeetingCaptureService.durationSeconds every 0.5s. Reset to 0 when capture stops.
@@ -8191,16 +8376,16 @@ class RecordingState {
     /// Mirrored from MeetingCaptureService.liveTranscript every 2s. Cleared when capture stops.
     var meetingLiveTranscript: [TranscriptSegment] = []
     var meetingLiveTranscriptStatus: String = ""
+    /// Unix seconds of the last caption, "" before the first (see MeetingLiveCaption).
+    var meetingHeardAt: String = ""
     var elapsedSeconds: Int = 0
     var currentTranscript: [TranscriptSegment] = []
     var audioLevels: [Float] = Array(repeating: 0, count: 32)
     /// Wispr-style 0..1 level for the pill bars (AudioCaptureService.barLevel).
     var barLevel: Float = 0
-    /// Perceptual 0..1 input level. Drives the pill's always-on "I hear you"
-    /// breathing so the user gets feedback even when speaking quietly.
+    /// Perceptual 0..1 input level.
     var inputLevel: Float = 0
-    /// True after >2s of effectively-zero input during a recording. Surfaces
-    /// a one-shot "no input detected" hint on the pill.
+    /// True after >2s of effectively-zero input during a recording.
     var noInputDetected: Bool = false
     var modelState: ModelState = .notDownloaded
 
@@ -8283,10 +8468,16 @@ class RecordingState {
     var meetingsLoadState: MeetingsLoadState = .initial
 
     /// Bundle ID of the meeting app that triggered the current capture session.
-    /// Set by OverlayPanel's poll when a meeting app is detected frontmost,
+    /// Set by the call detectors (CallAppDetector, MeetBridge),
     /// then copied into MeetingCaptureService before startCapture() so it can
     /// be persisted on the saved Meeting record. Nil when no meeting is active.
     var meetingSourceBundleID: String? = nil
+
+    /// The pill's frontmost-app poll only tints the pill. The call detectors own `meetingSourceBundleID`:
+    /// erasing it here blocked browser calls and stopped them from auto-ending.
+    func applyMeetingPoll(isMeeting: Bool) {
+        isMeetingAppActive = isMeeting
+    }
 
     /// Participant names scraped from the call platform's DOM by the Chrome
     /// extension (Google Meet, Discord, Teams, Slack huddles). Populated by
@@ -8298,7 +8489,8 @@ class RecordingState {
 
     /// The pill's phase for these flags (`PillPhaseResolver`, Views/Pill/PillStateMachine.swift).
     var pillPhase: PillPhase {
-        PillPhaseResolver.phase(isRecording: isRecording, isLocked: isLocked, pendingStart: pendingRecordingStart,
+        PillPhaseResolver.phase(isRecording: isRecording && !isShortcutProvisional, isLocked: isLocked,
+                                pendingStart: pendingRecordingStart && !isShortcutProvisional,
                                 isTranscribing: isTranscribing, isPolishingSelection: isPolishingSelection,
                                 showingCancelled: showingCancelledToast, showingUndoPaste: showingUndoPasteToast,
                                 showingPolishDone: polishDiff != nil)
@@ -8355,10 +8547,8 @@ class RecordingState {
 
 // MARK: - MeetingActiveNotificationDelegate
 //
-// UN delegate proxy that owns the "Voice is recording your meeting" banner.
-// Installed by AppDelegate the first time meeting capture starts. Everything
-// it doesn't handle (transcript-ready taps, etc.) is forwarded to the
-// existing `MeetingNotifier.delegate` so legacy routing keeps working.
+// Installed by AppDelegate the first time meeting capture starts. Everything it doesn't handle (transcript-ready
+// taps, etc.) is forwarded to the existing `MeetingNotifier.delegate` so legacy routing keeps working.
 //
 // Intercepts:
 //   • Tap on the "Stop Recording" action button (categoryIdentifier ==

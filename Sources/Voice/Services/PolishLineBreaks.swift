@@ -1,11 +1,5 @@
 import Foundation
 
-/// 28 Nov 2026: the cleanup models join lines the speaker broke on purpose — a spoken
-/// "new line" in dictation or a break in the selected text. The break is the user's, not the
-/// model's. Every break he typed that the polished text lost (or a blank line it
-/// shrank) is put back by word alignment, tolerating corrected typos around it: only
-/// newlines go back, never a word changes. When the words around a break no longer
-/// resemble the user's, the model restructured and that spot stays as it wrote it.
 enum LineBreakRestoration {
     /// Above this many word tokens the O(n·m) alignment is not worth the wait.
     private static let maxWords = 900
@@ -29,8 +23,8 @@ enum LineBreakRestoration {
         // Typos change words, so only a minority has to match exactly; each break is checked on its own below.
         guard matched.count >= max(2, src.count * minimumMatchRatio / 10) else { return edited }
 
-        // Walk the user's line breaks. Each one is placed between the nearest exactly matched words; when a word
-        // next to the break was corrected ("tihisis" -> "this is"), the closest spelling decides the spot.
+        // Each one is placed between the nearest exactly matched words; when a word next to the break was corrected
+        // ("tihisis" -> "this is"), the closest spelling decides the spot.
         var replacements: [(gap: Range<String.Index>, newlines: Int)] = []
         var usedBoundaries = Set<Int>()
         var anchor = 0
@@ -75,8 +69,7 @@ enum LineBreakRestoration {
         return result
     }
 
-    /// How many of the edited words between two anchors belong above the break: the split whose two halves
-    /// are spelled closest to what he typed on each side. Nil when neither half resembles it (a rewrite).
+    /// Nil when neither half resembles it (a rewrite).
     private static func bestSplit(left: String, right: String, edited: [String]) -> Int? {
         // The next line's first word matched exactly: the break goes right before it. Otherwise, if the
         // previous line's last word matched exactly: the break goes right after it.

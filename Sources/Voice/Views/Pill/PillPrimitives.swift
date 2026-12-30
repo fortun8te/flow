@@ -3,26 +3,7 @@ import AppKit
 
 // MARK: - Layout helpers shared by every pill view
 
-/// The pill's own coordinate space: the hosting view, top-left origin.
-enum PillSpace {
-    static let name = "pill.root"
-}
-
-/// Union of every clickable thing on screen, in `PillSpace`. The panel lets clicks through
-/// everywhere else.
-struct PillHitAreaKey: PreferenceKey {
-    static let defaultValue = CGRect.null
-    static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = value.union(nextValue()) }
-}
-
 extension View {
-    /// Marks this view's frame as clickable.
-    func pillHitArea(_ enabled: Bool = true) -> some View {
-        background(GeometryReader { proxy in
-            Color.clear.preference(key: PillHitAreaKey.self,
-                                   value: enabled ? proxy.frame(in: .named(PillSpace.name)) : .null)
-        })
-    }
 
 }
 
@@ -49,9 +30,21 @@ struct PillWaveform: View {
     var barLevel: Float?
     /// Solid ink once the microphone is live; faint before and after.
     var live = true
+    /// The same in between, while the pill goes from one to the other. Nil: just `live`.
+    var voice: Double?
+    /// 0...1: a slow wave runs through the bars while the pill writes.
+    var busy = 0.0
+    /// Dictation: read on the bars' own clock, so a new level redraws the bars and nothing else.
+    var meter: (@MainActor () -> Float)?
+    /// The pill's one wave, kept across every face that shows it.
+    var shared: PillWaveSmoother?
     var vertical = false
+    var tint: Color?
     @Environment(\.pillSkin) private var skin
-    @State private var smoother = PillWaveSmoother()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.pillFilm) private var film
+    @State private var ownSmoother = PillWaveSmoother()
+    private var smoother: PillWaveSmoother { film?.smoother ?? shared ?? ownSmoother }
 
     private static let wave: [(Double, Double)] = [(0, 1), (0.2, 1.2), (0.4, 1.5), (0.8, 1.1), (0.9, 1.3), (1, 1)]
 
@@ -93,43 +86,64 @@ struct PillWaveform: View {
 
     var body: some View {
         let style = skin.waveform
-        let ink = skin.palette.ink, faint = skin.palette.inkFaint
-        let still = !animated && (barLevel ?? 0) == 0 && smoother.value <= 0
-        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: still)) { tick in
-            let now = tick.date.timeIntervalSinceReferenceDate
+        let ink = tint ?? skin.palette.ink, faint = tint?.opacity(0.85) ?? skin.palette.inkFaint
+        let strength = min(1, max(0, voice ?? (live ? 1 : 0), busy * PillToken.barWorkInk.now, barLevel != nil || meter != nil ? PillToken.barQuietInk.now : 0))
+        let dictation = barLevel != nil || meter != nil
+        let working = animated && !reduceMotion && busy > 0
+        let moving = animated && !reduceMotion && (voice ?? 1) > 0
+        // No idle frame loop for a static face. A fresh microphone reading still
+        // invalidates this view, and the meter remains readable under Reduce Motion.
+        let still = !working && (voice == 0 || (!moving && (meter?() ?? barLevel ?? 0) < Float(PillWaveSmoother.gate) && smoother.value == 0))
+        TimelineView(.animation(minimumInterval: reduceMotion ? 1.0 / 24 : 1.0 / 60, paused: still)) { tick in
+            let now = film?.time ?? tick.date.timeIntervalSinceReferenceDate
             // Dictation: 0...1 of the bar's room. Meetings keep their older level source.
-            let fill: Double? = barLevel.map { smoother.step(toward: Double($0), at: now) }
+            let fill: Double? = !dictation ? nil : voice == 0 ? 0
+                : smoother.step(toward: Double(meter?() ?? barLevel ?? 0), at: now) * (voice ?? 1)
+            let trail = moving && !meeting ? smoother.envelope : nil
             let scale: Double = max(1, meetingLevel * (meeting ? 2 : style.gain))
-            let shimmer = live && barLevel != nil && animated
-            let solid = meeting ? !collapsed : (barLevel != nil ? live : meetingLevel > 0.02)
+            let shimmer = strength > 0 && dictation && moving
+            // The wave starts before the first bar and leaves past the last one, so it never pops in or out.
+            let head = working ? (now / max(0.1, PillToken.workPulseSpeed.now)).truncatingRemainder(dividingBy: 1) * 1.7 - 0.35 : 0
+            let solid = meeting ? (collapsed ? 0 : 1) : (dictation ? strength : (meetingLevel > 0.02 ? 1 : 0))
+            let shade = solid >= 1 ? ink : solid <= 0 ? faint : faint.mix(with: ink, by: solid)
             // A canvas keeps fractional bar lengths; stacked views would snap them to whole points.
             Canvas { context, size in
                 let along = vertical ? size.height : size.width
                 let room = vertical ? size.width : size.height
                 let total = CGFloat(count) * style.barWidth + CGFloat(count - 1) * (style.barPitch - style.barWidth)
                 let start = (along - total) / 2
+                // One path and one fill for all bars: they share their colour.
+                var bars = Path()
                 for index in 0..<count {
                     let order = index < (count + 1) / 2 ? index : index - count
-                    let wave = animated ? 1 + (Self.waveMultiplier(now - 0.1 * Double(order)) - 1) * style.wave : 1
+                    let wave = moving ? 1 + (Self.waveMultiplier(now - 0.1 * Double(order)) - 1) * style.wave : 1
                     // A faint travelling shimmer while live: never a flat line, even in silence.
                     // Added in points near rest, not multiplied, so it never stretches loud bars to the edge.
-                    let glint: CGFloat = shimmer ? 1.5 * CGFloat(0.5 + 0.5 * sin(now * 4.2 - Double(index) * 0.7)) : 0
+                    let glint: CGFloat = shimmer ? 1.5 * strength * CGFloat(0.5 + 0.5 * sin(now * 4.2 - Double(index) * 0.7)) : 0
                     let barLength: CGFloat = {
                         if collapsed { return style.barWidth }
                         if meeting { return min(room * 0.88, 18, max(style.barWidth, 2 * style.restLength * scale * bulge(index) * wave)) }
                         guard let fill else { return style.restLength }
                         // The tallest bar tops out at 88% of the room: lively, never pinned flat against the edge.
-                        let shaped = min(0.88, fill * (0.35 + 0.65 * bulge(index)) * wave)
+                        // The centre leads each syllable. Outside bars follow the same
+                        // audio envelope a little later, with no synthetic peak on silence.
+                        let distance = abs(Double(index) - Double(count - 1) / 2)
+                        let lag = min(1, distance / max(1, Double(count - 1) / 2))
+                        let energy = trail.map { $0.level(at: lag) * (voice ?? 1) } ?? fill
+                        let shaped = min(0.88, energy * (0.35 + 0.65 * bulge(index)) * wave)
                         let reach = style.restLength + (room - style.restLength) * CGFloat(shaped)
-                        return min(room, max(style.restLength, reach + glint * CGFloat(1 - shaped)))
+                        let near = (Double(index) / Double(max(1, count - 1)) - head) / 0.17
+                        let pulse = working ? CGFloat(busy * PillToken.workPulse.now * exp(-near * near)) : 0
+                        return min(room, max(style.restLength, reach + glint * CGFloat(1 - shaped) + pulse))
                     }()
                     let a = start + CGFloat(index) * style.barPitch
                     let b = (room - barLength) / 2
                     let rect = vertical ? CGRect(x: b, y: a, width: barLength, height: style.barWidth)
                                         : CGRect(x: a, y: b, width: style.barWidth, height: barLength)
                     let radius = style.roundEnds ? min(rect.width, rect.height) / 2 : 0
-                    context.fill(Path(roundedRect: rect, cornerRadius: radius), with: .color(solid ? ink : faint))
+                    bars.addRoundedRect(in: rect, cornerSize: CGSize(width: radius, height: radius))
                 }
+                context.fill(bars, with: .color(shade))
             }
         }
         .frame(width: vertical ? across : length, height: vertical ? length : across)
@@ -143,7 +157,6 @@ struct PillWaveform: View {
 /// release (150 ms). Frame-rate independent.
 final class PillWaveSmoother {
     static let gate = 0.02
-    /// The recent peak lands at about 85% of the bar, not 100%, so loud speech stops pinning every bar (21 Nov 2026).
     static let headroom = 1.18
     static let curve = 0.5
     static let minimumPeak = 0.45
@@ -151,6 +164,26 @@ final class PillWaveSmoother {
     static let release = 0.15
     private(set) var value: Double = 0
     private(set) var peak = PillWaveSmoother.minimumPeak
+    /// Three time-based responses, shared by every bar. No per-frame sample buffers.
+    struct Envelope {
+        var centre = 0.0
+        var mid = 0.0
+        var edge = 0.0
+
+        func level(at distance: Double) -> Double {
+            let t = min(1, max(0, distance)) * 2
+            return t <= 1 ? centre + (mid - centre) * t : mid + (edge - mid) * (t - 1)
+        }
+
+        mutating func advance(_ sample: Double, dt: Double) {
+            centre = sample
+            mid += (centre - mid) * (1 - exp(-dt / 0.034))
+            edge += (mid - edge) * (1 - exp(-dt / 0.052))
+            if centre == 0 && max(mid, edge) < 0.001 { mid = 0; edge = 0 }
+        }
+    }
+
+    private(set) var envelope = Envelope()
     private var last: Double?
 
     /// The shaped 0...1 level for a raw level, updating the gain.
@@ -161,12 +194,16 @@ final class PillWaveSmoother {
     }
 
     func step(toward target: Double, at time: Double) -> Double {
+        // A new dictation starts from flat bars, not from the last word of the one before.
+        if let last, time - last > 0.6 { value = 0; envelope = Envelope() }
         let dt = last.map { min(0.2, max(0, time - $0)) } ?? (1.0 / 60)
         last = time
         guard dt > 0 else { return value }
         let shaped = shape(target, dt: dt)
         let tau = shaped > value ? Self.attack : Self.release
         value += (shaped - value) * (1 - exp(-dt / tau))
+        if shaped == 0, value < 0.001 { value = 0 }
+        envelope.advance(value, dt: dt)
         return value
     }
 }
@@ -284,19 +321,6 @@ struct PillUndoGlyph: Shape {
         path.move(to: p(4, 9)); path.addLine(to: p(14.5, 9))
         path.addArc(center: p(14.5, 14.5), radius: 5.5 * s, startAngle: .degrees(-90), endAngle: .degrees(90), clockwise: false)
         path.addLine(to: p(11, 20))
-        return path
-    }
-}
-
-/// Lucide `zap`, for the "Tip" badge.
-struct PillZapGlyph: Shape {
-    func path(in rect: CGRect) -> Path {
-        let s = rect.width / 24
-        func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: rect.minX + x * s, y: rect.minY + y * s) }
-        var path = Path()
-        path.move(to: p(4, 14)); path.addLine(to: p(13.9, 2.5)); path.addLine(to: p(12, 10))
-        path.addLine(to: p(20, 10)); path.addLine(to: p(10.1, 21.5)); path.addLine(to: p(12, 14))
-        path.closeSubpath()
         return path
     }
 }

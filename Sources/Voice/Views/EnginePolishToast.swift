@@ -1,10 +1,7 @@
 // EnginePolishToast.swift
 //
-// The single SF Symbol in TranscribingGlyph (cloud.fill / cpu / sparkles) was
-// the only signal of which engine ran each polish, and it disappeared the
-// instant the in-flight window ended — easy to miss. A user reported "why are
-// we using the local model, even though in settings I'm clearly on the cloud?"
-// because the indicator wasn't sticking around long enough to read.
+// The single SF Symbol in TranscribingGlyph (cloud.fill / cpu / sparkles) was the only signal of which engine ran
+// each polish, and it disappeared the instant the in-flight window ended — easy to miss.
 //
 // EnginePolishToast shows for ~2 seconds after every polish completes with:
 //   - color-coded tint (green = cloud, amber = local, red = rules-only)

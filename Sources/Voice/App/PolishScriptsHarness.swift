@@ -60,7 +60,7 @@ enum PolishScriptsHarness {
         case contains(String)
         /// Output must NOT contain the substring (case-insensitive).
         case doesNotContain(String)
-        /// Output word count ≥ N. Cheap proxy for "no major truncation".
+        /// Output word count ≥ N.
         case wordCountAtLeast(Int)
         /// No em-dash (—) or en-dash (–). Polish prompts forbid these.
         case noEmDash
@@ -74,8 +74,6 @@ enum PolishScriptsHarness {
         /// "I I"). Common LLM stutter artifact.
         case noConsecutiveDuplicates
         /// Every clause/phrase in the list must appear in the output.
-        /// Used to verify "no truncation across N words" cases where we
-        /// want each topic chunk to survive.
         case allClausesPresent([String])
         /// Output must contain at least one literal backtick — used for
         /// the code-identifier scripts to make sure backticks survived.
@@ -92,12 +90,6 @@ enum PolishScriptsHarness {
 
     static let cases: [TestCase] = [
         // ----------------------------------------------------------------
-        // 1. Long rambly status email with restarts
-        // Tests: filler removal, restart correction (forty two → thirty
-        // seven), formal register, number formatting, name caps.
-        // The restart cue is "wait no it was thirty seven percent" — the
-        // corrected value 37% should win, and the 42% claim should be
-        // dropped entirely.
         // ----------------------------------------------------------------
         TestCase(
             id: 1,
@@ -172,9 +164,7 @@ enum PolishScriptsHarness {
                 .containsBackticked("REMOTE_SYNC_INTERVAL"),
                 .hasBackticks,
                 .noMultiWordBacktickedPhrase,
-                // Casual register: should keep "yo" or at least not become
-                // "Dear Sir/Madam". Hard to assert strictly, so we just
-                // check it didn't pick up formal greeting markers.
+                // Hard to assert strictly, so we just check it didn't pick up formal greeting markers.
                 .doesNotContain("Dear "),
                 .doesNotContain("Sincerely"),
                 .noEmDash,
@@ -252,10 +242,6 @@ enum PolishScriptsHarness {
         ),
 
         // ----------------------------------------------------------------
-        // 6. Mixed list dictation with restarts and item swap
-        // Tests: bullet/list detection, "scratch the lemons get limes"
-        // correction (limes wins, lemons drops out), parmesan WEDGE not
-        // pre-grated, dark roast not medium roast.
         // ----------------------------------------------------------------
         TestCase(
             id: 6,
@@ -269,9 +255,7 @@ enum PolishScriptsHarness {
                 .contains("limes"),
                 .doesNotContain("lemons"),
                 .contains("dark roast"),
-                // The medium roast was rejected — must not appear as the
-                // chosen item. Allow it to appear as "not the medium" but
-                // forbid the corrected output saying "medium roast" alone.
+                // The medium roast was rejected — must not appear as the chosen item.
                 .contains("parmesan"),
                 .contains("wedge"),
                 .doesNotContain("pre-grated stuff"), // colloquial qualifier should drop
@@ -323,11 +307,6 @@ enum PolishScriptsHarness {
         ),
 
         // ----------------------------------------------------------------
-        // 8. Stream of consciousness with topic shifts
-        // Tests: paragraph break on topic shift ("oh and", "also", "one
-        // more thing"), no clause truncation across 100+ words, casual
-        // register, all 5 topic clauses preserved (standup, fintech/SOC2,
-        // recruiter, GitHub outage, vendor/Amplitude).
         // ----------------------------------------------------------------
         TestCase(
             id: 8,

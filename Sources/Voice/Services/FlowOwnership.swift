@@ -66,8 +66,6 @@ final class FlowOwnership {
         guard pid != ownPID else { return false }
         let identity = (bundleID ?? "").lowercased()
         let name = (executable ?? "").lowercased()
-        // Offscreen preview copies of PURE (scripts/preview-shots.sh, ui-shot.sh) never dictate: ignore them,
-        // or every UI render quit the live Flow mid-meeting (21 Nov 2026).
         if identity.hasSuffix(".uipreview") || identity.contains("preview") { return false }
         if identity.hasSuffix("pcmonitor.sender"), verifiedPureClient { return false }
         return identity.hasSuffix("pcmonitor.sender") || identity == "com.fortun8te.voice" || identity.contains("pc-xdr")
@@ -197,8 +195,6 @@ private final class FlowBlockedDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit Flow", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         statusItem?.menu = menu
-        // 4 Dec 2026: a launch that found the lock still held by a Flow that was quitting (an install, a test run)
-        // stayed here for four hours with dictation off, and PURE saw an engine running so it never restarted it.
         // Look again every 3 s: once the lock is free and nothing conflicts, start a real Flow; if another Flow keeps
         // the lock, this copy has no job, so it quits and leaves that one as the engine.
         poll = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in

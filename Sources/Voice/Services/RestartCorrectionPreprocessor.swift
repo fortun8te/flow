@@ -3,15 +3,6 @@
 // Deterministic pre-processor that resolves speaker self-corrections
 // in ASR output BEFORE the LLM polish stage.
 //
-// Background:
-//   The LLM is told via system prompt to drop abandoned restart attempts
-//   ("two cardons. No wait, one cardon" -> "one cardon"), but on a 4B
-//   parameter model the rule does not fire reliably — the abandoned
-//   version often survives the polish call. We move this responsibility
-//   into deterministic Swift code so the LLM never sees the abandoned
-//   text, which both improves output quality AND frees the LLM to focus
-//   on rules it actually executes well (paragraph structure, technical
-//   strings, message body quoting).
 //
 // Conservative principle:
 //   When in doubt, KEEP the speaker's words. False negatives (failing
@@ -19,12 +10,6 @@
 //   (deleting content the speaker actually meant). Every pass requires
 //   evidence of correction; ambiguous text is passed through unchanged.
 //
-// Four passes (each independent, each can be disabled):
-//   1. Stutter removal      — "the the the cat" -> "the cat"
-//                            — "ke keep" -> "keep"
-//   2. Explicit correction  — "X. No wait Y" -> "Y" (only when X≈Y similar)
-//   3. Near-duplicate clause— "X. Or X..." -> latest version
-//   4. Punctuation cleanup  — collapse the gaps left by passes 1-3
 //
 // Confidence-aware mode:
 //   If per-token confidence scores are supplied, a low-confidence span
@@ -50,10 +35,8 @@ public enum RestartCorrectionPreprocessor {
         /// 0.0–1.0. Lower = more aggressive (drop more). Default 0.55 is
         /// conservative — only drops when n-gram overlap is clearly high.
         public var nearDuplicateThreshold: Double
-        /// When true, the no-cue frame-restart pass runs ("I want pepperoni
-        /// pizza / I want hawaiian pizza tonight" -> "I want hawaiian pizza
-        /// tonight"). Off-by-default-style false-positive prone, so users can
-        /// disable via @AppStorage("voice.aggressiveRestart").
+        /// Off-by-default-style false-positive prone, so users can disable via
+        /// @AppStorage("voice.aggressiveRestart").
         public var aggressiveRestart: Bool
 
         public init(
@@ -102,15 +85,6 @@ public enum RestartCorrectionPreprocessor {
         /// passes first only strips signal it could have used and risks
         /// destroying valid parallel phrasing.
         ///
-        /// Kept ON:
-        ///   - explicitCorrections — high-precision cue matching ("scratch
-        ///     that", "no wait", "i mean") with similarity gating. Low
-        ///     false-positive rate, and removes content the cloud model
-        ///     would also drop, just at lower latency.
-        ///   - stutterRemoval — pure ASR artefact ("the the the"), zero
-        ///     semantic value.
-        ///   - partialWordComma — narrow ASR artefact pattern ("so I'm tr,
-        ///     I got"), the cut-off fragment is never meaningful.
         ///
         /// Turned OFF (cloud model handles natively):
         ///   - phraseRepetition — heuristic-heavy, can collapse intentional
@@ -131,11 +105,7 @@ public enum RestartCorrectionPreprocessor {
             aggressiveRestart: false
         )
 
-        /// Hard-bypass for the raw cloud path. Identical structurally to
-        /// `.off`, but named to make the intent obvious at the call site:
-        /// "do not touch the text — the cloud model is the editor." When
-        /// passed, `process()` short-circuits and returns the input
-        /// unchanged with no applied rules.
+        /// Hard-bypass for the raw cloud path.
         public static let skip = Options(
             stutterRemoval: false,
             phraseRepetition: false,
@@ -210,10 +180,7 @@ public enum RestartCorrectionPreprocessor {
             }
             current = r.cleaned
 
-            // Frame-similarity restart pass — catches "I went to the store /
-            // I went to the market" style corrections that share the entire
-            // frame except the final content word. Gated by aggressiveRestart
-            // because it can false-positive on intentional parallel phrasing.
+            // Gated by aggressiveRestart because it can false-positive on intentional parallel phrasing.
             if options.aggressiveRestart {
                 let fs = frameSimilarityPass(current)
                 if fs.cleaned != current {
@@ -222,10 +189,6 @@ public enum RestartCorrectionPreprocessor {
                 }
                 current = fs.cleaned
 
-                // No-cue frame restart — looser variant for cases where the
-                // speaker restarts with a different inner noun phrase and a
-                // different token count ("I want pepperoni pizza / I want
-                // hawaiian pizza tonight" -> drops first).
                 let nf = noCueFrameRestartPass(current)
                 if nf.cleaned != current {
                     dropped.append(contentsOf: nf.dropped)
@@ -253,21 +216,6 @@ public enum RestartCorrectionPreprocessor {
     }
 
     // MARK: - Pass 1: Stutter removal
-    //
-    // Two sub-cases:
-    //   (a) Whole-word repetition of short function words:
-    //         "the the the cat" -> "the cat"
-    //         "I I I went"      -> "I went"
-    //       Limited to a closed list (the, a, an, I, that, this, it, is, was,
-    //       and, but, or, so, to, of, in, on, at) to avoid breaking emphatic
-    //       repetition that carries meaning ("no, no, no").
-    //
-    //   (b) Partial-word stutter where 1-2 letters of a word leak as a
-    //       separate token immediately before the full word:
-    //         "ke keep falling"  -> "keep falling"
-    //         "ja just leave"    -> "just leave"
-    //       Trigger: 1-2 lowercase letters, then whitespace, then a word
-    //       that starts with the same letters AND is >= 3 chars total.
 
     static func stutterPass(_ text: String) -> (cleaned: String, dropped: [DroppedSpan]) {
         var dropped: [DroppedSpan] = []
@@ -348,28 +296,7 @@ public enum RestartCorrectionPreprocessor {
 
     // MARK: - Pass 1b: Phrase-level adjacent repetition
     //
-    // Catches WITHIN-clause phrase repetition that the near-duplicate pass
-    // (which works at clause granularity) cannot see. Example:
-    //   "I do notice with the skin with the niche skin there's clipping"
-    //     -> "I do notice with the niche skin there's clipping"
     //
-    // Algorithm:
-    //   - Tokenize on whitespace, preserving each token's punctuation.
-    //   - For each position i, try window sizes N from 2..5. The candidate
-    //     repetition spans tokens[i..<i+N] and tokens[i+N..<i+2N].
-    //   - The pair must NOT cross a clause boundary (`.,;?!` token contains
-    //     one of these characters anywhere -> abort that window).
-    //   - Pair is "matching" when:
-    //       (a) exact token match for short windows (N == 2), OR
-    //       (b) trigram-or-unigram overlap >= 0.80 for N >= 3, OR
-    //       (c) both windows begin with the same preposition (with/from/to/
-    //           on/at/in/for/by/about) AND the overlap of the remaining
-    //           tokens is high (>= 0.5) — the speaker's restart with an
-    //           added qualifier. In that case we keep the LONGER side.
-    //   - Default kept side: the SECOND window (the speaker's final attempt).
-    //   - Min window 2, max 5. To avoid emphatic-adjective stutter ("very
-    //     very important"), N == 2 exact-match requires at least one CONTENT
-    //     word in the window — function-word-only windows are skipped.
     //
     // Conservative: only fires on adjacent windows (zero intervening tokens).
     // Single-token repetition is left to the stutter pass.
@@ -435,12 +362,6 @@ public enum RestartCorrectionPreprocessor {
             if skip[idx] { idx += 1; continue }
             var matched = false
 
-            // Asymmetric case: shorter-then-longer restart with shared head
-            // token and the shorter window's content tokens are a subset
-            // of the longer window's. Example:
-            //   "the apple the red apple" — short="the apple", long="the red apple"
-            //   speaker abandons the short form for the qualified long form.
-            // Try Na in 2..4 immediately followed by Nb in (Na+1)..min(Na+3, 5).
             for Na in 2...4 {
                 if matched { break }
                 let nbMax = min(Na + 3, 5)
@@ -481,8 +402,6 @@ public enum RestartCorrectionPreprocessor {
             }
             if matched { continue }
 
-            // Prefer LARGER N first so "with the skin with the niche skin" (N=3)
-            // matches as a whole rather than reducing to N=2.
             for N in stride(from: 5, through: 2, by: -1) {
                 if idx + 2 * N > toks.count { continue }
                 // No clause boundary inside either window (last token of either
@@ -527,10 +446,8 @@ public enum RestartCorrectionPreprocessor {
 
                 // Exact match path.
                 if aWords == bWords {
-                    // For N==2, require at least one content word to avoid
-                    // collapsing emphatic stutter like "very very important".
-                    // (For N>=3 the constraint is weaker since 3+ token exact
-                    // repetition is overwhelmingly restart, not emphasis.)
+                    // (For N>=3 the constraint is weaker since 3+ token exact repetition is overwhelmingly restart,
+                    // not emphasis.)
                     if N == 2, !windowHasContentWord(aWords) {
                         continue
                     }
@@ -575,19 +492,13 @@ public enum RestartCorrectionPreprocessor {
 
     // MARK: - Pass 2: Explicit correction markers
     //
-    // Patterns we recognize as the speaker explicitly correcting themselves:
-    //   "X. No wait Y"      -> Y (when Y is a rephrase of X)
-    //   "X. Actually Y"     -> Y (when Y is a rephrase of X)
-    //   "X, I mean Y"       -> Y
-    //   "X. Scratch that Y" -> Y
     //
     // The correction marker is the trigger; we then look BACK to find the
     // abandoned attempt. The abandoned attempt is the most recent sentence
     // or clause (whichever is shorter) before the marker.
     //
-    // Conservative: we only drop the prior clause if it is detectably similar
-    // (>= 40% token overlap) to what follows the marker. This protects
-    // legitimate uses like "she said no, wait until tomorrow."
+    // Conservative: we only drop the prior clause if it is detectably similar (>= 40% token overlap) to what follows
+    // the marker.
 
     static func explicitCorrectionPass(_ text: String) -> (cleaned: String, dropped: [DroppedSpan]) {
         // Markers must be standalone (word-boundary on both sides). We allow
@@ -650,14 +561,9 @@ public enum RestartCorrectionPreprocessor {
                 let replacement = firstClause(of: afterMarker)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
 
-                // Tighten the abandoned span: find the shortest suffix of
-                // priorText[initialAbandonedStart...] whose stemmed-overlap
-                // with `replacement` peaks. This protects against gobbling up
-                // a legitimate prefix when the speaker corrects only the tail
-                // of a sentence (e.g. "send a message to alice saying I'll be
-                // there at three. Scratch out I'll be there at four." — we
-                // want to drop only "I'll be there at three", not the whole
-                // sentence).
+                // Tighten the abandoned span: find the shortest suffix of priorText[initialAbandonedStart...] whose
+                // stemmed-overlap with `replacement` peaks. This protects against gobbling up a legitimate prefix
+                // when the speaker corrects only the tail of a sentence (e.g.
                 let abandonedStart = tightenAbandonedStart(
                     priorText: priorText,
                     initialStart: initialAbandonedStart,
@@ -677,10 +583,6 @@ public enum RestartCorrectionPreprocessor {
                 // a correction is happening; we just need any structural
                 // similarity to confirm the speaker is restating the same idea.
                 let sim = stemmedPhraseOverlap(abandoned, replacement)
-                // Strong markers ("actually no", "no wait", "scratch that", "never mind") are a
-                // correction on their own: "let's meet at the office actually no, at the cafe" has
-                // almost no shared words. Weak markers ("I mean", "or rather", "let me rephrase",
-                // "no way") still need the overlap, because they also start ordinary prose.
                 let isWeakMarker = ["mean", "meant", "rather", "rephrase", "no\\s+way", "no\\s+wait"].contains { markerPattern.contains($0) }
                 guard sim >= 0.20 || !isWeakMarker else { break } // not a real correction here
 
@@ -877,10 +779,8 @@ public enum RestartCorrectionPreprocessor {
 
     // MARK: - Pass 3b: Frame-similarity restart detection
     //
-    // Catches adjacent clauses that share the entire frame except the final
-    // content word ("I went to the store" / "I went to the market"). When
-    // the prefix matches and only the tail content word differs, the second
-    // clause is treated as the speaker's correction and the first is dropped.
+    // When the prefix matches and only the tail content word differs, the second clause is treated as the speaker's
+    // correction and the first is dropped.
     //
     //   - Adjacent clauses only, within a 6-token gap.
     //   - Both clauses must have the same token count (frame match).
@@ -961,11 +861,8 @@ public enum RestartCorrectionPreprocessor {
 
     // MARK: - Pass 3c: No-cue frame restart
     //
-    // Catches "I want pepperoni pizza / I want hawaiian pizza tonight" style
-    // restarts where the speaker re-uses the same frame ("I want ___ pizza")
-    // with a different inner noun phrase, and may extend the second clause.
-    // The frameSimilarityPass above requires equal token counts AND identical
-    // prefixes — too strict. This looser variant:
+    // The frameSimilarityPass above requires equal token counts AND identical prefixes — too strict. This looser
+    // variant:
     //
     //   - Operates on adjacent clauses (no sentence boundary between them).
     //   - Requires ≥3 of the first 4 tokens to match case-insensitively.
@@ -1005,9 +902,6 @@ public enum RestartCorrectionPreprocessor {
             // restart and false positives here are costly.
             guard aTokens.count <= 12, bTokens.count <= 14 else { continue }
 
-            // Skip imperative-style openings to avoid wiping legitimate
-            // parallel commands ("send a message to alice / send a message
-            // to bob" — those are intentional, not restarts).
             if let firstA = aTokens.first?.lowercased(),
                frameSimilarityImperativeVerbs.contains(firstA) { continue }
             if let firstB = bTokens.first?.lowercased(),
@@ -1301,23 +1195,6 @@ public enum RestartCorrectionPreprocessor {
     }
 
     // MARK: - Pass 1c: Partial-word stutter with comma cutoff
-    //
-    // ASR sometimes produces a partial-word fragment cut off by a comma before
-    // the speaker restarts the phrase. Examples:
-    //   "so I'm tr, I got a puppy"          -> "so I got a puppy"
-    //   "let me che, let me check that"     -> "let me check that"
-    //   "I want to ge, I want to get coffee" -> "I want to get coffee"
-    //
-    // Precise heuristic (intentionally narrow to avoid false positives):
-    //   Split text by commas. For each adjacent pair (prev, next):
-    //   - prev's LAST token must be a 1–3 character word that is NOT in the
-    //     common-short-word lookup (i.e. it's a probable cut-off fragment).
-    //   - next's FIRST token must be a subject pronoun / contraction
-    //     (I, I'm, we, we're, you, you're, they, they're, he, he's, she,
-    //      she's, it, let, so).
-    //   - Drop prev entirely (it's an abandoned restart attempt).
-    // We process by splitting on commas at the top level (no clause re-entry
-    // logic) — keep the heuristic dumb and predictable.
 
     private static let partialWordCommaShortWords: Set<String> = [
         // Top common 1–3 letter English words. If the prior segment's last

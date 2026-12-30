@@ -179,7 +179,8 @@ enum OptOneProse {
 
     /// Keep a detached "idk" on the item the writer qualified. The full meaning check still runs afterward.
     static func restoreListAsides(_ text: String, source: String) -> String {
-        guard !MeaningIntegrity.selectedNegationsKept(original: source, candidate: text),
+        guard !MeaningIntegrity.selectedNegationsKept(original: source, candidate: text)
+                || MeaningIntegrity.fillerShorthandDropped(original: source, candidate: text),
               keepsQuantityOrder(text, source: source) else { return text }
         let before = source as NSString, after = text as NSString
         let sourceItems = numericItem.matches(in: source, range: NSRange(location: 0, length: before.length))

@@ -6,7 +6,8 @@
 //
 // Verdicts
 //   verified   The field holds exactly the intended edit, and the caret sits
-//              right after the inserted text.
+//              right after the inserted text; or our words are in the field once
+//              more than before, spaces and line breaks aside.
 //   notLanded  The field text and the caret are both exactly as they were before
 //              the paste, both were readable, and the target is the same element.
 //   unknown    Anything else: no readable text, a different element, a changed
@@ -14,8 +15,10 @@
 //              Unknown never triggers a second insertion.
 //
 // Fallback rule
-//   Only two notLanded verdicts may trigger one insertion by typing. An
-//   inconclusive first look can be followed by a verified second look.
+//   Only a notLanded verdict on every look may trigger one more insertion: typed, or, for text that is long or has
+//   line breaks, the same paste once more. After that nothing is inserted any more.
+//   The last look is late on purpose: on a busy Mac, Electron apps show a paste
+//   to Accessibility well after it is on screen, and typing then doubles it.
 //
 // Text is compared in UTF-16 units, as Accessibility ranges are.
 // ============================================================
@@ -41,6 +44,7 @@ struct PasteFieldLook: Equatable {
 enum PasteReadbackStep: Equatable {
     case lookAgain
     case typeOnce
+    case pasteOnce
     case finish(PasteVerdict)
 }
 
@@ -48,19 +52,14 @@ enum PasteReadback {
     /// Delay from the paste to the first look, in seconds.
     static let firstLookDelay: TimeInterval = 0.2
     /// Delay from the paste to the second look, in seconds. Ends the readback window.
-    /// Anything not confirmed by then gets the "Copied — press ⌘V" notice (22 Nov 2026: 68 of 85
-    /// readbacks were unknown and showed nothing).
     static let secondLookDelay: TimeInterval = 0.3
+    /// The last look, for a paste the first two did not confirm. Nothing is typed or announced before it.
+    static let lastLookDelay: TimeInterval = 1.2
+    /// From the repeated paste to the look at it.
+    static let repeatLookDelay: TimeInterval = 0.5
     /// Longest insertion, in UTF-16 units, that the typed fallback may send.
     static let maxTypedUnits = 500
 
-    /// Whether the user must be told the text is only on the clipboard ("Copied — press ⌘V").
-    /// 22 Nov 2026: 68 of 85 readbacks were unknown, so unknown alone is too noisy.
-    /// - verified, or a typed insertion that went in: no notice.
-    /// - focus moved to another app or no focused element, or no editable element at paste time: notice.
-    /// - notLanded: notice.
-    /// - unknown: notice only in an app whose readback has verified before (a likely failure there).
-    ///   Apps that never give a readback are trusted when an editable element had focus.
     static func needsCopiedNotice(final verdict: PasteVerdict, typed: Bool, editableAtPaste: Bool,
                                   focusAway: Bool, appVerifiedBefore: Bool) -> Bool {
         if typed || verdict == .verified { return false }
@@ -114,6 +113,11 @@ enum PasteReadback {
             }
         }
 
+        let words = bare(inserted)
+        if words.utf16.count >= 3, copies(of: words, in: bare(afterValue)) > copies(of: words, in: bare(beforeValue)) {
+            return .verified
+        }
+
         // Not landed: nothing moved. Same text, same caret, same element.
         if beforeValue.utf16.elementsEqual(afterValue.utf16), beforeCaret == afterCaret {
             return .notLanded
@@ -121,13 +125,34 @@ enum PasteReadback {
         return .unknown
     }
 
-    /// A second look may confirm a paste, but may only authorize typing when
-    /// both looks confirm the field stayed unchanged.
-    static func nextStep(verdict: PasteVerdict, firstVerdict: PasteVerdict?, canType: Bool) -> PasteReadbackStep {
+    /// The text without any spaces, line breaks or invisible characters.
+    private static func bare(_ text: String) -> String {
+        String(String.UnicodeScalarView(PasteFieldContext.comparable(text).unicodeScalars.filter {
+            !CharacterSet.whitespacesAndNewlines.contains($0)
+        }))
+    }
+
+    private static func copies(of words: String, in text: String) -> Int {
+        let ns = text as NSString
+        var count = 0, from = 0
+        while from < ns.length {
+            let found = ns.range(of: words, options: .literal, range: NSRange(location: from, length: ns.length - from))
+            guard found.location != NSNotFound else { break }
+            count += 1
+            from = found.location + 1
+        }
+        return count
+    }
+
+    /// A later look may confirm a paste, but may only authorize typing when
+    /// every look confirms the field stayed unchanged.
+    static func nextStep(verdict: PasteVerdict, firstVerdict: PasteVerdict?, canType: Bool, canPaste: Bool = false,
+                         lastLook: Bool = true) -> PasteReadbackStep {
         if verdict == .verified { return .finish(.verified) }
-        guard let firstVerdict else { return .lookAgain }
+        guard let firstVerdict, lastLook else { return .lookAgain }
         guard verdict == .notLanded else { return .finish(.unknown) }
-        return firstVerdict == .notLanded && canType ? .typeOnce : .finish(.notLanded)
+        guard firstVerdict == .notLanded else { return .finish(.notLanded) }
+        return canType ? .typeOnce : canPaste ? .pasteOnce : .finish(.notLanded)
     }
 
     /// Whether the typed fallback may run for this insertion. Newlines and tabs are

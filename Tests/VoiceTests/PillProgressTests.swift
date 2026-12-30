@@ -52,7 +52,7 @@ final class PillProgressTests: XCTestCase {
             throw XCTSkip("set PILL_PROGRESS_STRIPS to a folder to render the strips")
         }
         _ = NSApplication.shared
-        let width: CGFloat = PillWispr.polishingMinWidth
+        let width: CGFloat = PillToken.polishMinWidth.points
         let times: [Double] = [0.4, 1.5, 3, 5, 7, 10, 20]
         let frames: [(String, Double)] = times.map { ("fallback-\(Int($0 * 10))ds", PillProgressCurve.fallback(elapsed: $0)) }
             + [("real-0.25", 0.25), ("real-0.8", 0.8), ("done-sweep-1", 1.0)]

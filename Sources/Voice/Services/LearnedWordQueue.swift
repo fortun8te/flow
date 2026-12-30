@@ -1,11 +1,3 @@
-// Flow: learned words wait for a second sighting or Jordan's yes.
-//
-// A correction from an in-field fix used to go straight into the vocabulary. Now it is PENDING:
-//  - it goes live after a second sighting within 7 days, or when Jordan says yes in Settings;
-//  - Jordan can dismiss it. A dismissed word stays away for 7 days, and for good after 3 dismissals;
-//  - rejected words can block a match but never create one.
-// Filters: at most 3 words, not a function word, at least 3 letters, and a real change of word
-// (a different case, ending or punctuation alone is not learned). Persisted at VOICE/learned-pending.json.
 
 import Foundation
 
@@ -109,7 +101,7 @@ final class LearnedWordQueue {
         return .pending
     }
 
-    /// Jordan says yes in Settings. The word goes live now.
+    /// The word goes live now.
     func promote(_ word: String) -> Bool {
         let key = word.lowercased()
         guard entries[key] != nil else { return false }
@@ -118,7 +110,7 @@ final class LearnedWordQueue {
         return true
     }
 
-    /// Jordan says no. Blocks the word for 7 days, and for good after 3 dismissals.
+    /// Blocks the word for 7 days, and for good after 3 dismissals.
     func dismiss(_ word: String, now: Date = Date()) {
         let key = word.lowercased()
         var entry = entries[key] ?? PendingLearnedWord(word: word, firstSeen: now, sightings: 0, dismissals: 0, dismissedAt: nil)
@@ -140,7 +132,6 @@ final class LearnedWordQueue {
         save()
     }
 
-    /// Waiting for Jordan's yes: seen at least once, never dismissed. Oldest first.
     var pendingForReview: [PendingLearnedWord] {
         entries.values
             .filter { $0.dismissals == 0 && $0.sightings > 0 }

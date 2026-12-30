@@ -47,12 +47,8 @@ enum LocalDictationRecovery {
         return agreedSuggestion(first, second, original: original)
     }
 
-    /// Second opinion for a clip the speech gate is about to drop as silent (28 Nov 2026). Quiet speech on the
-    /// built-in mic ("Is it all working?" three times in a row, "How are you?", "Hello", a 7 s dictation) measured
-    /// under the voiced-time floor and was thrown away, though Parakeet had decoded it. Silence and noise make
-    /// recognizers invent different words, so Whisper agreeing with Parakeet means real speech. On 28 dropped
-    /// clips this kept every clear one and none of the noise ("Illness fight", "It was": Whisper heard nothing).
-    /// Runs only on would-be drops (a few a day), at most ~4 s.
+    /// Silence and noise make recognizers invent different words, so Whisper agreeing with Parakeet means real
+    /// speech. Runs only on would-be drops (a few a day), at most ~4 s.
     static func confirmsSpeech(audio: URL, heard: String) -> Bool {
         guard let other = secondOpinion(audio: audio) else { return false }
         return agreesAsSpeech(heard, other)
@@ -66,8 +62,6 @@ enum LocalDictationRecovery {
             if a.count >= 2 { return !SpeechPresenceGate.hallucinationPhrases.contains(a.joined(separator: " ")) }
             return a[0].count >= 4 && !SpeechPresenceGate.hallucinationPhrases.contains(a[0])
         }
-        // Longest common subsequence of words: "how are we" / "are we", a garbled "is that all treaty perfects it
-        // now" / "is it all trudy perfection now" still share most of their words.
         var lcs = [[Int]](repeating: [Int](repeating: 0, count: b.count + 1), count: a.count + 1)
         for i in 0..<a.count { for j in 0..<b.count {
             lcs[i + 1][j + 1] = a[i] == b[j] ? lcs[i][j] + 1 : max(lcs[i][j + 1], lcs[i + 1][j])
@@ -118,7 +112,6 @@ enum LocalDictationRecovery {
         guard run(ffmpeg, ["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-i", audio.path, "-t", "15",
                            "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", source.appendingPathExtension("wav").path],
                   by: deadline) else { return nil }
-        // The warm server (kept loaded while he dictates) answers in ~1 s; cold whisper-cli is the fallback.
         if let warm = WhisperWarmServer.shared.transcribe(wav: source.appendingPathExtension("wav"), timeout: 3,
                                                           language: language) {
             return warm

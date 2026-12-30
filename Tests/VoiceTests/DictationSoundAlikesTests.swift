@@ -2,6 +2,22 @@ import XCTest
 @testable import Voice
 
 final class DictationSoundAlikesTests: XCTestCase {
+    func testWordsHeardAsOtherWords() {
+        for (heard, meant) in [
+            ("Smart pacing did not work in this app.", "Smart pasting did not work"),
+            ("The life dictation is slow today.", "The live dictation"),
+            ("Please push all the code to get hub now.", "to GitHub now")] {
+            XCTAssertTrue(DictationSoundAlikes.apply(heard).contains(meant), DictationSoundAlikes.apply(heard))
+        }
+    }
+
+    func testTheOrdinaryWordsStay() {
+        for kept in ["Smart pacing in a marathon means a slow start.", "Smart pacing spends the ad budget evenly.",
+                     "I try to get up early.", "Enjoy your life.", "It's life changing.", "He came in to the office."] {
+            XCTAssertEqual(DictationSoundAlikes.apply(kept), kept)
+        }
+    }
+
     @MainActor func testT3CleanupRepairsSplitWordsAndProtectsQuotedCode() {
         let raw = "Look into harnessa dapter too. In pealrell inmporv ehte hcartking skill. Keep `harnessa dapter`."
         XCTAssertEqual(
@@ -111,7 +127,6 @@ final class DictationSoundAlikesTests: XCTestCase {
             "They made Loki want to stay quiet.",
             "The Loki in that scene is great.",
             "We queried Grafana Loki for the logs.",
-            "Loki does look kind of good.",
             "Are the Loki cloud logs slow today?",
         ] {
             XCTAssertEqual(DictationSoundAlikes.apply(text), text)

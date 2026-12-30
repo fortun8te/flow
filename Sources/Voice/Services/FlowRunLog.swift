@@ -60,7 +60,6 @@ struct FlowRunRecord: Codable, Equatable, Sendable {
     var suspectWords: [String]?
     var stages: [FlowRunStage] = []
     var decisions: [FlowRunDecision] = []
-    /// Role -> model name or file ("cleanup": "dose1-t4", "opt1": "Ornith-1.5-9B-Q4.gguf").
     var models: [String: String] = [:]
     var settings: [String: String] = [:]
     /// Stage and total times in milliseconds.

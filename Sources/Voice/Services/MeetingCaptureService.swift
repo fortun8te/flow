@@ -31,6 +31,113 @@ import CoreAudio
 import AudioToolbox
 import CoreMedia
 
+/// One independent counter per input. The mixed timeline also advances during
+/// silence, so it cannot tell whether the microphone tap is still delivering.
+struct MeetingInputWatchdog {
+    private var lastCount: UInt64 = 0
+    private var nextAttempt: TimeInterval
+    private var retryDelay: TimeInterval = 10
+
+    init(now: TimeInterval) { nextAttempt = now + 5 }
+
+    mutating func shouldRestart(samples: UInt64, now: TimeInterval, eligible: Bool = true) -> Bool {
+        if samples != lastCount {
+            lastCount = samples
+            nextAttempt = now + 5
+            retryDelay = 10
+            return false
+        }
+        guard eligible, now >= nextAttempt else { return false }
+        nextAttempt = now + retryDelay
+        retryDelay = min(60, retryDelay * 2)
+        return true
+    }
+}
+
+/// A dropped input and a quiet input need different responses. ScreenCaptureKit
+/// may not emit any buffers between sounds. A muted microphone can deliver zeros.
+/// Only retry silence when *both* channels have been quiet for a sustained interval.
+struct MeetingSignalWatchdog {
+    struct Action {
+        var mic = false
+        var system = false
+        var notice: String?
+    }
+
+    private var microphone: MeetingInputWatchdog
+    private var remote: MeetingInputWatchdog
+    private var lastSound: TimeInterval
+    private var lastMic: TimeInterval
+    private var lastRemote: TimeInterval
+    private var previousMic: UInt64 = 0
+    private var previousRemote: UInt64 = 0
+    private var previousSignal: UInt64 = 0
+    private var silenceAttempts = 0
+    private var consecutiveSound = 0
+    private var problem: String?
+    private static let quietChecks: [TimeInterval] = [30, 90, 270]
+
+    init(now: TimeInterval) {
+        microphone = MeetingInputWatchdog(now: now)
+        remote = MeetingInputWatchdog(now: now)
+        lastSound = now
+        lastMic = now
+        lastRemote = now
+    }
+
+    /// Reject isolated digital clicks and sub-quantization noise. Short-circuit on
+    /// eight samples so healthy buffers rarely need a full scan.
+    static func audible(_ samples: ArraySlice<Float>) -> Bool {
+        var count = 0
+        for sample in samples where sample.isFinite && abs(sample) >= 1.0 / 32768.0 {
+            count += 1
+            if count == 8 { return true }
+        }
+        return false
+    }
+
+    mutating func tick(now: TimeInterval, mic: UInt64, system: UInt64,
+                       signalBuffers: UInt64, streamFailed: Bool) -> Action {
+        if mic != previousMic { lastMic = now; previousMic = mic }
+        if system != previousRemote { lastRemote = now; previousRemote = system }
+        if signalBuffers != previousSignal {
+            previousSignal = signalBuffers
+            consecutiveSound += 1
+            if consecutiveSound >= 2 {
+                lastSound = now
+                silenceAttempts = 0
+            }
+        } else {
+            consecutiveSound = 0
+        }
+        let missingMic = now - lastMic >= 5
+        let missingStream = (streamFailed || missingMic) && now - lastRemote >= 5
+        var action = Action()
+        action.mic = microphone.shouldRestart(samples: mic, now: now)
+        action.system = remote.shouldRestart(samples: system, now: now, eligible: missingStream)
+        let silence = now - lastSound
+        let bothQuiet = silence >= Self.quietChecks[0] && consecutiveSound == 0
+        if bothQuiet, silenceAttempts < Self.quietChecks.count,
+           silence >= Self.quietChecks[silenceAttempts] {
+            silenceAttempts += 1
+            if !missingMic { action.mic = true }
+            if !missingStream { action.system = true }
+        }
+
+        let issue: String?
+        if missingMic && missingStream || bothQuiet { issue = "both" }
+        else if missingMic { issue = "microphone" }
+        else if missingStream { issue = "system" }
+        else if problem == "both" && consecutiveSound < 2 { issue = "both" }
+        else { issue = nil }
+        if issue != problem {
+            action.notice = issue ?? "recovered"
+            problem = issue
+        }
+        return action
+    }
+}
+
 // MARK: - MeetingCaptureError
 
 enum MeetingCaptureError: LocalizedError {
@@ -101,7 +208,6 @@ final class MeetingCaptureService: NSObject {
         interleaved: false
     )!
     private let audioWriteQueue = DispatchQueue(label: "voice.meeting.audiowrite", qos: .utility)
-    /// The user's mic (left) and the call (right) kept apart beside the mixed WAV, for "You" vs "Others" (30 Nov 2026).
     private let trackWriter = MeetingTrackWriter()
     /// The two-track file of the last finished capture (nil when it could not be written).
     private(set) var lastTracksFileURL: URL?
@@ -152,35 +258,20 @@ final class MeetingCaptureService: NSObject {
     /// Absolute sample-count of the session start (used to compute chunkStartTime).
     private var totalSamplesProcessed: Int = 0
 
-
     // MARK: - Timer for durationSeconds
 
     private var durationTimer: Task<Void, Never>?
 
     // MARK: - Watchdog + verbose-status + restart state (Phase: stop-detection fixes)
     //
-    // Added to chase the "36-minute meeting → 1.7-minute WAV" bug where SCStream
-    // + mic capture silently dies after ~100s. None of these replace existing
-    // behavior — they augment it.
+    // None of these replace existing behavior — they augment it.
 
-    /// 1-second ticker that watches `totalSamplesProcessed + accumulator.count`
-    /// and posts a stall notification + tries to restart the engine + SCStream
-    /// if no growth for 5s. Cancelled in stopCapture().
+    /// Checks the two inputs separately once per second.
     private var watchdogTask: Task<Void, Never>?
 
     /// 30-second verbose-status logger. Logs sample count, sample rate, writer
     /// state, stream state. Cancelled in stopCapture().
     private var statusLogTask: Task<Void, Never>?
-
-    /// Wall-clock timestamp of the last time we saw a non-zero sample arrival.
-    /// Used by the watchdog to decide if audio has stalled.
-    private var lastSampleArrivalAt: Date = Date()
-    private let lastSampleArrivalLock = NSLock()
-
-    /// Counter snapshot used by the watchdog to detect "no growth in 5s".
-    /// (totalSamplesProcessed + accumulator.count) at the moment the watchdog
-    /// last sampled it.
-    private var lastWatchdogSampleCount: Int = 0
 
     /// Mic-health counters. Lifetime sample counts since capture start, used
     /// by the 10s health log to verify mic + sys are both flowing. If
@@ -198,19 +289,16 @@ final class MeetingCaptureService: NSObject {
     private struct SampleCounters {
         var mic: UInt64 = 0
         var sys: UInt64 = 0
+        var micSignal: UInt64 = 0
+        var systemSignal: UInt64 = 0
     }
     private let sampleCounters = OSAllocatedUnfairLock(initialState: SampleCounters())
     private var lastMicHealthSnapshotMic: UInt64 = 0
     private var lastMicHealthSnapshotSys: UInt64 = 0
     private var micHealthTask: Task<Void, Never>?
 
-    /// True if a `didStopWithError` came in and we should attempt one restart.
-    /// Reset when stopCapture() runs or when the restart succeeds.
-    private var hasAttemptedStreamRestart: Bool = false
-
-    /// True if the watchdog has fired a restart this session. Prevents repeated
-    /// restart storms — we attempt once per stall window.
-    private var hasAttemptedWatchdogRestart: Bool = false
+    /// Only reset a stream failure once fresh system samples arrive.
+    private var hasAttemptedStreamRestart = false
 
     /// Tracks the last few writer-failure timestamps. The writer is only fully
     /// disabled after 3 failures within 10 seconds.
@@ -220,11 +308,6 @@ final class MeetingCaptureService: NSObject {
     /// True once we've registered for AVAudioEngine.configurationChangeNotification.
     /// We only register once per service instance.
     private var configChangeObserver: NSObjectProtocol?
-
-    /// True if the last sample arrival included system audio. The watchdog logs
-    /// this so we can tell from the logs which source has stopped.
-    private var lastSampleWasSystem: Bool = false
-    private var lastSampleWasMic: Bool = false
 
     /// Last filter we used to start the SCStream. Held so a restart can reuse it
     /// without re-querying SCShareableContent on the audio thread.
@@ -272,12 +355,9 @@ final class MeetingCaptureService: NSObject {
 
     // MARK: - Active-speaker timeline (Chrome extension → labelled segments)
     //
-    // The "Voice Meet Bridge" extension posts /speaker events whenever Google
-    // Meet's visual active-speaker indicator changes. We append them to a
-    // bounded timeline here, then in transcribeChunk() look up the speaker
-    // whose `active=true` event was most recent at or before the midpoint of
-    // each segment. If we find a match (and they hadn't stopped talking yet),
-    // we replace the segment's "MEETING" speaker label with their name.
+    // We append them to a bounded timeline here, then in transcribeChunk() look up the speaker whose `active=true`
+    // event was most recent at or before the midpoint of each segment. If we find a match (and they hadn't stopped
+    // talking yet), we replace the segment's "MEETING" speaker label with their name.
 
     struct SpeakerEvent: Codable {
         let name: String
@@ -294,8 +374,12 @@ final class MeetingCaptureService: NSObject {
     /// looked up in `speakerTimeline`. nil while not capturing.
     private(set) var captureStartedAt: Date? = nil
 
-    /// Guards re-entry of the restart helpers.
-    private let restartLock = NSLock()
+    // Main-actor lifecycle only. Audio callbacks remain on their dedicated queues.
+    private var activeSession: UUID?
+    @MainActor var healthSessionID: UUID? { activeSession }
+    private var meetingMicUID: String?
+    private var restartingSession: UUID?
+    private var startingCapture = false
 
     // MARK: - Audio-based diarization (FluidAudio)
     //
@@ -395,17 +479,11 @@ final class MeetingCaptureService: NSObject {
 
     // MARK: - Start / Stop
 
-    /// Start capturing system audio + microphone.
-    /// Throws MeetingCaptureError.permissionDenied if ScreenCaptureKit access is denied.
-    /// Bundle IDs of apps for which it is legitimate to start a meeting
-    /// capture. Used by the defensive guard in `startCapture()` so that a
-    /// runaway caller can never start an SCStream when no meeting app is
-    /// actually frontmost. Mirrors CallAppDetector.knownCallApps plus
-    /// browser bundles (which host Google Meet / Zoom-web / Teams-web).
-    /// Bundles that may pass the whitelist purely from being frontmost.
-    /// These are dedicated call apps where "frontmost + mic in use" is a
-    /// strong-enough signal that the user is on a call (CallAppDetector
-    /// already requires both before firing).
+    /// Start capturing system audio + microphone. Throws MeetingCaptureError.permissionDenied if ScreenCaptureKit
+    /// access is denied. Bundle IDs of apps for which it is legitimate to start a meeting capture. Used by the
+    /// defensive guard in `startCapture()` so that a runaway caller can never start an SCStream when no meeting app
+    /// is actually frontmost. Mirrors CallAppDetector.knownCallApps plus browser bundles (which host Google Meet /
+    /// Zoom-web / Teams-web). Bundles that may pass the whitelist purely from being frontmost.
     private static let legitimateMeetingBundles: Set<String> = [
         "com.hnc.Discord",
         "us.zoom.xos",
@@ -437,11 +515,15 @@ final class MeetingCaptureService: NSObject {
         "com.vivaldi.Vivaldi",
     ]
 
+    @MainActor
     func startCapture(manual: Bool = false) async throws {
-        if isCapturing {
+        if isCapturing || startingCapture {
             print("[VOICE-MEET] startCapture refused — already capturing")
             return
         }
+
+        startingCapture = true
+        defer { startingCapture = false }
 
         // ----- Defensive guard against false-positive meeting captures -----
         // The orange screen-recording indicator lights up the moment we call
@@ -492,10 +574,8 @@ final class MeetingCaptureService: NSObject {
         let frontmostIsMeeting = frontmostBundle.map {
             Self.legitimateMeetingBundles.contains($0)
         } ?? false
-        // `sourceApp` accepts BOTH tiers: a caller can pass a dedicated call-app
-        // bundle (CallAppDetector path) or a proof-required bundle (MeetBridge /
-        // Slack call event). Either way, having an explicit sourceApp means a
-        // signal stronger than "this app is frontmost" already fired.
+        // `sourceApp` accepts BOTH tiers: a caller can pass a dedicated call-app bundle (CallAppDetector path) or a
+        // proof-required bundle (MeetBridge / Slack call event).
         let sourceIsMeeting = sourceApp.map {
             Self.legitimateMeetingBundles.contains($0)
                 || Self.proofRequiredMeetingBundles.contains($0)
@@ -592,6 +672,7 @@ final class MeetingCaptureService: NSObject {
 
         // 3. Wire microphone via AVAudioEngine.
         do {
+            meetingMicUID = nil
             try setupMicCapture()
             print("[VOICE-MEET-MIC] mic tap installed (target 16kHz mono)")
         } catch {
@@ -635,13 +716,6 @@ final class MeetingCaptureService: NSObject {
         // READ-ONLY class property reflecting the user's Control Center selection;
         // there is no programmatic setter exposed in macOS 12–15 headers.
         //
-        // WWDC25 session 251 "Enhance your app's audio recording capabilities"
-        // introduced a programmatic mic-mode API. Once the macOS 26 SDK ships a
-        // confirmed writable setter (e.g. AVCaptureDevice.requestedMicrophoneMode
-        // or a new AVAudioSession method), replace this block with the real call.
-        // Until then we:
-        //   (a) log the currently active mode so it appears in diagnostics, and
-        //   (b) note that the user can enable Voice Isolation via Control Center.
         //
         // TODO: Enable programmatic setter when macOS 26 / WWDC25 API is confirmed.
         if #available(macOS 12.0, *) {
@@ -663,6 +737,7 @@ final class MeetingCaptureService: NSObject {
         }
 
         scStream = stream
+        activeSession = session
         isCapturing = true
         totalSamplesProcessed = 0
         liveTranscript = []
@@ -694,6 +769,7 @@ final class MeetingCaptureService: NSObject {
         }
         if let diarizer = diarizer {
             await diarizer.reset()
+            guard activeSession == session else { return }
         }
 
         // Elapsed timer (fires each second).
@@ -702,25 +778,17 @@ final class MeetingCaptureService: NSObject {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 guard let self, !Task.isCancelled else { break }
-                await MainActor.run { self.durationSeconds += 1 }
+                guard self.activeSession == session else { break }
+                let now = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()))
+                self.durationSeconds = max(self.durationSeconds, Int(max(0, now - hostNow)))
             }
         }
 
         // Reset watchdog/restart state for the new session.
-        lastSampleArrivalLock.lock()
-        lastSampleArrivalAt = Date()
-        lastSampleArrivalLock.unlock()
-        lastWatchdogSampleCount = 0
         hasAttemptedStreamRestart = false
-        hasAttemptedWatchdogRestart = false
         writerFailureLock.lock()
         writerFailureTimestamps.removeAll()
         writerFailureLock.unlock()
-
-        // Start the 1-second audio watchdog. Detects silent SCStream / mic
-        // death and posts `voiceMeetingAudioStalled` so the UI can warn the
-        // user, then attempts to restart engine+stream once.
-        startAudioWatchdog()
 
         // Reset mic-health counters and start the 10s health log. Every 10s
         // we print mic/sys sample counts so you can grep [VOICE-MEET-MIC]
@@ -728,6 +796,7 @@ final class MeetingCaptureService: NSObject {
         // growing while sys keeps growing, we post a notification so the
         // UI layer can surface a "mic dropped" warning.
         sampleCounters.withLock { $0 = SampleCounters() }
+        startAudioWatchdog()
         lastMicHealthSnapshotMic = 0
         lastMicHealthSnapshotSys = 0
         micHealthTask?.cancel()
@@ -747,7 +816,6 @@ final class MeetingCaptureService: NSObject {
                 print("[VOICE-MEET-MIC] health 10s window: mic=\(micDelta) samples (~\(micRate)/s), sys=\(sysDelta) samples (~\(sysRate)/s), total mic=\(mic) sys=\(sys)")
                 if micDelta == 0 && sysDelta > 0 {
                     print("[VOICE-MEET-MIC] WARNING — mic appears dead (0 samples in 10s) but system audio still flowing. Your voice may be missing from this recording.")
-                    NotificationCenter.default.post(name: Notification.Name("voice.meetingMicDropped"), object: nil)
                 }
             }
         }
@@ -767,6 +835,7 @@ final class MeetingCaptureService: NSObject {
     /// app that triggered the session, the URL of the persisted WAV file
     /// (or nil if persistence failed / was disabled), and the participant
     /// names scraped by the Chrome extension during the session.
+    @MainActor
     func stopCapture() async -> (segments: [TranscriptSegment], sourceApp: String?, audioFileURL: URL?, participantNames: [String], speakerEventsJson: String?) {
         // Snapshot the speaker timeline under the lock and JSON-encode it. We
         // emit nil (not "[]") when no events were recorded so the storage
@@ -783,10 +852,12 @@ final class MeetingCaptureService: NSObject {
             return s
         }
 
-        guard isCapturing else {
+        guard isCapturing, activeSession != nil else {
             return (liveTranscript, sourceApp, audioFileURL, participantNames, snapshotSpeakerEventsJson())
         }
 
+        activeSession = nil
+        watchdogTask?.cancel()
         let capturedSourceApp = sourceApp
         let capturedAudioURL = audioFileURL
         let capturedParticipantNames = participantNames
@@ -829,6 +900,8 @@ final class MeetingCaptureService: NSObject {
         liveGeneration = UUID()
         accumulatorLock.unlock()
         liveTask?.cancel()
+        liveTask = nil
+        liveBusy = false
         liveWorker = nil
         liveWorkerLoading = false
         liveTranscriptStatus = "Recording finished"
@@ -882,52 +955,6 @@ final class MeetingCaptureService: NSObject {
             speakerTimeline.removeFirst(overflow)
         }
         speakerLock.unlock()
-    }
-
-    /// Look up the speaker whose `active=true` event was most recent at or
-    /// before `at`, AND whose subsequent `active=false` event (if any) is
-    /// strictly after `at`. Returns nil when no speaker matches — caller
-    /// keeps the default "MEETING" label in that case. Reads the timeline
-    /// under the lock to stay safe against concurrent recordSpeakerEvent
-    /// calls from the bridge server.
-    private func speakerName(at: Date) -> String? {
-        speakerLock.lock()
-        let snapshot = speakerTimeline
-        speakerLock.unlock()
-        guard !snapshot.isEmpty else { return nil }
-
-        // Group events by lowercase name so we can independently scan each
-        // speaker's on/off history. We need the LAST active=true at or before
-        // `at` whose matching active=false (if any) is after `at`.
-        var bestName: String? = nil
-        var bestStart: Date = .distantPast
-        // Track per-name last-active-true and whether they were closed before `at`.
-        var perName: [String: (lastOn: Date?, displayName: String, lastOff: Date?)] = [:]
-        for ev in snapshot {
-            if ev.t > at { break }
-            let key = ev.name.lowercased()
-            var entry = perName[key] ?? (nil, ev.name, nil)
-            if ev.active {
-                entry.lastOn = ev.t
-                entry.displayName = ev.name
-            } else {
-                entry.lastOff = ev.t
-            }
-            perName[key] = entry
-        }
-        for (_, entry) in perName {
-            guard let on = entry.lastOn else { continue }
-            // If the most recent on/off pair shows they're still talking, the
-            // last off is either nil or strictly before the last on.
-            let stillTalking: Bool
-            if let off = entry.lastOff { stillTalking = off < on } else { stillTalking = true }
-            guard stillTalking else { continue }
-            if on > bestStart {
-                bestStart = on
-                bestName = entry.displayName
-            }
-        }
-        return bestName
     }
 
     // MARK: - Audio file persistence (streaming WAV write)
@@ -1126,12 +1153,21 @@ final class MeetingCaptureService: NSObject {
             throw MeetingCaptureError.streamSetupFailed("Microphone is unavailable. Check your input and try again.")
         }
         let preferredUID = UserDefaults.standard.string(forKey: MicrophonePreference.key) ?? ""
-        var selected = MicrophonePreference.resolve(preferredUID: preferredUID,
-            priorityUIDs: MicrophonePreference.savedPriorityUIDs(),
-            inputs: MicrophonePreference.inputs(), defaultDeviceID: MicrophonePreference.defaultDeviceID())
-        guard selected != 0 else {
-            throw MeetingCaptureError.streamSetupFailed("No microphone is available. Check your input and try again.")
+        let inputs = MicrophonePreference.inputs()
+        let choice: AudioDeviceID
+        if let meetingMicUID {
+            // A reconnected USB device may have a different numeric ID. Never
+            // substitute another microphone if the original route disappeared.
+            choice = inputs.first { $0.uid == meetingMicUID }?.deviceID ?? 0
+        } else {
+            choice = MicrophonePreference.resolve(preferredUID: preferredUID,
+                priorityUIDs: MicrophonePreference.savedPriorityUIDs(),
+                inputs: inputs, defaultDeviceID: MicrophonePreference.defaultDeviceID())
         }
+        guard choice != 0, let uid = inputs.first(where: { $0.deviceID == choice })?.uid, !uid.isEmpty else {
+            throw MeetingCaptureError.streamSetupFailed("The selected microphone is unavailable. Reconnect it to resume.")
+        }
+        var selected = choice
         let status = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &selected, UInt32(MemoryLayout<AudioDeviceID>.size))
         guard status == noErr else {
             throw MeetingCaptureError.streamSetupFailed("Could not select your microphone. Check your input and try again (\(status)).")
@@ -1142,7 +1178,14 @@ final class MeetingCaptureService: NSObject {
         guard readStatus == noErr, actual == selected else {
             throw MeetingCaptureError.streamSetupFailed("Could not confirm the selected microphone. Check your input and try again.")
         }
-        let hwFormat = inputNode.inputFormat(forBus: 0)
+        meetingMicUID = uid
+        let hwFormat = inputNode.outputFormat(forBus: 0)
+        // A disappearing route can briefly report zero channels or sample rate.
+        // Passing it to installTap can raise an Objective-C exception.
+        guard hwFormat.channelCount > 0, hwFormat.sampleRate.isFinite, hwFormat.sampleRate > 0,
+              !hwFormat.isInterleaved, hwFormat.commonFormat == .pcmFormatFloat32 else {
+            throw MeetingCaptureError.streamSetupFailed("Waiting for a usable microphone format.")
+        }
 
         // Reset DSP state for the (re)started mic path. We do this here rather
         // than in startCapture() so engine-restarts from a config-change or
@@ -1163,23 +1206,15 @@ final class MeetingCaptureService: NSObject {
             throw MeetingCaptureError.streamSetupFailed("Could not create 16kHz mono AVAudioFormat")
         }
 
-        // If hardware is already 16kHz mono, tap directly; otherwise convert.
-        let tapFormat: AVAudioFormat
-        if abs(hwFormat.sampleRate - sampleRate) < 0.1 && hwFormat.channelCount == 1 {
-            tapFormat = targetFormat
-        } else {
-            // Install the tap at the hardware format; convert in the block.
-            tapFormat = hwFormat
-        }
-
+        let tapFormat = hwFormat
         let converter: AVAudioConverter?
         if tapFormat != targetFormat {
-            // 23 Nov 2026: a 3-channel mic with no layout downmixes to silence; channels are averaged to mono in the
-            // tap first (AudioCaptureService.monoMix), so the converter starts from mono.
-            let from = tapFormat.channelCount > 1 && targetFormat.channelCount == 1
-                ? AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: tapFormat.sampleRate, channels: 1, interleaved: false)!
-                : tapFormat
-            converter = AVAudioConverter(from: from, to: targetFormat)
+            guard let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: tapFormat.sampleRate,
+                                           channels: 1, interleaved: false),
+                  let ready = AVAudioConverter(from: tapFormat.channelCount > 1 ? mono : tapFormat, to: targetFormat) else {
+                throw MeetingCaptureError.streamSetupFailed("Could not convert microphone audio.")
+            }
+            converter = ready
         } else {
             converter = nil
         }
@@ -1194,16 +1229,24 @@ final class MeetingCaptureService: NSObject {
                 let ratio = self.sampleRate / tapFormat.sampleRate
                 let outFrames = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 4
                 guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outFrames) else { return }
+                guard buffer.format == tapFormat, buffer.frameLength > 0 else { return }
+                let input: AVAudioPCMBuffer
+                if tapFormat.channelCount > 1 {
+                    guard let mono = AudioCaptureService.monoMix(buffer) else { return }
+                    input = mono
+                } else {
+                    input = buffer
+                }
                 var convError: NSError?
                 var sourceConsumed = false
                 conv.convert(to: outBuf, error: &convError) { _, status in
                     if sourceConsumed {
-                        status.pointee = .endOfStream
+                        status.pointee = .noDataNow
                         return nil
                     }
                     sourceConsumed = true
                     status.pointee = .haveData
-                    return AudioCaptureService.monoMix(buffer) ?? buffer
+                    return input
                 }
                 if convError == nil {
                     self.receiveMicBuffer(outBuf, timestamp: timestamp, session: session)
@@ -1238,21 +1281,17 @@ final class MeetingCaptureService: NSObject {
             if let session, session != self.timelineSession { return }
             if let stream, self.timelineStream !== stream { return }
             let result = self.timeline!.append(samples, source: source, startTime: timestamp)
+            let audible = MeetingSignalWatchdog.audible(samples.dropFirst(result.late).prefix(result.accepted))
             self.sampleCounters.withLock {
                 switch source {
-                case .microphone: $0.mic &+= UInt64(result.accepted)
-                case .system: $0.sys &+= UInt64(result.accepted)
+                case .microphone:
+                    $0.mic &+= UInt64(result.accepted)
+                    if audible { $0.micSignal &+= 1 }
+                case .system:
+                    $0.sys &+= UInt64(result.accepted)
+                    if audible { $0.systemSignal &+= 1 }
                 }
             }
-            self.lastSampleArrivalLock.lock()
-            if result.accepted > 0 {
-                self.lastSampleArrivalAt = Date()
-                switch source {
-                case .microphone: self.lastSampleWasMic = true
-                case .system: self.lastSampleWasSystem = true
-                }
-            }
-            self.lastSampleArrivalLock.unlock()
             if (result.late > 0 || result.beyondWindow > 0) && !self.timelineWarned {
                 self.timelineWarned = true
                 print("[MeetingCapture] Dropped audio frames: late=\(result.late) outsideWindow=\(result.beyondWindow)")
@@ -1481,10 +1520,9 @@ final class MeetingCaptureService: NSObject {
                     do {
                         let text = try await worker.transcribe(chunk)
                         await MainActor.run {
-                            guard let self else { return }
+                            guard let self, self.liveGeneration == generation else { return }
                             self.liveBusy = false
                             self.liveTask = nil
-                            guard self.liveGeneration == generation else { return }
                             if !text.isEmpty {
                                 self.liveTranscript.append(TranscriptSegment(speaker: "Meeting", text: text, startTime: chunkStart, endTime: chunkStart + Double(chunk.count) / 16_000))
                             }
@@ -1492,10 +1530,9 @@ final class MeetingCaptureService: NSObject {
                         }
                     } catch {
                         await MainActor.run {
-                            guard let self else { return }
+                            guard let self, self.liveGeneration == generation else { return }
                             self.liveBusy = false
                             self.liveTask = nil
-                            guard self.liveGeneration == generation else { return }
                             self.liveTranscriptStatus = "Captions unavailable. Recording is saved."
                         }
                     }
@@ -1510,54 +1547,33 @@ final class MeetingCaptureService: NSObject {
     // behavior. It exists to surface and recover from the silent SCStream / mic
     // death that caused a 36-minute meeting to produce a 1.7-minute WAV.
 
-    /// Start the 1-second watchdog. Posts `voiceMeetingAudioStalled` and
-    /// attempts a single engine+stream restart when no fresh audio has arrived
-    /// for >5s while `isCapturing == true`.
+    /// Keep a healthy source running while retrying the other. ScreenCaptureKit
+    /// can go quiet between calls, so silence alone is insufficient to tear it down.
+    @MainActor
     private func startAudioWatchdog() {
         watchdogTask?.cancel()
+        guard let session = activeSession else { return }
+        let start = ProcessInfo.processInfo.systemUptime
         watchdogTask = Task { [weak self] in
+            var health = MeetingSignalWatchdog(now: start)
+            var previousSystem: UInt64 = 0
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                guard let self, !Task.isCancelled else { break }
-                guard self.isCapturing else { continue }
-
-                self.accumulatorLock.lock()
-                let accCount = self.accumulator.count
-                self.accumulatorLock.unlock()
-                let currentTotal = self.totalSamplesProcessed + accCount
-
-                self.lastSampleArrivalLock.lock()
-                let lastArrival = self.lastSampleArrivalAt
-                let sawSys = self.lastSampleWasSystem
-                let sawMic = self.lastSampleWasMic
-                self.lastSampleArrivalLock.unlock()
-
-                let secondsSinceLastSample = Date().timeIntervalSince(lastArrival)
-
-                // Stall trigger: no fresh samples for >5s. We also confirm the
-                // raw counter hasn't grown, in case sample-arrival time updates
-                // got lost. Either condition is enough.
-                let counterStuck = (currentTotal == self.lastWatchdogSampleCount)
-                let timeStuck = (secondsSinceLastSample >= 5.0)
-
-                if timeStuck {
-                    print("[MeetingCapture] WATCHDOG: no audio in 5s — sys=\(sawSys) mic=\(sawMic)")
-                    NotificationCenter.default.post(
-                        name: .voiceMeetingAudioStalled,
-                        object: nil
-                    )
-                    if !self.hasAttemptedWatchdogRestart {
-                        self.hasAttemptedWatchdogRestart = true
-                        await self.attemptRestartAfterStall()
-                    }
-                } else if !counterStuck {
-                    // Reset the "did we already restart?" guard once audio is
-                    // flowing again, so a later stall can trigger another
-                    // restart attempt.
-                    self.hasAttemptedWatchdogRestart = false
+                do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
+                guard let self, self.activeSession == session, self.isCapturing else { return }
+                let counts = self.sampleCounters.withLock { $0 }
+                if counts.sys != previousSystem {
+                    if self.scStream != nil { self.hasAttemptedStreamRestart = false }
+                    previousSystem = counts.sys
                 }
-
-                self.lastWatchdogSampleCount = currentTotal
+                let action = health.tick(now: ProcessInfo.processInfo.systemUptime, mic: counts.mic,
+                                         system: counts.sys, signalBuffers: counts.micSignal &+ counts.systemSignal,
+                                         streamFailed: self.scStream == nil || self.hasAttemptedStreamRestart)
+                if let source = action.notice {
+                    NotificationCenter.default.post(name: Notification.Name("voice.meetingAudioHealth"),
+                        object: nil, userInfo: ["source": source, "session": session])
+                }
+                if action.mic { self.attemptRestartEngine() }
+                if action.system { await self.attemptRestartStream(reason: "watchdog stall") }
             }
         }
     }
@@ -1607,27 +1623,27 @@ final class MeetingCaptureService: NSObject {
     /// reconfigures (mic device swap, sample-rate change, another app grabbing
     /// the mic exclusively — Google Meet's web stack is notorious for this),
     /// the tap is invalidated and audio stops flowing. We restart the engine.
+    @MainActor
     private func registerEngineConfigChangeObserver() {
+        guard let session = activeSession else { return }
         if configChangeObserver != nil { return }
         configChangeObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: audioEngine,
             queue: .main
         ) { [weak self] _ in
-            guard let self, self.isCapturing else { return }
-            print("[MeetingCapture] AVAudioEngine config change — attempting to restart engine")
-            Task { [weak self] in
-                await self?.attemptRestartEngine()
+            Task { @MainActor [weak self] in
+                guard let self, self.activeSession == session else { return }
+                self.attemptRestartEngine()
             }
         }
     }
 
     /// Try to restart the AVAudioEngine after a config change or stall.
     /// Re-installs the mic tap. Logs success/failure. Strictly best-effort.
-    private func attemptRestartEngine() async {
-        restartLock.lock()
-        defer { restartLock.unlock() }
-        guard isCapturing else { return }
+    @MainActor
+    private func attemptRestartEngine() {
+        guard activeSession != nil else { return }
 
         // Remove the existing tap (safe to call even if not installed) and
         // stop the engine so we can reinstall cleanly.
@@ -1646,21 +1662,32 @@ final class MeetingCaptureService: NSObject {
     /// Try to restart the SCStream using the stashed filter+config. Called
     /// from the `SCStreamDelegate.stream(_:didStopWithError:)` path and from
     /// the watchdog. If the restart also fails, surfaces a toast.
+    @MainActor
     private func attemptRestartStream(reason: String) async {
-        restartLock.lock()
-        defer { restartLock.unlock() }
-        guard isCapturing else { return }
+        guard let session = activeSession, restartingSession != session else { return }
+        restartingSession = session
+        defer { if restartingSession == session { restartingSession = nil } }
         guard let filter = lastSCFilter, let config = lastSCConfig else {
             print("[MeetingCapture] cannot restart SCStream — no stashed filter/config (\(reason))")
             NotificationCenter.default.post(name: .voiceMeetingAudioStalled, object: nil)
             return
         }
 
-        // Tear down the existing stream (best-effort).
+        // A failed stop is not proof the old stream stopped. Keep its ownership
+        // until shutdown is confirmed, rather than starting a second capture.
         if let existing = scStream {
-            try? await existing.stopCapture()
+            do {
+                try await existing.stopCapture()
+            } catch {
+                guard activeSession == session else { return }
+                hasAttemptedStreamRestart = true
+                print("[MeetingCapture] Stream stop unconfirmed; deferring replacement")
+                return
+            }
+            guard activeSession == session else { return }
+            if scStream === existing { scStream = nil }
+            timelineQueue.sync { if timelineStream === existing { timelineStream = nil } }
         }
-        scStream = nil
 
         // Spin a fresh stream with the same filter+config.
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
@@ -1669,7 +1696,7 @@ final class MeetingCaptureService: NSObject {
             timelineQueue.sync { timelineStream = stream }
             try await stream.startCapture()
             // Stop may have run while the stream was starting; it saw scStream == nil.
-            guard isCapturing else {
+            guard activeSession == session else {
                 try? await stream.stopCapture()
                 timelineQueue.sync { if timelineStream === stream { timelineStream = nil } }
                 return
@@ -1677,18 +1704,14 @@ final class MeetingCaptureService: NSObject {
             scStream = stream
             print("[MeetingCapture] SCStream restart succeeded (\(reason))")
         } catch {
+            timelineQueue.sync { if timelineStream === stream { timelineStream = nil } }
+            guard activeSession == session else { return }
             print("[MeetingCapture] SCStream restart FAILED (\(reason)): \(error.localizedDescription)")
-            // Inform the UI so the user knows the recording may be incomplete.
-            NotificationCenter.default.post(name: .voiceMeetingAudioStalled, object: nil)
+            // The watchdog bounds retries and announces the outage once.
+            hasAttemptedStreamRestart = true
         }
     }
 
-    /// Joint engine + stream restart, invoked when the watchdog detects a stall.
-    private func attemptRestartAfterStall() async {
-        print("[MeetingCapture] watchdog attempting joint engine+stream restart")
-        await attemptRestartEngine()
-        await attemptRestartStream(reason: "watchdog stall")
-    }
 }
 
 // MARK: - SCStreamDelegate (stop detection)
@@ -1702,18 +1725,16 @@ extension MeetingCaptureService: SCStreamDelegate {
     /// meeting wound up as a 1.7-minute WAV file.
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         print("[MeetingCapture] SCStream didStopWithError: \(error.localizedDescription)")
-        guard isCapturing else { return }
-
-        // Attempt one restart with the same filter. If that also fails, the
-        // restart helper posts `voiceMeetingAudioStalled` so the UI can warn.
-        if !hasAttemptedStreamRestart {
-            hasAttemptedStreamRestart = true
-            Task { [weak self] in
-                await self?.attemptRestartStream(reason: "didStopWithError")
-            }
-        } else {
-            print("[MeetingCapture] SCStream already restarted once this session — giving up")
-            NotificationCenter.default.post(name: .voiceMeetingAudioStalled, object: nil)
+        Task { @MainActor [weak self] in
+            guard let self, let session = self.activeSession, self.scStream === stream,
+                  self.restartingSession != session else { return }
+            // The watchdog retries a failed replacement with backoff. Do not
+            // allow an old stream's final queued packets to count as recovery.
+            self.scStream = nil
+            self.timelineQueue.sync { if self.timelineStream === stream { self.timelineStream = nil } }
+            guard !self.hasAttemptedStreamRestart else { return }
+            self.hasAttemptedStreamRestart = true
+            await self.attemptRestartStream(reason: "didStopWithError")
         }
     }
 }
@@ -1816,7 +1837,6 @@ extension MeetingCaptureService: SCStreamOutput {
         return output
     }
 }
-
 
 /// Uses its own decoder/manager so live captions do not mutate the shared dictation decoder.
 private actor MeetingLiveWorker {

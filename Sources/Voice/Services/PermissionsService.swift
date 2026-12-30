@@ -197,26 +197,18 @@ final class PermissionsService {
         // variant (AXIsProcessTrustedWithOptions with prompt=true) is
         // reserved for explicit user-driven request.
         let granted = AXIsProcessTrusted()
-        // Remember the granted state across launches. We use this to detect
-        // "permission was granted before, isn't now" — which happens when
-        // the unsigned binary's hash changes (every rebuild) and macOS
-        // invalidates the TCC binding. The UI uses this signal to show a
-        // "permissions reset after update" banner instead of looking like
-        // the user never granted in the first place.
+        // Remember the granted state across launches.
         if granted {
             UserDefaults.standard.set(true, forKey: "voice.everGrantedAccessibility")
             return .granted
         }
         let everGranted = UserDefaults.standard.bool(forKey: "voice.everGrantedAccessibility")
         if everGranted {
-            return .denied   // treat as "needs re-grant"
+            return .denied
         }
         return hasPromptedAccessibility ? .denied : .notDetermined
     }
 
-    /// True when Accessibility was previously granted but currently isn't —
-    /// the typical "TCC binding invalidated after update" case. UI uses this
-    /// to surface a clearer "re-grant after update" message.
     var accessibilityNeedsReGrant: Bool {
         accessibility != .granted
             && UserDefaults.standard.bool(forKey: "voice.everGrantedAccessibility")

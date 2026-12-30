@@ -1,28 +1,8 @@
 // AutoDictionary.swift
 //
-// Flow's self-learning dictionary (22 Nov 2026). It learns from what Jordan fixes, not from what he says.
 //
-// EVIDENCE
-//   - A dictation he edits in the field after the paste (CorrectionLearner reads it back via Accessibility).
-//   - An Opt+1 result he keeps (not undone within the keep window).
-//   - A name he keeps writing across dictations (ProperNounVocabulary.learnFrom).
-//   - History: the user's Wispr Flow edits and Flow's own saved edits (AutoDictionarySeed).
-//   Negative evidence: Opt+1 Undo, and editing a learned fix back to what was heard.
 //
-// RULES (AutoDictionary.Rules)
-//   - Each fix becomes heard -> written. Only small swaps count: 1-3 words for 1-3 words, never a rewrite.
-//   - Never a common English word as the written side, never a change of meaning: two ordinary words
-//     ("pale" -> "start"), a changed number, an added or dropped negation are all thrown away.
-//   - Promotion: a clear name he typed himself goes live on first sight; everything else needs 2 sightings
-//     (a recurring name 3). Growth is capped; pending entries decay after 60 days.
-//   - Undo removes a live entry. It stays out for 30 days, and for good after a second undo.
 //
-// ROUTES (all read live; no restart)
-//   - name / product  -> ProperNounVocabulary.customTerms() (ASR boost, polish vocabulary, casing), and a
-//     heard-name fix when the heard form is not an ordinary word ("Kaiva" -> "Kavo", not "trigger").
-//   - misspelling     -> the user typo overlay (VOICE/typo_dictionary.user.json) on top of the bundled one.
-//   - misheard phrase -> ProperNounVocabulary.applyHeardNameFixes ("zen trow" -> "Zentro").
-//   - sound-alike     -> lowers the margin SoundAlikeCheck needs for that one direction (whether -> weather).
 //
 // REVIEW: the whole store is plain JSON at VOICE/auto-dictionary.json, each entry with its examples, count
 // and dates. A short copy goes to Flow's settings (`voice.autoDictionary`) so PURE can show the list.
@@ -70,7 +50,6 @@ final class AutoDictionary: @unchecked Sendable {
         case wisprDictionary = "Wispr dictionary"
         case flowHistory = "Flow history"
 
-        /// Jordan typed the fix himself.
         var isOwnEdit: Bool { self == .dictationEdit || self == .wisprEdit || self == .wisprDictionary || self == .flowHistory }
     }
 
@@ -81,12 +60,9 @@ final class AutoDictionary: @unchecked Sendable {
         static let maxLive = 300
         static let maxPending = 400
         static let maxExamples = 3
-        /// Bumped when admission rules get stricter. A store saved under an older number is checked once
-        /// against the current rules (`failsCurrentRules`).
-        static let revision = 1
-        /// Swaps that teach something, per edit. It was 3 counted before sorting them: in 291 kept Opt+1
-        /// results, 160 had more than three swaps and 308 of the 669 counted slots went to plain sentence
-        /// capitals, so real fixes further down were never seen (audit, 3 Dec 2026).
+        /// Bumped when admission rules get stricter.
+        static let revision = 4
+        /// Swaps that teach something, per edit.
         static let maxPairsPerObservation = 8
         static let pendingDecaySeconds: TimeInterval = 60 * 86_400
         static let undoCooldownSeconds: TimeInterval = 30 * 86_400
@@ -149,7 +125,6 @@ final class AutoDictionary: @unchecked Sendable {
     static var defaultDirectory: URL {
         let env = ProcessInfo.processInfo.environment
         if let override = env["FLOW_AUTODICT_DIR"] { return URL(fileURLWithPath: override, isDirectory: true) }
-        // Tests never read or write Jordan's real store.
         if env["XCTestConfigurationFilePath"] != nil || NSClassFromString("XCTestCase") != nil {
             return FileManager.default.temporaryDirectory.appendingPathComponent("flow-autodict-tests-\(getpid())", isDirectory: true)
         }
@@ -215,19 +190,24 @@ final class AutoDictionary: @unchecked Sendable {
         return body()
     }
 
-    /// True when an entry learned under looser rules would be refused today, judged from the entry and the
-    /// examples it was learned from. Checks only the specific rules added on 3 Dec 2026, so nothing that was
-    /// right before is dropped: a heard form under three letters, chat shorthand, a British or American
-    /// variant, and a letter that slid across a space (its example shows the neighbouring word changed too
-    /// and the letters stayed the same).
+    /// True when an entry learned under looser rules would be refused today, judged from the entry and the examples
+    /// it was learned from.
     static func failsCurrentRules(_ entry: AutoDictionaryEntry) -> Bool {
         let heard = entry.heard.lowercased(), written = entry.written.lowercased()
         switch entry.kind {
         case .spelling:
+            if normalized(heard).contains("'") { return true }
             if heard.count < 3 || TypoRepair.slang.contains(heard) || shorthand.contains(heard) { return true }
-            if isRegionalVariant(heard, written) { return true }
+            if isRegionalVariant(heard, written) || ProperNounVocabulary.isAbbreviation(heard) { return true }
         case .name:
+            if DictationSoundAlikes.misheardNames.contains(written) { return true }
             if heard == written, shorthand.contains(heard) { return true }
+            // Only the first letter changed and the word list doesn't know it: a sentence capital, not a name.
+            if heard == written, !hasInnerCapital(entry.written), entry.heard.first?.isLowercase == true,
+               entry.examples.allSatisfy({ example in
+                   let after = example.after.trimmingCharacters(in: .whitespaces)
+                   return after.hasPrefix(entry.written) || after.contains(". " + entry.written) || after.contains("\n" + entry.written)
+               }) { return true }
         default:
             return false
         }
@@ -250,13 +230,18 @@ final class AutoDictionary: @unchecked Sendable {
         }
     }
 
-    /// Once per rules revision: drop learned entries that today's rules refuse. Words he added himself in
-    /// Settings are not stored here, so they are never touched.
+    /// Once per rules revision: drop learned entries that today's rules refuse.
     private func revalidateLocked() {
         guard rulesRevision < Rules.revision else { return }
         let failing = entries.values.filter { $0.status != .removed && Self.failsCurrentRules($0) }
         for entry in failing { entries.removeValue(forKey: entry.key) }
+        // Names kept often enough under the new boost rule go live now instead of on their next sighting.
+        var promoted = 0
+        for (key, var e) in entries where e.status == .pending && Self.isBoostOnlyName(e) {
+            e.status = .live; e.liveSince = Date(); entries[key] = e; promoted += 1
+        }
         rulesRevision = Rules.revision
+        if failing.isEmpty && promoted > 0 { saveLocked(); return }
         // Nothing dropped: nothing to write. The revision goes out with the next real save, and until then
         // the check simply runs again at launch (it is cheap and gives the same answer).
         guard !failing.isEmpty else { return }
@@ -292,20 +277,26 @@ final class AutoDictionary: @unchecked Sendable {
         return live([.name, .phrase]).map(\.written).sorted().filter { seen.insert($0.lowercased()).inserted }
     }
 
-    /// Repeated model suggestions need evidence from outside the polish route before they can change dictation.
+    static func isBoostOnlyName(_ e: AutoDictionaryEntry) -> Bool {
+        guard e.count >= Rules.recurringNameSightings else { return false }
+        return (e.kind == .name && !e.replaces) || e.kind == .spelling
+    }
+
     private static func hasOnlyPolishEvidence(_ entry: AutoDictionaryEntry) -> Bool {
         let polish = Source.opt1Kept.rawValue
         return entry.sources[polish, default: 0] > 0
             && !entry.sources.contains { source, count in source != polish && count > 0 }
     }
 
-    /// A replacement needs two sightings. A clear name Jordan corrected himself can go live after one.
+    /// A replacement needs two sightings.
     static func autoApplies(_ entry: AutoDictionaryEntry) -> Bool {
         guard !hasOnlyPolishEvidence(entry) else { return false }
         if entry.count >= Rules.sightings { return true }
-        return entry.kind == .name && entry.sources.contains { source, count in
-            count > 0 && Source(rawValue: source)?.isOwnEdit == true
-        }
+        return (entry.kind == .name || entry.kind == .spelling)
+            && (entry.sources[Source.dictationEdit.rawValue, default: 0] > 0
+                || (entry.kind == .name && entry.sources.contains { source, count in
+                    count > 0 && Source(rawValue: source)?.isOwnEdit == true
+                }))
     }
 
     /// A trigger with two distinct live destinations has no safe automatic replacement. An entry that has not
@@ -361,7 +352,6 @@ final class AutoDictionary: @unchecked Sendable {
 
     // MARK: Learning
 
-    /// One piece of evidence: Flow wrote `before`, Jordan (or a kept Opt+1) made it `after`.
     @discardableResult
     func observe(before: String, after: String, source: Source, now: Date = Date(),
                  operation: UUID? = nil, judge: WordJudge? = nil) -> [Event] {
@@ -489,7 +479,6 @@ final class AutoDictionary: @unchecked Sendable {
         }
     }
 
-    /// A name seen again in the user's own dictations (no fix involved): vocabulary only, after 3 sightings.
     @discardableResult
     func observeRecurringName(_ name: String, context: String, now: Date = Date(), judge: WordJudge? = nil) -> [Event] {
         guard let judge = judge ?? judgeProvider() else { return [] }
@@ -518,7 +507,7 @@ final class AutoDictionary: @unchecked Sendable {
                 e.sources[Source.opt1Kept.rawValue] = max(0, (e.sources[Source.opt1Kept.rawValue] ?? 1) - 1)
                 if e.count == 0 { entries[key] = nil }
                 else {
-                    if e.status == .live && !Self.autoApplies(e) {
+                    if e.status == .live && !Self.autoApplies(e) && !Self.isBoostOnlyName(e) {
                         e.status = .pending
                         e.liveSince = nil
                     }
@@ -536,7 +525,6 @@ final class AutoDictionary: @unchecked Sendable {
         }
     }
 
-    /// Jordan removes a learned word himself (Settings): out for good.
     func remove(written: String, now: Date = Date()) {
         mutate(()) {
         let target = written.lowercased()
@@ -569,7 +557,6 @@ final class AutoDictionary: @unchecked Sendable {
             e.removedAt = nil
             e.sources = [:]
         }
-        // The user's own casing wins: the latest written form is kept.
         if pair.written != e.written, pair.written.lowercased() == e.written.lowercased() { e.written = pair.written }
         e.count += 1
         e.lastSeen = now
@@ -579,8 +566,11 @@ final class AutoDictionary: @unchecked Sendable {
             if e.examples.count > Rules.maxExamples { e.examples.removeFirst(e.examples.count - Rules.maxExamples) }
         }
         var event: Event?
-        if e.status == .pending, !Self.hasOnlyPolishEvidence(e),
-           e.count >= Self.needed(kind: e.kind, source: source, clearName: clearName) {
+        let boostOnlyName = Self.isBoostOnlyName(e)
+        // "Quan" beside the known "Qwen" is far more often a slip than a new name: one fix is not enough.
+        let needed = e.kind == .name && soundsLikeAKnownNameLocked(e.written)
+            ? Rules.recurringNameSightings : Self.needed(kind: e.kind, source: source, clearName: clearName)
+        if e.status == .pending, !Self.hasOnlyPolishEvidence(e) || boostOnlyName, e.count >= needed {
             let liveCount = entries.values.filter { $0.status == .live }.count
             if liveCount < Rules.maxLive {
                 e.status = .live
@@ -592,8 +582,24 @@ final class AutoDictionary: @unchecked Sendable {
         return (true, event)
     }
 
+    /// Another spelling of a name Flow already writes one way: it sounds the same and differs by two letters at most.
+    private func soundsLikeAKnownNameLocked(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        guard !lower.contains(" "), lower.count >= 4 else { return false }
+        let live = entries.values.lazy.filter { $0.status == .live && $0.kind == .name }.map(\.written)
+        let known = ProperNounVocabulary.builtInNames.union(live.map { $0.lowercased() })
+        guard !known.contains(lower) else { return false }
+        let sound = ProperNounVocabulary.soundKey(lower)
+        return known.contains {
+            abs($0.count - lower.count) <= 2 && ProperNounVocabulary.soundKey($0) == sound
+                && LearnedWordRules.editDistance($0, lower) <= 2
+        }
+    }
+
     static func needed(kind: AutoDictionaryEntry.Kind, source: Source, clearName: Bool) -> Int {
         if source == .recurringName { return Rules.recurringNameSightings }
+        // Phrases, sound-alikes and polish-only evidence still need two.
+        if source == .dictationEdit, kind == .name || kind == .spelling { return Rules.ownNameSightings }
         if kind == .name, clearName, source.isOwnEdit { return Rules.ownNameSightings }
         return Rules.sightings
     }
@@ -623,7 +629,6 @@ final class AutoDictionary: @unchecked Sendable {
     struct Classified: Equatable {
         let kind: AutoDictionaryEntry.Kind
         let replaces: Bool
-        /// A name or product he clearly meant: capitals inside the word, or a capital mid-sentence.
         let clearName: Bool
     }
 
@@ -687,9 +692,10 @@ final class AutoDictionary: @unchecked Sendable {
             let h = heardWords[0], w = writtenWords[0]
             if isSoundAlike(h, w) { return Classified(kind: .soundAlike, replaces: false, clearName: false) }
             if h.lowercased() == w.lowercased() {
-                // Casing only: a name or product the user capitalises their own way ("figma" -> "Figma").
                 // Chat shorthand in capitals ("idk" -> "IDK") is a mood, not a spelling.
                 guard !shorthand.contains(h.lowercased()) else { return nil }
+                // "rlly" -> "Rlly" at the start of a sentence is the sentence's capital, never a name.
+                if pair.writtenAtSentenceStart, !hasInnerCapital(w) { return nil }
                 guard isNameLike(w, atSentenceStart: pair.writtenAtSentenceStart, judge: judge) else { return nil }
                 return Classified(kind: .name, replaces: false, clearName: hasInnerCapital(w) || !pair.writtenAtSentenceStart)
             }
@@ -702,28 +708,27 @@ final class AutoDictionary: @unchecked Sendable {
             // A misspelling: the heard form is not a word, the written one is an everyday word close to it.
             let hl = h.lowercased(), wl = w.lowercased()
             let heardIsTypo = !judge.isKnown(hl) || (judge.count(hl) ?? 0) < Rules.rareCount
-            guard heardIsTypo, h == hl || h == h.prefix(1).uppercased() + hl.dropFirst(),
+            // The word list has no counts for contractions, so "let's" looks like a rare typo of "lets".
+            guard heardIsTypo, !normalized(hl).contains("'"), h == hl || h == h.prefix(1).uppercased() + hl.dropFirst(),
                   judge.isKnown(wl), (judge.count(wl) ?? 0) >= Rules.rareCount,
                   hl.count >= 3, LearnedWordRules.editDistance(hl, wl) <= max(2, wl.count / 3),
                   !TypoRepair.slang.contains(hl), !shorthand.contains(hl),
-                  !isRegionalVariant(hl, wl) else { return nil }
+                  !isRegionalVariant(hl, wl), !ProperNounVocabulary.isAbbreviation(hl) else { return nil }
             return Classified(kind: .spelling, replaces: true, clearName: false)
         }
-        // Several words: only a misheard name or term ("zen trow" -> "Zentro", "vel oh razide" -> "velorazide").
         let writtenIsTerm = writtenWords.contains { isNameLike($0, atSentenceStart: false, judge: judge) }
             && writtenWords.count <= 2
         guard writtenIsTerm else { return nil }
         guard pair.heard.lowercased().filter(\.isLetter) != pair.written.lowercased().filter(\.isLetter)
                 || hasInnerCapital(pair.written) else {
-            // Only spacing or casing ("lumi o" -> "Lumio"): a name, kept as spelled.
             return Classified(kind: .phrase, replaces: true, clearName: true)
         }
         let replaces = heardWords.count > 1 || isSafeHeard(heardWords[0], judge: judge)
         return Classified(kind: .phrase, replaces: replaces, clearName: false)
     }
 
-    /// A name, product or term: not an everyday word, and either capitalised the user's way or unknown to the list.
     static func isNameLike(_ word: String, atSentenceStart: Bool, judge: WordJudge) -> Bool {
+        if DictationSoundAlikes.misheardNames.contains(word.lowercased()) { return false }
         let letters = word.filter(\.isLetter)
         guard letters.count >= 2 else { return false }
         let lower = word.lowercased()
@@ -819,7 +824,6 @@ final class AutoDictionary: @unchecked Sendable {
             // A letter that slid across a space ("an dmake" for "and make") leaves the same letters in the same
             // order. Neither half is a word to learn: that is how "dmake", "efans" and "enow" got in.
             let letters: (ArraySlice<Token>) -> String = { $0.map { $0.text.lowercased() }.joined() }
-            // (A join or split, "lumi o" -> "Lumio", changes the word count and is still learned.)
             if old.count == new.count, old.count > 1, letters(old) == letters(new) { continue }
             if old.count == new.count, old.count > 1 {
                 for (o, w) in zip(old, new) where o.text != w.text {
@@ -872,7 +876,7 @@ final class AutoDictionary: @unchecked Sendable {
             entries = Dictionary(file.entries.map { entry in
                 var entry = entry
                 // Keep older model-only suggestions for review while withholding them from live vocabulary.
-                if entry.status == .live && Self.hasOnlyPolishEvidence(entry) {
+                if entry.status == .live && Self.hasOnlyPolishEvidence(entry) && !Self.isBoostOnlyName(entry) {
                     entry.status = .pending
                     entry.liveSince = nil
                 }
@@ -946,5 +950,21 @@ final class AutoDictionary: @unchecked Sendable {
                 return row
             }
         settings.set(rows, forKey: Self.settingsKey)
+
+        // PURE Live only needs name spellings. Keep examples, typed typos and
+        // pending guesses out of the call worker. Resolve conflicts here, in Flow.
+        var aliases = Dictionary(ProperNounVocabulary.heardNameFixes.map { ($0.heard, $0.written) },
+                                 uniquingKeysWith: { first, _ in first })
+        let groups = Self.groupedReplacements(entries.values)
+        for (key, choices) in groups {
+            guard choices.count == 1, let entry = choices.first else {
+                aliases.removeValue(forKey: key)
+                continue
+            }
+            if entry.kind == .name || entry.kind == .phrase { aliases[key] = entry.written }
+        }
+        let names = entries.values.filter { $0.status == .live && ($0.kind == .name || $0.kind == .phrase) }
+            .map(\.written).sorted()
+        settings.set(["aliases": aliases, "names": names], forKey: "voice.callVocabulary.v1")
     }
 }

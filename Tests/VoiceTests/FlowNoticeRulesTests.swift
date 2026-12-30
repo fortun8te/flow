@@ -7,7 +7,7 @@ import Foundation
 
     @Test func debounceOnlyForLightUsersAndTwiceADay() {
         let d = fresh(); let t0 = Date()
-        #expect(FlowNoticeRules.debounce(shortcut: "fn", defaults: d, now: t0)?.title == "Don't tap. Hold down fn.")
+        #expect(FlowNoticeRules.debounce(shortcut: "fn", defaults: d, now: t0)?.title == "Hold fn while you speak")
         #expect(FlowNoticeRules.debounce(shortcut: "fn", defaults: d, now: t0.addingTimeInterval(3600)) == nil)
         #expect(FlowNoticeRules.debounce(shortcut: "fn", defaults: d, now: t0.addingTimeInterval(13 * 3600)) != nil)
         let heavy = fresh(); heavy.set(203_988, forKey: "flow.importedWisprWords")

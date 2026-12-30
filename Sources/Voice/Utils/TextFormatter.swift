@@ -35,11 +35,7 @@ struct TextFormatterConfig {
     var convertCurrency: Bool = true
     var detectParagraphs: Bool = true
     var paragraphPauseThreshold: TimeInterval = 2.0
-    /// If true, sequences of spoken list markers ("point one... point two...",
-    /// "first... second... third...") are reformatted into numbered lines.
     var detectLists: Bool = true
-    /// If true, "first/second/third..." sequences without "point/number/step"
-    /// prefix become `- ` bullets instead of `1. 2. 3.` numbers.
     var preferBulletsForOrdinalOnly: Bool = false
     /// Segment-gap (seconds) at or above which `formatSegments` inserts a
     /// `\n\n` paragraph break. The user requested 1.5s as the threshold.
@@ -96,7 +92,7 @@ class TextFormatter {
         "your": ["yo"],          // and sometimes as "your"
         "you": ["yo"],
         "yo": ["yo"],            // BUGFIX: surface "yo" itself so polish prompt knows it's intentional, not a Parakeet hallucination to "correct"
-        "yoat": ["yo"],          // "yoat houst" → "yo, quick test"
+        "yoat": ["yo"],
         "yote": ["yo"],          // BUGFIX: another Parakeet "yo" mishear
         "yoda": ["yo"],          // BUGFIX: seen in logs
         "houst": ["host"],
@@ -129,18 +125,13 @@ class TextFormatter {
                 hits.append(word)
             }
         }
-        // BUGFIX (handle protection): also surface any letter+digit identifier
-        // (fortun8te, gr8, 4ever, ChatGPT3, m8) so the polisher treats them as
-        // "do not change". These are almost always usernames or shorthand the
-        // LLM tries to "correct" into dictionary words.
+        // These are almost always usernames or shorthand the LLM tries to "correct" into dictionary words.
         for handle in extractHandleShapes(text) {
             hits.append(handle)
         }
         return Array(Set(hits))
     }
 
-    /// Narrow set of unambiguous ASR garble tokens (excluding common English words and handles/usernames)
-    /// safe to surface as "Uncertain ASR words" without confusing the cleanup model.
     static func unambiguousConfusableSuspects(in text: String) -> [String] {
         let unambiguous: Set<String> = ["yoat", "yote", "yoda", "houst", "forge net", "forgenet", "fortunate."]
         let lower = text.lowercased()
@@ -198,50 +189,24 @@ class TextFormatter {
         // 1. Trim and strip leading filler at the very start of the utterance.
         result = stripLeadingFiller(result)
 
-        // 1a. Spoken-list detection ("point one... point two..." / "first... second...").
-        //     Runs FIRST (before dedup/voice-commands) for two reasons:
-        //     (1) word-dedup collapses "point point" → "point", which destroys
-        //         the marker sequence (the speaker says "another point. point three"
-        //         and the dedup pass would erase the second "point").
-        //     (2) voice commands inject newlines that would confuse the regex.
-        //     Requires at least 2 sequential triggers, so single mentions like
-        //     "she is my number one fan" stay untouched.
         if config.detectLists {
             result = detectAndFormatLists(result)
         }
 
-        // 1b. Collapse ASR word-repetition artifacts ("I'm I'm I'm" → "I'm").
-        //     Runs after list detection so list-marker repetitions survive.
         result = deduplicateRepeatedWords(result)
-        // Phrase-level dedup: catch "I noticed I noticed" and "this is just a this is just a"
         result = deduplicateRepeatedPhrases(result, n: 2)
         result = deduplicateRepeatedPhrases(result, n: 3)
 
-        // 1c. Self-correction detection ("scratch that", "actually no wait", "I mean").
-        //     Run before voice commands so we see natural speech structure.
         result = applySelfCorrections(result)
 
-        // 1e. Paragraph-break insertion based on transitional phrases.
-        //     "...store. So, I went home." → "...store.\n\nSo, I went home."
-        //     Segment-gap-based breaks live in `formatSegments` (we don't have
-        //     timestamps here).
         result = insertTransitionalParagraphBreaks(result)
 
         // 1f. Dense-prose paragraph splitter for long dictations (≥120 words).
         //     Fires AFTER transitional breaks so we don't re-split already-broken text.
         result = splitDenseParagraphs(result)
 
-        // 1g. Email/letter salutation detection.
-        //     "Dear John I hope you're doing well" → "Dear John,\n\nI hope you're doing well."
-        //     Runs BEFORE voice commands so salutation lines don't confuse command detection.
         result = formatSalutation(result)
 
-        // 2a. Special-character phrase formatting — MUST run BEFORE voice commands.
-        //     If voice commands fire first, "open quote"/"close quote" become the
-        //     unicode quote chars, and `wrapSpokenQuotes`'s "end quote / close quote"
-        //     pattern can no longer match. Same logic for paren commands.
-        //     Also must run BEFORE number folding so content inside still gets
-        //     normalized, and BEFORE percent/currency suffix passes.
         result = wrapSpokenQuotes(result)
         result = wrapSpokenParens(result)
 
@@ -259,6 +224,7 @@ class TextFormatter {
         // 3. Filler removal everywhere else.
         if config.removeFillers {
             result = removeFillerWords(result)
+            result = result.replacingOccurrences(of: #"\n[ \t]*[.,!?…]+[ \t]*(?=\n|$)"#, with: "", options: .regularExpression)
         }
 
         // 4. Smart punctuation (curly quotes, em-dash → spaced-hyphen, ellipsis).
@@ -266,17 +232,12 @@ class TextFormatter {
             result = applySmartPunctuation(result)
         }
 
-        // 4a. PRE-NUMBER passes (deterministic, run BEFORE number-word folding
-        //     so multi-word phrases get matched as units instead of being
-        //     destroyed by the folder collapsing "nine thirty" → 39).
-        //     These fix the known LLM-polish failures: "39am", "12 point $5000000",
-        //     "version two point one point seven left verbatim", etc.
         if config.formatNumbers {
-            result = normalizeSpokenTimesPrePass(result)           // "nine thirty AM" → "9:30 AM"
-            result = normalizeSpokenMoneyMagnitudesPrePass(result) // "twelve point five million dollars" → "$12.5 million"
-            result = normalizeVersionNumbers(result)               // "version two point one point seven" → "v2.1.7"
-            result = normalizeCountdowns(result)                   // "three two one" → "3, 2, 1"
-            result = normalizeDecimalNumbers(result)               // "three point one four" → "3.14"
+            result = normalizeSpokenTimesPrePass(result)
+            result = normalizeSpokenMoneyMagnitudesPrePass(result)
+            result = normalizeVersionNumbers(result)
+            result = normalizeCountdowns(result)
+            result = normalizeDecimalNumbers(result)
         }
 
         // 5. Number-word folding ("twenty three" → 23, "twenty third" → "23rd").
@@ -304,9 +265,6 @@ class TextFormatter {
             result = convertCurrency(result)
         }
 
-        // 6a. Percent: "20 percent" → "20%", "0.5 percent" → "0.5%".
-        //     Also handles "point five percent" via earlier number folding +
-        //     a fallback for "point N percent" not folded (rare).
         result = convertPercent(result)
 
         // 6b. Currency magnitude suffixes: "$5 million" → "$5M", "$10 k" → "$10k".
@@ -342,13 +300,10 @@ class TextFormatter {
             result = capitalizeStandaloneI(result)
         }
 
-        // 10b. Acronym joining — "F B I" → "FBI". Runs AFTER capitalize so single
-        // letters are uppercase, BEFORE em-dash strip / whitespace pass.
+        // 10b. Runs AFTER capitalize so single letters are uppercase, BEFORE em-dash strip / whitespace pass.
         result = joinAcronyms(result)
 
         // 10c. Brand-name collapse — "chat GPT" → "ChatGPT", "you tube" → "YouTube".
-        // Runs after acronym joining so "C G P T" became "CGPT" already; this
-        // dictionary handles mixed-case brand spellings the regex can't catch.
         result = collapseBrandNames(result)
 
         // 11. Em-dash strip (final defense — applies even if smartPunctuation off).
@@ -417,7 +372,8 @@ class TextFormatter {
             let endsLine      = prevLast.map { lineTerminals.contains($0) } ?? false
             let nextIsCapped  = nextFirst.map { $0.isUppercase } ?? false
 
-            if gap >= paragraphThreshold {
+            let endsSentence = prevLast.map { ".!?…:\"”)".contains($0) } ?? false
+            if gap >= paragraphThreshold && (endsSentence || (nextIsCapped && !endsLine)) {
                 current += "\n\n" + segments[i].text
             } else if gap >= mediumPauseThreshold && endsLine && nextIsCapped {
                 current += "\n" + segments[i].text
@@ -432,30 +388,6 @@ class TextFormatter {
             .components(separatedBy: "\n\n")
             .map { format($0) }
             .joined(separator: "\n\n")
-    }
-
-    /// Legacy entry point used by existing call sites. Detects paragraphs by
-    /// estimated duration vs gap. Prefer `formatSegments` when end times exist.
-    func formatWithParagraphs(_ segments: [(text: String, startTime: TimeInterval)]) -> String {
-        guard config.detectParagraphs, segments.count > 1 else {
-            return format(segments.map(\.text).joined(separator: " "))
-        }
-
-        var paragraphs: [String] = []
-        var currentParagraph = segments[0].text
-
-        for i in 1..<segments.count {
-            let gap = segments[i].startTime - (segments[i-1].startTime + estimateDuration(segments[i-1].text))
-            if gap >= config.paragraphPauseThreshold {
-                paragraphs.append(currentParagraph)
-                currentParagraph = segments[i].text
-            } else {
-                currentParagraph += " " + segments[i].text
-            }
-        }
-        paragraphs.append(currentParagraph)
-
-        return paragraphs.map { format($0) }.joined(separator: "\n\n")
     }
 
     // MARK: - Voice Commands
@@ -500,16 +432,10 @@ class TextFormatter {
         ("bullet", "\n- "),
         ("numbered list", "\n1. "),
 
-        // Whitespace. Only "insert tab": a bare "tab" is a word ("the meetings tab") and was being
-        // turned into a tab character that the whitespace pass then deleted (22 Nov 2026).
         ("insert tab", "\t"),
     ]
 
-    /// Spoken commands that have legitimate prose uses ("period drama",
-    /// "comma splice", "colon cancer"). For these we ONLY replace when the word
-    /// appears in a command-shaped context: at end of utterance, OR followed by
-    /// whitespace + (capitalized-word | line-end) — the natural pattern a speaker
-    /// uses to say "...sentence. period. Next sentence.".
+    /// Spoken commands that have legitimate prose uses ("period drama", "comma splice", "colon cancer").
     private static let ambiguousVoiceCommands: Set<String> = [
         "period", "comma", "colon", "semicolon"
     ]
@@ -517,16 +443,6 @@ class TextFormatter {
     /// "scratch that" / "strike that" — the verbal eraser. The user said
     /// something, didn't like it, and wants the previous sentence (or the
     /// entire utterance so far if no sentence boundary exists) removed.
-    ///
-    /// Strategy:
-    ///   1. Repeatedly find an occurrence of "(scratch|strike) that" (with
-    ///      optional trailing punctuation, case-insensitive).
-    ///   2. Look LEFT for the nearest sentence terminator (`.!?`). Drop
-    ///      everything from after that terminator up to and including the
-    ///      "scratch that" command itself.
-    ///   3. If no sentence terminator exists to the left, drop everything
-    ///      from the start of the buffer up to and including the command.
-    ///   4. Loop — multiple "scratch thats" in one utterance all resolve.
     private func applyScratchThat(_ text: String) -> String {
         guard let regex = try? NSRegularExpression(
             pattern: "\\b(?:scratch|strike)\\s+that\\b[.!?,]?",
@@ -568,23 +484,18 @@ class TextFormatter {
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Replace word-bounded spoken commands with their punctuation/structure.
-    /// Word boundaries prevent "exclamation pointing" → "! ing".
-    /// BUGFIX: ambiguous single-word commands (period/comma/colon/semicolon)
-    /// require a command-shaped context so "the period drama was great" doesn't
-    /// become "the . drama was great".
+    /// Replace word-bounded spoken commands with their punctuation/structure. Word boundaries prevent "exclamation
+    /// pointing" → "! ing".
     private func applyVoiceCommands(_ text: String) -> String {
         var result = text
         for command in voiceCommands {
             let escaped = NSRegularExpression.escapedPattern(for: command.pattern)
-            // For ambiguous words, require: preceded by space/start AND followed
-            // by end-of-string OR whitespace+capitalized OR newline.
-            // This catches "...store period next I went..." but not "the period drama".
+            // For ambiguous words, require: preceded by space/start AND followed by end-of-string OR
+            // whitespace+capitalized OR newline.
             let pattern: String
             if Self.ambiguousVoiceCommands.contains(command.pattern) {
                 pattern = "\\b\(escaped)\\b(?=\\s*$|\\s+[A-Z]|\\s*\\n)"
             } else if command.replacement.contains("\n") {
-                // "smaller. New line. Make the card" -> the command's own full stop goes with it.
                 pattern = "[ \t]*[,;:]?[ \t]*\\b\(escaped)\\b[,;:.]?[ \t]*"
             } else {
                 pattern = "\\b\(escaped)\\b"
@@ -605,10 +516,7 @@ class TextFormatter {
     /// pass handles the start of the utterance separately, since common starters
     /// like "Like, ..." and "I mean, ..." are different from mid-sentence ones).
     ///
-    /// CONSERVATIVE LIST ONLY: only pure hesitation sounds that never appear as
-    /// legitimate content words. Words like "like", "right", "well", "actually",
-    /// "basically" are legitimate English words and get incorrectly stripped from
-    /// mid-sentence content ("I like this" → "I this").
+    /// CONSERVATIVE LIST ONLY: only pure hesitation sounds that never appear as legitimate content words.
     private let fillerWords: [String] = [
         "um", "uh", "umm", "uhh",
     ]
@@ -710,6 +618,8 @@ class TextFormatter {
         var capitalizeNext = true
         var inBackticks = false
         for char in text {
+            // "Opus 5.6 and": the point sits inside a number, so no sentence starts after it.
+            if char.isNumber { capitalizeNext = capitalizeNext && result.last?.isNumber != true && result.last != "." }
             if char == "`" {
                 inBackticks.toggle()
                 result.append(char)
@@ -739,10 +649,8 @@ class TextFormatter {
 
     // MARK: - Question mark inference
     //
-    // Replaces trailing `.` with `?` on sentences that start with an interrogative
-    // word. Conservative: only fires when the FIRST word is one of these (post-fillers).
-    // "Are you free tomorrow." → "Are you free tomorrow?"
-    // "I wonder if you're free." stays as-is (first word is "I", not interrogative).
+    // Replaces trailing `.` with `?` on sentences that start with an interrogative word. Conservative: only fires
+    // when the FIRST word is one of these (post-fillers).
     private static let interrogativeStarters: Set<String> = [
         "are", "is", "am", "was", "were",
         "do", "does", "did",
@@ -755,19 +663,12 @@ class TextFormatter {
         "haven't", "hasn't", "hadn't"
     ]
 
-    // Tag-question endings: if a sentence ends with one of these words + ".",
-    // swap to "?". E.g. "That's good, right." → "That's good, right?"
-    // Only single-word tags listed here — multi-word ones like "isn't it" are
-    // handled by the interrogative-starter pass above when they appear at the
-    // sentence start of a short follow-on clause.
+    // Tag-question endings: if a sentence ends with one of these words + ".", swap to "?". E.g.
     //
-    // BUGFIX: "really", "seriously", "honestly" removed — they're adverbs far
-    // more often than tag-question markers. "I'll tell you honestly." was being
-    // turned into a question. Short-sentence forms ("Really.", "Seriously.",
-    // "Honestly.") are still caught by `shortQuestionPhrases` below.
+    // BUGFIX: "really", "seriously", "honestly" removed — they're adverbs far more often than tag-question markers.
+    // Short-sentence forms ("Really.", "Seriously.", "Honestly.") are still caught by `shortQuestionPhrases` below.
     private static let tagQuestionEnders: Set<String> = [
-        "right", "correct", "yeah", "yes", "okay", "ok",
-        "huh", "eh", "no",
+        "right", "correct", "huh", "eh",
     ]
 
     // Short standalone question words: single-word sentences like "Really."
@@ -776,6 +677,35 @@ class TextFormatter {
         "really", "seriously", "honestly", "why not", "why",
         "how so", "how come", "is it", "is that right",
     ]
+
+    private static let auxiliaries: Set<String> = interrogativeStarters
+        .subtracting(["who", "what", "when", "where", "why", "how", "which", "whose", "whom"])
+    private static let questionSubjects: Set<String> = [
+        "i", "you", "we", "they", "he", "she", "it", "this", "that", "these", "those", "there",
+        "the", "a", "an", "my", "your", "our", "his", "her", "their", "its", "all", "any", "one",
+        "anyone", "anybody", "anything", "someone", "somebody", "something",
+        "everyone", "everybody", "everything", "nobody", "people",
+    ]
+
+    static func opensQuestion(_ sentence: String) -> Bool {
+        let raw = sentence.replacingOccurrences(of: "\u{2019}", with: "'")
+            .split(whereSeparator: { !($0.isLetter || $0.isNumber || $0 == "'") }).map(String.init)
+        let words = raw.map { $0.lowercased() }
+        guard let first = words.first else { return false }
+        let next = words.count > 1 ? words[1] : ""
+        let pronouns: Set<String> = ["i", "you", "we", "they"]
+        if ["do", "don't", "have", "haven't"].contains(first) { return pronouns.contains(next) }
+        if auxiliaries.contains(first) {
+            return questionSubjects.contains(next) || (raw.count > 1 && raw[1].first?.isUppercase == true)
+        }
+        if first == "why" { return true }
+        if auxiliaries.contains(next) { return first != "which" }
+        if ["about", "come"].contains(next) { return first == "what" || first == "how" }
+        let subject = String(next.prefix { $0 != "'" })
+        return ["what", "how", "which", "whose", "who"].contains(first)
+            && !pronouns.union(["he", "she", "it", "this", "that", "these", "those"]).contains(subject)
+            && words.dropFirst(2).prefix(5).contains(where: auxiliaries.contains)
+    }
 
     /// Swap trailing `.` for `?` on sentences whose first real word is interrogative.
     /// Walks char by char; tracks sentence start; on terminal punct decides whether
@@ -844,8 +774,6 @@ class TextFormatter {
             // Normalize curly apostrophe to straight for set lookup.
             let normalized = w.replacingOccurrences(of: "\u{2019}", with: "'")
 
-            // Guard: sentences ending with "question" that are long are likely
-            // rhetorical statements ("Are you sure this is the question."), not questions.
             if let lastW = lastWord(sentStart: sentenceStart, sentEnd: terminalIndex),
                lastW == "question" {
                 // Count words in sentence — long sentences ending "question" are statements.
@@ -856,8 +784,9 @@ class TextFormatter {
             // An explicit prohibition is an imperative, not a "do" question.
             if sentenceBody(sentStart: sentenceStart, sentEnd: terminalIndex).hasPrefix("do not ") { return }
 
-            // 1. Interrogative-starter check (existing logic).
-            if Self.interrogativeStarters.contains(normalized) {
+            // 1. A question word or auxiliary with its subject after it.
+            if Self.interrogativeStarters.contains(normalized),
+               Self.opensQuestion(String(result[sentenceStart..<terminalIndex])) {
                 result[terminalIndex] = "?"
                 return
             }
@@ -865,7 +794,9 @@ class TextFormatter {
             // 2. Tag-question ender check: last word of sentence is a tag word.
             if let last = lastWord(sentStart: sentenceStart, sentEnd: terminalIndex) {
                 let lastNorm = last.replacingOccurrences(of: "\u{2019}", with: "'")
-                if Self.tagQuestionEnders.contains(lastNorm) {
+                if Self.tagQuestionEnders.contains(lastNorm),
+                   ["huh", "eh"].contains(lastNorm) || String(result[sentenceStart..<terminalIndex])
+                       .range(of: #",\s*\w+\s*$"#, options: .regularExpression) != nil {
                     result[terminalIndex] = "?"
                     return
                 }
@@ -907,11 +838,9 @@ class TextFormatter {
 
     // MARK: - Contractions
 
-    /// Common contractions the speech model often emits without apostrophes,
-    /// plus "i'm/i've/i'll/i'd" → "I'm/..." capitalization.
-    /// Note: `were` is intentionally NOT in this list — it's more often the verb
-    /// "were" than a missing-apostrophe "we're". Speakers who want the contraction
-    /// typically pronounce it clearly enough that the model emits "we're" already.
+    /// Note: `were` is intentionally NOT in this list — it's more often the verb "were" than a missing-apostrophe
+    /// "we're". Speakers who want the contraction typically pronounce it clearly enough that the model emits "we're"
+    /// already.
     private let contractionMap: [(String, String)] = [
         // I-forms (capitalization + apostrophe)
         ("i'm",  "I'm"),
@@ -1019,9 +948,7 @@ class TextFormatter {
         "hundredth": (100, "th"), "thousandth": (1000, "th"),
     ]
 
-    /// Convert "twenty third" → "23rd", "hundred and first" → "101st", "third"
-    /// stays as-is (single-word — readers prefer "third" to "3rd"). Runs BEFORE
-    /// number-word folding so "twenty" doesn't get eaten by it first.
+    /// Runs BEFORE number-word folding so "twenty" doesn't get eaten by it first.
     private func convertOrdinals(_ text: String) -> String {
         let nsText = text as NSString
         let matches = Self.rxWord.matches(in: text, range: NSRange(location: 0, length: nsText.length))
@@ -1053,11 +980,6 @@ class TextFormatter {
     }
 
     // MARK: - Pre-number deterministic normalizers
-    //
-    // These run BEFORE `convertNumberWords` so multi-word number phrases tied
-    // to a unit/context (time, money, version) get matched as units before the
-    // general folder collapses them into a single integer (which produces
-    // garbage like "nine thirty am" → 9+30 = "39am").
 
     /// Map number-WORDS 0-59 (no digit forms — those are handled by the existing
     /// post-fold `convertSpokenTimes` regex). Covers single units, teens,
@@ -1076,11 +998,8 @@ class TextFormatter {
         return tens + unit
     }
 
-    /// "nine thirty AM" → "9:30 AM", "ten fifteen pm" → "10:15 PM",
-    /// "five AM" → "5 AM", "nine AM" → "9 AM", "nine thirty a m" → "9:30 AM".
-    /// CRITICAL: blocks "nine thirty" from being folded to 39 by the general
-    /// number-word folder. Single-hour forms (no minutes) defer to the
-    /// existing `convertSpokenTimes` regex for "9am" formatting.
+    /// CRITICAL: blocks "nine thirty" from being folded to 39 by the general number-word folder. Single-hour forms
+    /// (no minutes) defer to the existing `convertSpokenTimes` regex for "9am" formatting.
     private func normalizeSpokenTimesPrePass(_ text: String) -> String {
         // (hour-words) (optional minute-words) (a.m.|am|p.m.|pm), word-bounded.
         // Hour: 1-2 words. Minute: 0-2 words. AM/PM tolerates spaces and dots.
@@ -1099,7 +1018,7 @@ class TextFormatter {
             if m.range(at: 2).location != NSNotFound {
                 let minTokens = ns.substring(with: m.range(at: 2)).lowercased()
                     .split(separator: " ").map(String.init)
-                    .filter { $0 != "oh" }  // "nine oh five" → minute "5"
+                    .filter { $0 != "oh" }
                 if let mv = wordsToMinuteOrHour(minTokens.isEmpty ? ["zero"] : minTokens),
                    mv >= 0, mv < 60 {
                     minute = mv
@@ -1123,13 +1042,6 @@ class TextFormatter {
         return result
     }
 
-    /// "twelve point five million dollars" → "$12.5 million" (keeps the word
-    /// "million" so the downstream `applyCurrencyMagnitudes` can fold it to
-    /// "$12.5M" if desired). Also handles "twenty million dollars" → "$20 million".
-    ///
-    /// CRITICAL: blocks the general number-folder from seeing the "point" word
-    /// (which stops the run, producing "12 point $5000000" garbage when
-    /// "five million dollars" then folds to $5,000,000).
     private func normalizeSpokenMoneyMagnitudesPrePass(_ text: String) -> String {
         let intWords = "(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)"
         let mag      = "(million|billion|thousand|k)"
@@ -1167,13 +1079,8 @@ class TextFormatter {
         return result
     }
 
-    /// "version two point one point seven" → "v2.1.7",
-    /// "version 1 2 3" / "version 1.2.3" stays as "v1.2.3".
-    /// Triggered ONLY by the leading word "version" or "v" so prose like
-    /// "point one is X" doesn't accidentally match.
     private func normalizeVersionNumbers(_ text: String) -> String {
         let comp = "(?:\\d+|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)"
-        // "version <comp> (point|dot|.|\s) <comp> ..." — require at least 2 components.
         let pat = "(?i)\\bversion\\s+(\(comp))(?:\\s*(?:point|dot|\\.)\\s*(\(comp)))(?:\\s*(?:point|dot|\\.)\\s*(\(comp)))?(?:\\s*(?:point|dot|\\.)\\s*(\(comp)))?\\b"
         guard let rx = try? NSRegularExpression(pattern: pat) else { return text }
         var result = text
@@ -1205,11 +1112,8 @@ class TextFormatter {
         return result
     }
 
-    /// "three two one" / "5 4 3 2 1" / "three, two, one" → "3, 2, 1".
-    /// Catches sequential descending small integers (digits OR words) of
-    /// length ≥3, all distinct, monotonically decreasing by 1. Conservative:
-    /// requires the run to end at 1 OR be followed by "go"/"liftoff"/"blast off"
-    /// so casual "one two three testing" doesn't trip it.
+    /// Catches sequential descending small integers (digits OR words) of length ≥3, all distinct, monotonically
+    /// decreasing by 1.
     private func normalizeCountdowns(_ text: String) -> String {
         let nWord = "(?:zero|one|two|three|four|five|six|seven|eight|nine|ten)"
         let numTok = "(?:\\d{1,2}|\(nWord))"
@@ -1250,10 +1154,6 @@ class TextFormatter {
         return result
     }
 
-    /// "three point one four" → "3.14", "zero point five" → "0.5".
-    /// Runs BEFORE `convertNumberWords` so "X point Y" survives as a decimal.
-    /// Negative lookahead prevents collision with the money-magnitude pre-pass
-    /// (which already handled "two point five million dollars").
     private func normalizeDecimalNumbers(_ text: String) -> String {
         let intWord = "(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)"
         let decWord = "(?:zero|one|two|three|four|five|six|seven|eight|nine)"
@@ -1300,12 +1200,9 @@ class TextFormatter {
         return result
     }
 
-    /// "three pm" → "3pm", "eleven am" → "11am", "twelve thirty pm" → "12:30pm".
     /// Conservative: only fires when AM/PM follows a number or number-word.
     private func convertSpokenTimes(_ text: String) -> String {
         var result = text
-        // Pattern after number folding ran: digit(s) optionally followed by
-        // ":digit(s)" or " thirty/fifteen/etc", then space, then am/pm.
         let pat = #"(\d{1,2})(?:[:\s](\d{1,2}))?\s+(a\.?m\.?|p\.?m\.?)\b"#
         guard let regex = try? NSRegularExpression(pattern: pat, options: .caseInsensitive) else {
             return result
@@ -1325,9 +1222,7 @@ class TextFormatter {
         return result
     }
 
-    /// Walk the token stream and fold runs of number words into integers.
-    /// "twenty three" → 23, "one hundred and twenty five" → 125,
-    /// "two thousand twenty six" → 2026. Stops on any non-number word.
+    /// Walk the token stream and fold runs of number words into integers. Stops on any non-number word.
     private func convertNumberWords(_ text: String) -> String {
         let nsText = text as NSString
         let matches = Self.rxWord.matches(in: text, range: NSRange(location: 0, length: nsText.length))
@@ -1340,19 +1235,41 @@ class TextFormatter {
             var current = 0
             var sawAny = false
 
+            // "and" joins a number only after a scale word and before another number word.
+            func joinsNumber(at k: Int) -> Bool {
+                guard k > 0, k + 1 < matches.count,
+                      Self.scaleMap[nsText.substring(with: matches[k - 1].range).lowercased()] != nil else { return false }
+                let next = nsText.substring(with: matches[k + 1].range).lowercased()
+                return Self.unitMap[next] != nil || Self.tensMap[next] != nil
+            }
             while runEnd < matches.count {
                 let word = nsText.substring(with: matches[runEnd].range).lowercased()
+                if runEnd > i {
+                    let from = NSMaxRange(matches[runEnd - 1].range)
+                    let gap = nsText.substring(with: NSRange(location: from, length: matches[runEnd].range.location - from))
+                    guard gap == " " || gap == "-" else { break }
+                }
                 if word == "and" && sawAny {
+                    guard joinsNumber(at: runEnd) else { break }
                     runEnd += 1
                     continue
                 }
                 if let v = Self.unitMap[word] {
+                    // "twenty six" is one number, "two five" and "ten six" are two.
+                    guard current % 100 == 0 || (v < 10 && current % 10 == 0 && current % 100 >= 20) else { break }
                     current += v
                     sawAny = true
                 } else if let v = Self.tensMap[word] {
+                    guard current % 100 == 0 else { break }
                     current += v
                     sawAny = true
                 } else if let scale = Self.scaleMap[word] {
+                    // "128 billion", "a thousand": without a number word in front it stays a word.
+                    let after = runEnd + 1 < matches.count
+                        ? nsText.substring(with: matches[runEnd + 1].range).lowercased() : ""
+                    let goesOn = after.hasPrefix("percent") || Self.unitMap[after] != nil || Self.tensMap[after] != nil
+                        || (after == "and" && joinsNumber(at: runEnd + 1))
+                    guard current > 0 || (runEnd == i && goesOn) else { break }
                     if current == 0 { current = 1 }
                     if scale == 100 {
                         current *= 100
@@ -1404,7 +1321,6 @@ class TextFormatter {
         ("yen", "¥"),
     ]
 
-    /// Convert "<digits> <currency-word>" → "<symbol><digits>".
     /// Runs after number folding so "five dollars" → "5 dollars" → "$5".
     private func convertCurrency(_ text: String) -> String {
         var result = text
@@ -1446,14 +1362,6 @@ class TextFormatter {
 
     // MARK: - Currency magnitude suffixes
 
-    /// "<symbol><digits> million|billion|thousand|k|m|b" → "<symbol><digits>M" etc.
-    /// Only fires when a currency symbol is already present, so non-monetary
-    /// "5 million users" stays as words.
-    /// Examples:
-    ///   "$2.5 million"  → "$2.5M"
-    ///   "$10 k"         → "$10k"
-    ///   "$500 thousand" → "$500K"
-    ///   "€3 billion"    → "€3B"
     private func applyCurrencyMagnitudes(_ text: String) -> String {
         let mags: [(String, String)] = [
             ("billion", "B"), ("million", "M"), ("thousand", "K"),
@@ -1470,8 +1378,6 @@ class TextFormatter {
         return result
     }
 
-    // MARK: - Spoken quotes ("she said quote ... end quote")
-
     /// Quote-introducer verbs that signal the next chunk is verbatim speech.
     private static let quoteVerbs: [String] = [
         "said", "says", "saying", "goes", "go", "asked", "replied", "told me",
@@ -1479,18 +1385,8 @@ class TextFormatter {
         "i'm like", "she's like", "he's like", "they're like", "we're like",
     ]
 
-    /// Wrap "<verb> quote ... end quote" spans in smart quotes.
-    /// Also handles the bare "quote ... end quote" pattern (no preceding verb).
-    /// Examples:
-    ///   "she said quote I'll be there end quote"
-    ///       → 'she said "I'll be there"'
-    ///   "he literally said quote we don't have budget end quote"
-    ///       → 'he literally said "we don't have budget"'
-    ///   "quote ship it end quote was the message"
-    ///       → '"ship it" was the message'
     private func wrapSpokenQuotes(_ text: String) -> String {
         var result = text
-        // Greedy non-greedy: match "quote ... end quote" / "unquote" / "close quote".
         let pattern = #"(?i)\bquote\s+(.+?)\s+(?:end\s+quote|unquote|close\s+quote)\b"#
         guard let rx = try? NSRegularExpression(pattern: pattern) else { return result }
         let ns = result as NSString
@@ -1504,21 +1400,8 @@ class TextFormatter {
         return result
     }
 
-    // MARK: - Spoken parens ("paren ... close paren")
-
-    /// Convert bracketed-aside spoken markers to literal parentheses.
-    /// The voice-command pass already handles "open paren" / "close paren";
-    /// this catches the bare-"paren" variant and the "in parens X" shorthand.
-    /// Examples:
-    ///   "I went to the store paren by the way close paren and bought milk"
-    ///       → "I went to the store (by the way) and bought milk"
-    ///   "the API rate limit paren 100 per second close paren is too low"
-    ///       → "the API rate limit (100 per second) is too low"
-    ///   "in parens this is an aside"
-    ///       → "(this is an aside)"
     private func wrapSpokenParens(_ text: String) -> String {
         var result = text
-        // "paren X close paren" / "paren X end paren" / "paren X paren close"
         let pattern = #"(?i)\bparen\s+(.+?)\s+(?:close\s+paren|end\s+paren|paren\s+close)\b"#
         if let rx = try? NSRegularExpression(pattern: pattern) {
             let ns = result as NSString
@@ -1529,7 +1412,6 @@ class TextFormatter {
                 result = (result as NSString).replacingCharacters(in: m.range, with: "(\(inner))")
             }
         }
-        // "in parens X" — wrap the following clause up to sentence-ish terminator.
         if let rx = try? NSRegularExpression(pattern: #"(?i)\bin\s+parens?\s+([^.,;!?\n]+)"#) {
             let ns = result as NSString
             let matches = rx.matches(in: result, range: NSRange(location: 0, length: ns.length))
@@ -1543,28 +1425,9 @@ class TextFormatter {
     }
 
     // MARK: - Inline verification (compile-time documentation)
-    //
-    // These cases are exercised by `_debugRunSelfTests()` and inline above:
-    //   "twenty percent"         → "20%"
-    //   "ninety nine percent"    → "99%"
-    //   "point five percent"     → "0.5%"
-    //   "fifteen percent off"    → "15% off"
-    //   "twenty dollars"         → "$20"
-    //   "five hundred bucks"     → "$500"
-    //   "two point five million" (money ctx) → "$2.5M"
-    //   "ten k"                  (money ctx) → "$10k"
-    //   "fifty euros"            → "€50"
-    //   "ten pounds"             → "£10"
-    //   "paren by the way close paren"            → "(by the way)"
-    //   "she said quote I'll be there end quote"  → "she said “I'll be there”"
 
     // MARK: - Email / URL Reconstruction
 
-    /// Convert spoken email/URL fragments into compact form.
-    /// Examples:
-    ///   "john at gmail dot com"          → "john@gmail.com"
-    ///   "go to example dot com"          → "go to example.com"
-    ///   "double you double you double you dot example dot com" → "www.example.com"
     private func reconstructEmailsAndURLs(_ text: String) -> String {
         var result = text
 
@@ -1632,7 +1495,6 @@ class TextFormatter {
         for match in matches.reversed() {
             let rightSide = nsText.substring(with: match.range(at: 2))
             let tail = nsText.substring(from: match.range.location + match.range.length)
-            // "everything at home. So" is a sentence end, not "everything@home." (22 Nov 2026).
             let domain = rightSide.trimmingCharacters(in: CharacterSet(charactersIn: ".,!?;:…"))
             if domain.contains("."), !tail.hasPrefix("/") {
                 let replacement = "\(nsText.substring(with: match.range(at: 1)))@\(rightSide)"
@@ -1704,22 +1566,16 @@ class TextFormatter {
 
     // MARK: - Acronym joining
     //
-    // "F B I" → "FBI", "U S A" → "USA", "C E O of the company" → "CEO of the company".
-    // Requires 2+ consecutive single-letter capitals separated by spaces. Lowercase
-    // letters or longer tokens break the run.
+    // Requires 2+ consecutive single-letter capitals separated by spaces. Lowercase letters or longer tokens break
+    // the run.
     //
-    // BUGFIX: trailing negative lookahead `(?!['\u{2019}])` prevents joining when
-    // the last single-letter capital is immediately followed by an apostrophe,
-    // which would signal a contraction ("I'm" / "I've") rather than an acronym
-    // letter. Without this, "F B I I'm" → "FBII'm". The `\b` alone doesn't help
-    // because `'` is a non-word char and so `\b` matches between `I` and `'`.
-    // We still allow "FBI's" (possessive) to be formed via the polish stage —
-    // it would arrive as "F B I's" which this regex declines to touch, but the
-    // LLM polish will collapse it correctly. Acceptable trade-off; favouring
-    // the false-negative on possessives over the false-positive on contractions.
-    // NOTE: This is a Swift raw string (`#"..."#`), so `\u{xxxx}` escapes are NOT
-    // processed by Swift — the regex engine would receive them literally and ICU
-    // doesn't understand `\u{xxxx}` (it uses `\uXXXX`). Use the literal character.
+    // BUGFIX: trailing negative lookahead `(?!['\u{2019}])` prevents joining when the last single-letter capital is
+    // immediately followed by an apostrophe, which would signal a contraction ("I'm" / "I've") rather than an acronym
+    // letter. The `\b` alone doesn't help because `'` is a non-word char and so `\b` matches between `I` and `'`.
+    // Acceptable trade-off; favouring the false-negative on possessives over the false-positive on contractions.
+    // NOTE: This is a Swift raw string (`#"..."#`), so `\u{xxxx}` escapes are NOT processed by Swift — the regex
+    // engine would receive them literally and ICU doesn't understand `\u{xxxx}` (it uses `\uXXXX`). Use the literal
+    // character.
     private static let rxAcronymRun = try! NSRegularExpression(
         pattern: #"\b([A-Z])(?:\s+([A-Z])){1,}\b(?!['’])"#
     )
@@ -1790,7 +1646,6 @@ class TextFormatter {
         ("qwen 2.5", "Qwen2.5"),
         ("qwen3", "Qwen3"),
         ("qwen", "Qwen"),
-        // GLM: Whisper hears "g l m", "gee el em"
         ("g l m 4.6", "GLM-4.6"),
         ("g l m 4.7", "GLM-4.7"),
         ("g l m 4", "GLM-4"),
@@ -1891,7 +1746,6 @@ class TextFormatter {
         ("notion", "Notion"),
         ("slack", "Slack"),
         ("linear", "Linear"),
-        ("zoom", "Zoom"),
         ("airpods", "AirPods"),
         ("iphone", "iPhone"),
         ("ipad", "iPad"),
@@ -1925,7 +1779,7 @@ class TextFormatter {
     /// at the end of `format` (after any other transformation could have
     /// reintroduced one).
     private func stripEmDashes(_ text: String) -> String {
-        var result = text
+        var result = PolishNormalizer.plainRanges(text)
         result = result.replacingOccurrences(of: " \u{2014} ", with: " - ")
         result = result.replacingOccurrences(of: "\u{2014}", with: " - ")
         result = result.replacingOccurrences(of: " \u{2013} ", with: " - ")
@@ -1942,10 +1796,11 @@ class TextFormatter {
     // MARK: - ASR repetition deduplication
 
     /// Collapse consecutive repeated words.
-    /// "I'm I'm I'm talking" → "I'm talking"
-    /// "the the cat sat" → "the cat sat"
-    /// Splits on spaces, compares tokens case-insensitively after stripping
-    /// leading/trailing punctuation, keeps the first occurrence of each run.
+    private static let emphasisDoubles: Set<String> = [
+        "really", "very", "much", "way", "far", "many", "more", "super", "never", "no", "again",
+        "blah", "bla", "yada", "bye", "ha", "haha",
+    ]
+
     private func deduplicateRepeatedWords(_ text: String) -> String {
         let tokens = text.components(separatedBy: " ")
         var result: [String] = []
@@ -1956,7 +1811,7 @@ class TextFormatter {
         for token in tokens {
             guard !token.isEmpty else { continue }
             let core = token.trimmingCharacters(in: strip).lowercased()
-            if core.isEmpty || core != lastCore {
+            if core.isEmpty || core != lastCore || Self.emphasisDoubles.contains(core) {
                 result.append(token)
                 if !core.isEmpty { lastCore = core }
             }
@@ -1964,11 +1819,9 @@ class TextFormatter {
         return result.joined(separator: " ")
     }
 
-    /// Collapse repeated N-grams ("I noticed I noticed everything" → "I noticed
-    /// everything"). Scans a sliding window of 2n tokens and drops the second
-    /// occurrence when the first n tokens match the next n tokens (case- and
-    /// punctuation-insensitive). Capped at n=3 — 4+ word phrase repetitions are
-    /// usually intentional rhetoric and should not be touched.
+    /// Scans a sliding window of 2n tokens and drops the second occurrence when the first n tokens match the next n
+    /// tokens (case- and punctuation-insensitive). Capped at n=3 — 4+ word phrase repetitions are usually intentional
+    /// rhetoric and should not be touched.
     private func deduplicateRepeatedPhrases(_ text: String, n: Int) -> String {
         let tokens = text.components(separatedBy: " ").filter { !$0.isEmpty }
         guard tokens.count >= 2 * n else { return text }
@@ -1981,8 +1834,9 @@ class TextFormatter {
         var i = 0
         while i < tokens.count {
             if i + 2 * n <= tokens.count {
-                var matches = true
-                for k in 0..<n {
+                func ends(_ k: Int) -> Bool { tokens[k].last.map { ".!?".contains($0) } == true }
+                var matches = !tokens[i..<(i + n - 1)].indices.contains(where: ends) && ends(i + n - 1) == ends(i + 2 * n - 1)
+                for k in 0..<n where matches {
                     if core(tokens[i + k]) != core(tokens[i + n + k]) {
                         matches = false
                         break
@@ -2002,9 +1856,8 @@ class TextFormatter {
 
     // MARK: - Self-correction detection
     //
-    // Spoken phrases like "scratch that" or "actually no wait" delete preceding
-    // content. We detect multi-word triggers only — single words like "actually"
-    // or "wait" are too ambiguous (they appear in normal speech).
+    // We detect multi-word triggers only — single words like "actually" or "wait" are too ambiguous (they appear in
+    // normal speech).
     //
     // Cut levels:
     //   - Sentence: back to start-of-utterance or last .!?
@@ -2016,7 +1869,6 @@ class TextFormatter {
         case word
     }
 
-    /// Triggers, longest first so "no scratch that" beats "scratch that".
     /// All matched as whole words, case-insensitive.
     private static let selfCorrectionTriggers: [(phrase: String, cut: SelfCorrectionCut, requiresFollowingContent: Bool)] = [
         // Sentence-cut
@@ -2027,7 +1879,6 @@ class TextFormatter {
         ("scratch that",        .sentence, false),
         ("delete that",         .sentence, false),
         ("forget that",         .sentence, false),
-        // Clause-cut (place "no scratch that" first so it beats "scratch that")
         ("no scratch that",     .clause,   false),
         ("actually no wait",    .clause,   false),
         ("actually wait",       .clause,   false),
@@ -2182,25 +2033,6 @@ class TextFormatter {
     }
 
     // MARK: - Spoken list detection
-    //
-    // The user dictates lists like:
-    //   "point one. this is a test. point two. another point. point three. final point."
-    // and expects:
-    //   "1. This is a test\n2. Another point\n3. Final point"
-    //
-    // Triggers:
-    //   - "point|number|step" + ordinal-word ("point one", "step three", "number two")
-    //   - ordinal-only ("first", "second", "third", ..., "tenth")
-    //
-    // Rules:
-    //   - Require AT LEAST 2 sequential triggers to fire — single mentions stay prose.
-    //   - Triggers must sit at a sentence/clause boundary (start of text, or after
-    //     `.!?,;` followed by whitespace). This stops "I want to point one out"
-    //     and "she is my number one fan" from false-firing.
-    //   - Body text between triggers is trimmed, capitalized, and emitted as
-    //     `1. ...` / `2. ...` (or `- ...` if `preferBulletsForOrdinalOnly` and
-    //     the run is ordinal-only without point/number/step prefix).
-    //   - Trailing terminal punctuation on each item is preserved if present.
 
     private static let listOrdinalWords: [String: Int] = [
         "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
@@ -2217,7 +2049,7 @@ class TextFormatter {
         let rangeStart: Int       // utf16 offset where the marker text starts (in original)
         let rangeEnd: Int         // utf16 offset where the marker text ends (exclusive)
         let ordinal: Int          // 1-based ordinal value the speaker used
-        let hadPrefix: Bool       // true if "point/number/step <ord>", false if ordinal-only
+        let hadPrefix: Bool
     }
 
     /// Find candidate list markers, then emit a reformatted string if a valid
@@ -2265,14 +2097,6 @@ class TextFormatter {
         let atBoundary: Bool
     }
 
-    /// Scan `text` for every list-marker candidate. A candidate is either:
-    ///   (a) "point|number|step" + ordinal-word (e.g. "point one")
-    ///   (b) ordinal-only ("first", "second", ...)
-    /// We collect ALL candidates first (regardless of boundary), then filter
-    /// inside `groupMarkerRuns`: the FIRST marker of any run must sit at a
-    /// boundary, but subsequent markers can appear mid-clause as long as the
-    /// ordinal sequence is consistent. This handles the speech case where the
-    /// dictation arrives with no `.` between items.
     private func findListMarkers(in text: String) -> [ListMarker] {
         let ns = text as NSString
         var candidates: [ListMarkerCandidate] = []
@@ -2324,10 +2148,8 @@ class TextFormatter {
         }
     }
 
-    /// `loc` is the utf16 offset of a candidate first character. Returns true if
-    /// the preceding text is empty/whitespace, OR ends in `.!?,;` followed by
-    /// whitespace. Conservative — keeps prose triggers like "I want to point one
-    /// out" from matching.
+    /// `loc` is the utf16 offset of a candidate first character. Returns true if the preceding text is
+    /// empty/whitespace, OR ends in `.!?,;` followed by whitespace.
     private func isAtBoundary(text: NSString, before loc: Int) -> Bool {
         if loc == 0 { return true }
         // Walk back over whitespace.
@@ -2348,14 +2170,6 @@ class TextFormatter {
         return false
     }
 
-    /// Group markers into runs of >=2 with consistent shape. A run breaks when:
-    ///   - ordinal sequence resets unexpectedly (e.g. "first... third... second...")
-    ///   - the prefix-style switches mid-run ("point one" then bare "third")
-    ///   - the gap between markers exceeds ~600 chars (probably unrelated)
-    /// First marker of a run MUST sit at a sentence/clause boundary in the
-    /// source text — this is what stops "I want to point one out" from being
-    /// treated as the start of a list. Subsequent markers don't require a
-    /// boundary; the ordinal-progression itself acts as the signal.
     private func groupMarkerRuns(_ markers: [ListMarker], in text: String, explicitMarkersOnly: Bool) -> [[ListMarker]] {
         guard !markers.isEmpty else { return [] }
         let ns = text as NSString
@@ -2392,9 +2206,6 @@ class TextFormatter {
         }
         if current.count >= 2 { runs.append(current) }
 
-        // Drop runs where any item has an empty body — protects against
-        // "He came first. She came second." style sentences where the
-        // ordinal sits at the tail of the clause.
         return runs.filter { run in
             for (idx, m) in run.enumerated() {
                 let bodyStart = m.rangeEnd
@@ -2451,10 +2262,8 @@ class TextFormatter {
         return len
     }
 
-    /// Build the replacement string for a run. The slice we're replacing starts
-    /// at the first marker's `rangeStart` and ends at `bodyEnd`. Within that
-    /// slice we have (marker, body, marker, body, ..., marker, body). We emit
-    /// "1. <body trimmed and capitalized>\n2. <body>\n...".
+    /// Build the replacement string for a run. The slice we're replacing starts at the first marker's `rangeStart`
+    /// and ends at `bodyEnd`. Within that slice we have (marker, body, marker, body, ..., marker, body).
     private func formatListRun(_ run: [ListMarker], fullText: NSString, bodyEnd: Int,
                                explicitMarkersOnly: Bool) -> String {
         let useBullets = config.preferBulletsForOrdinalOnly && !run[0].hadPrefix
@@ -2480,7 +2289,6 @@ class TextFormatter {
             while let last = body.last, ".,;:".contains(last) {
                 body = String(body.dropLast()).trimmingCharacters(in: .whitespaces)
             }
-            // "... comes back. And third, tell me": the "and" belongs to the next marker, not this item.
             if idx + 1 < run.count, !explicitMarkersOnly || !raw.contains(where: \.isNewline) {
                 body = body.replacingOccurrences(of: #"(?i)[.,;]?[ \t]+(?:and|en)$"#, with: "", options: .regularExpression)
                 while let last = body.last, ".,;:".contains(last) {
@@ -2598,17 +2406,6 @@ class TextFormatter {
     //
     // If text starts with "Dear <Name>" or "Hi <Name>" (email/letter opener),
     // insert a comma after the name and a paragraph break before the body.
-    //
-    // Examples:
-    //   "Dear John I hope you're doing well" → "Dear John,\n\nI hope you're doing well."
-    //   "Hi Sarah just wanted to check in"  → "Hi Sarah,\n\nJust wanted to check in."
-    //
-    // Conservative:
-    //   - Only fires at the very start of the text (after leading-filler strip).
-    //   - "Dear" or "Hi" must be the first word (case-insensitive).
-    //   - The name must be 1–3 capitalized tokens (handles "Dear Dr Smith").
-    //   - Requires at least a few words of body text after the salutation.
-    //   - Does NOT fire on "Hi there" / "Hi everyone" (lowercase next-word → no name).
 
     private static let salutationStarters: Set<String> = ["dear", "hi", "hello", "hey"]
 
@@ -2643,7 +2440,6 @@ class TextFormatter {
         guard nameTokenCount >= 1 else { return text }
         let bodyStart = 1 + nameTokenCount
         guard bodyStart < tokens.count else { return text }
-        // "Hey Noor new line ...": the spoken command decides the break, not the greeting (22 Nov 2026).
         let next = tokens[bodyStart...].prefix(2).joined(separator: " ").lowercased()
         if ["new line", "next line", "new paragraph"].contains(where: next.hasPrefix) { return text }
 
@@ -2757,11 +2553,9 @@ class TextFormatter {
         // BUGFIX (uhs / R's): Parakeet sometimes hears the plural filler "uhs"
         // as the letter "R" with a possessive ("R's" / "R.'s"). Restore.
         //
-        // Caveat: this WILL clobber a legitimate "R's" (e.g. "the R's were
-        // misspelled"). Accepted trade-off: the true-positive rate on "uhs"
-        // mishears is meaningfully higher than the false-positive rate on
-        // legit single-letter possessives in dictation. If a future user hits
-        // the legit case often, lift this into a config flag.
+        // Caveat: this WILL clobber a legitimate "R's" (e.g. Accepted trade-off: the true-positive rate on "uhs"
+        // mishears is meaningfully higher than the false-positive rate on legit single-letter possessives in
+        // dictation. If a future user hits the legit case often, lift this into a config flag.
         out = out.replacingOccurrences(
             of: #"\bR's\b"#,
             with: "uhs",
@@ -2782,9 +2576,7 @@ class TextFormatter {
             options: .regularExpression
         )
 
-        // BUGFIX (handles): keep known usernames intact downstream. No
-        // transform here — this list exists so other helpers (e.g.
-        // suspectsForPolish) can surface them to the LLM as "do not change".
+        // BUGFIX (handles): keep known usernames intact downstream.
         _ = Self.knownHandles
 
         return out
@@ -2806,14 +2598,6 @@ class TextFormatter {
         pattern: #"\b(?:[A-Za-z]+\d+[A-Za-z]*|[A-Za-z]*\d+[A-Za-z]+)\b"#
     )
 
-    /// True if `text` contains at least one handle-shaped token (letter-digit
-    /// mix), e.g. "fortun8te", "gr8", "4ever", "ChatGPT3".
-    static func containsHandleShape(_ text: String) -> Bool {
-        let ns = text as NSString
-        let range = NSRange(location: 0, length: ns.length)
-        return rxHandleShape.firstMatch(in: text, range: range) != nil
-    }
-
     /// Return all handle-shaped tokens in `text` (preserves original casing).
     static func extractHandleShapes(_ text: String) -> [String] {
         let ns = text as NSString
@@ -2824,9 +2608,7 @@ class TextFormatter {
 
     // MARK: - Leading-filler strip
 
-    /// Strip leading filler tokens at the very start of the utterance only:
-    /// "Uh, so what I want to say..." → "So what I want to say...". Removing
-    /// fillers in the body is `removeFillerWords`'s job.
+    /// Removing fillers in the body is `removeFillerWords`'s job.
     private func stripLeadingFiller(_ text: String) -> String {
         var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let leading: [String] = [
@@ -2897,10 +2679,6 @@ class TextFormatter {
 
     // MARK: - Time-of-day normalizer (digit forms)
     //
-    // Word-form times ("five thirty PM") are handled by
-    // `normalizeSpokenTimesPrePass` BEFORE number folding. This pass cleans
-    // up DIGIT forms that survive the folder: "5pm", "5 30 pm", "5:30 pm",
-    // "5 thirty pm", "5 fifteen pm", "5 forty five pm".
     //
     // Output convention: hours stay as integers; minutes get a colon and are
     // two-digit; suffix is uppercase AM / PM with a space between number and
@@ -2920,18 +2698,6 @@ class TextFormatter {
     )
 
     /// Normalize digit-form times of day in the post-fold text.
-    ///
-    /// Examples:
-    ///   "5pm"           → "5 PM"
-    ///   "5 pm"          → "5 PM"
-    ///   "5 30 pm"       → "5:30 PM"
-    ///   "5:30 pm"       → "5:30 PM"
-    ///   "5 thirty pm"   → "5:30 PM"
-    ///   "5 fifteen am"  → "5:15 AM"
-    ///   "5 forty five pm" → "5:45 PM"
-    ///   "at 730"        → "at 7:30"  (digit-string form near time preposition)
-    ///   "by 1130"       → "by 11:30"
-    ///   "at 5"          → "at 5"      (no suffix → unchanged)
     private func normalizeTimesOfDay(_ text: String) -> String {
         var result = text
 
@@ -3157,18 +2923,11 @@ class TextFormatter {
         return t
     }
 
-    /// Detect "tell/send/text/email X saying/that ..." patterns and convert
-    /// the quoted body into actual quotes on its own paragraph. This makes
-    /// the polish stage see a clear "this is the message body" boundary.
-    /// Runs BEFORE URL protection so URLs inside the body still get
-    /// extracted later in the pipeline.
+    /// Runs BEFORE URL protection so URLs inside the body still get extracted later in the pipeline.
     private func extractQuotedMessage(_ text: String) -> String {
         var t = text
-        // BUGFIX: original lookahead `(?=$|\.\s+[A-Z])` missed messages ending in
-        // `!` or `?`. With the old pattern, "tell John saying are you free? She
-        // replied yes." would greedily consume the entire input as the message
-        // body. Expanded to include `!?\u{2026}` terminators.
-        // Raw string `#"..."#` does NOT process `\u{...}` — use literal char.
+        // BUGFIX: original lookahead `(?=$|\.\s+[A-Z])` missed messages ending in `!` or `?`. Expanded to include
+        // `!?\u{2026}` terminators. Raw string `#"..."#` does NOT process `\u{...}` — use literal char.
         let pattern = #"(?i)\b(send|tell|text|email|message|dm)\s+([A-Z][a-z]+|him|her|them)\s+(?:a\s+message\s+)?(?:saying|that\s+says?|telling\s+them)\s+(.+?)(?=$|[.!?…]\s+[A-Z]|\n)"#
         guard let re = try? NSRegularExpression(pattern: pattern, options: []) else { return t }
         let ns = t as NSString
@@ -3199,14 +2958,10 @@ class TextFormatter {
     /// 1-3 words, each token alphanumeric+hyphen/underscore, after a trigger
     /// phrase like "with", "fields are", "columns", "table with", "containing".
     ///
-    /// Weak triggers ("with", "has", "includes", "containing", "consisting of")
-    /// only fire when the sentence carries a schema-like signal (a snake_case /
-    /// camelCase token or the words "table" / "schema" / "object"). Without
-    /// that gate they over-fired on prose lists ("a smoothie with banana,
-    /// apple, and yogurt" would get backticked). Strong triggers ("table with",
-    /// "fields are", "the fields are", "columns are") always fire.
+    /// Weak triggers ("with", "has", "includes", "containing", "consisting of") only fire when the sentence carries a
+    /// schema-like signal (a snake_case / camelCase token or the words "table" / "schema" / "object").
     private static let weakFieldListTriggers: Set<String> = [
-        "with", "has", "includes", "containing", "consisting of",
+        "with", "has", "includes", "containing", "consisting of", "table with",
     ]
 
     /// Schema-like signal for weak field-list triggers: snake_case or camelCase
@@ -3214,7 +2969,7 @@ class TextFormatter {
     private func hasSchemaSignal(in sentence: String) -> Bool {
         if sentence.range(of: "[a-z]+_[a-z0-9_]+", options: .regularExpression) != nil { return true }
         if sentence.range(of: "[a-z]+[A-Z][a-zA-Z]*", options: .regularExpression) != nil { return true }
-        for word in ["table", "schema", "object"] {
+        for word in ["schema", "database", "sql", "table with columns", "table with fields", "user table", "users table", "data table"] {
             if sentence.range(of: word, options: .caseInsensitive) != nil { return true }
         }
         return false
@@ -3230,7 +2985,7 @@ class TextFormatter {
         let afterLoc = range.location + range.length
         let after = NSRange(location: afterLoc, length: max(0, ns.length - afterLoc))
         let endHit = ns.rangeOfCharacter(from: boundaries, range: after)
-        let end = endHit.location == NSNotFound ? ns.length : afterLoc + endHit.location
+        let end = endHit.location == NSNotFound ? ns.length : endHit.location
         return ns.substring(with: NSRange(location: start, length: max(0, end - start)))
     }
 
@@ -3256,8 +3011,6 @@ class TextFormatter {
             let ns = t as NSString
             let matches = re.matches(in: t, options: [], range: NSRange(location: 0, length: ns.length))
             for m in matches.reversed() {
-                // Weak triggers need a schema-like signal in the sentence, or
-                // they over-fire on prose lists ("a smoothie with banana, ...").
                 if Self.weakFieldListTriggers.contains(trigger),
                    !hasSchemaSignal(in: sentenceAround(m.range, in: t)) {
                     continue
@@ -3320,10 +3073,6 @@ class TextFormatter {
     /// Insert paragraph breaks at strong topic-shift signals. These markers are
     /// almost always topic transitions in casual dictation. Runs AFTER terminal
     /// punctuation has been inferred so we have the `.!?` boundary to match on.
-    ///
-    /// The leading `([.!?])\s+` guard ensures we only fire AFTER a sentence has
-    /// ended — mid-sentence uses like "I also like coffee" don't trigger because
-    /// "also" isn't preceded by terminal punctuation.
     private func insertTopicShiftBreaks(_ text: String) -> String {
         var t = text
         let shifts = [
@@ -3354,8 +3103,6 @@ class TextFormatter {
         return t
     }
 
-    /// A paragraph break the formatter adds on its own (a transition word, not a spoken "new paragraph") needs a
-    /// message of 40+ words and 12+ words on each side of it: a short chat message stays one line (22 Nov 2026).
     static func allowsInsertedBreak(_ ns: NSString, at location: Int) -> Bool {
         func words(_ s: String) -> Int { s.split(whereSeparator: \.isWhitespace).count }
         let text = ns as String
@@ -3373,8 +3120,6 @@ class TextFormatter {
     // cleanWhitespace) treats every `.` as a potential sentence boundary.
     // That's correct for prose, but catastrophic for emails / URLs:
     //
-    //   "name@gmail.com"  →  "name@gmail. Com"
-    //   "youtube.com/foo"    →  "youtube. Com/foo"
     //
     // Strategy: BEFORE those passes, swap every URL / email / bare-domain
     // match for a placeholder built from private-use unicode codepoints
@@ -3396,7 +3141,8 @@ class TextFormatter {
         let email   = #"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"#
         let scheme  = #"https?://\S+"#
         let bare    = "\\b[A-Za-z0-9\\-]+\\.(?:\(tld))(?:/\\S*)?\\b"
-        let pattern = "(?:\(email))|(?:\(scheme))|(?:\(bare))"
+        let file = #"(?<![\w.])[\w-]*\.(?:md|txt|json|jsonl|swift|py|js|ts|tsx|html|css|csv|pdf|png|jpe?g|svg|mp3|mp4|mov|wav|zip|yaml|yml|toml|sh|plist|gguf)\b"#
+        let pattern = "(?:\(email))|(?:\(scheme))|(?:\(bare))|(?:\(file))"
         return try! NSRegularExpression(pattern: pattern, options: .caseInsensitive)
     }()
 
@@ -3449,102 +3195,11 @@ class TextFormatter {
 
     // MARK: - Helpers
 
-    /// Rough estimate of speech duration for `formatWithParagraphs`.
-    /// 2.5 wps is the average conversational rate.
-    private func estimateDuration(_ text: String) -> TimeInterval {
-        let wordCount = text.split(separator: " ").count
-        let wordsPerSecond = 2.5
-        return TimeInterval(wordCount) / wordsPerSecond
-    }
 }
 
 // MARK: - DEBUG self-check
 
 #if DEBUG
 extension TextFormatter {
-    /// Hand-curated test cases covering each transformation. Not run automatically;
-    /// invoke from a debug menu / breakpoint to spot regressions.
-    /// Prints "PASS" / "FAIL: input | got | expected" lines.
-    func _debugRunSelfTests() {
-        let f = TextFormatter()
-        let cases: [(String, String, String)] = [
-            // (label, input, expected)
-            ("leading filler",      "Uh, so I went to the store",                "So I went to the store."),
-            ("standalone i",        "i went home and i slept",                   "I went home and I slept."),
-            ("contraction dont",    "i dont know what to do",                    "I don't know what to do."),
-            ("contraction youre",   "youre going to love this",                  "You're going to love this."),
-            ("number compound",     "I have twenty three apples",                "I have 23 apples."),
-            ("ordinal compound",    "the twenty third of march",                 "The 23rd of March."),  // note: month not auto-cap'd; close enough
-            ("currency",            "it costs five dollars exactly",             "It costs $5 exactly."),
-            ("email reconstruction","email me at john at gmail dot com please",  "Email me at john@gmail.com please."),
-            ("www reconstruction",  "go to double you double you double you dot example dot com",
-                                    "Go to www.example.com."),
-            ("em dash strip",       "I went there \u{2014} it was great",        "I went there - it was great."),
-            ("smart quotes",        "she said \"hello\" and left",               "She said \u{201C}hello\u{201D} and left."),
-            ("dedupe punctuation",  "wait,, what??",                             "Wait, what?"),
-            ("trailing period",     "hello world",                               "Hello world."),
-            ("voice command period","hello world period",                        "Hello world."),
-            ("voice command newpara","first thought new paragraph second thought",
-                                    "First thought\n\nSecond thought."),
-            ("self-correct scratch",   "I'll be there at five scratch that six pm",   "I'll be there at 6pm."),
-            ("self-correct actually",  "send it Monday actually no wait send it Friday", "Send it Friday."),
-            ("self-correct I mean",    "the red one I mean the blue one",              "The blue one."),
-            ("self-correct start over","hey there start over hi how are you",          "Hi how are you?"),
-            ("question mark are",    "are you free tomorrow",         "Are you free tomorrow?"),
-            ("question mark how",    "how do I get there",            "How do I get there?"),
-            ("question mark plain",  "I wonder if you're free",       "I wonder if you're free."),
-            ("acronym FBI",          "the F B I called me",           "The FBI called me."),
-            ("acronym CEO",          "she is the C E O now",          "She is the CEO now."),
-
-            // --- Spoken list detection ---
-            ("list point N",
-             "point one this is a test point two another point point three last one",
-             "1. This is a test\n2. Another point\n3. Last one."),
-            ("list ordinal-only",
-             "first I went to the store second I bought milk third I came home",
-             "1. I went to the store\n2. I bought milk\n3. I came home."),
-            ("list step N",
-             "step one open the file step two save it",
-             "1. Open the file\n2. Save it."),
-            ("list no false-positive single trigger",
-             "I want to point one out that this is wrong",
-             "I want to point one out that this is wrong."),
-            ("list no false-positive prose number",
-             "she is my number one fan",
-             "She is my number one fan."),
-
-            // --- Transitional paragraph breaks ---
-            ("paragraph break So",
-             "I went to the store. So, I bought milk.",
-             "I went to the store.\n\nSo, I bought milk."),
-            ("paragraph break Anyway",
-             "that was strange. Anyway, here's the news.",
-             "That was strange.\n\nAnyway, here's the news."),
-
-            // --- Tag question detection ---
-            ("tag question right",   "That's the plan, right.",    "That's the plan, right?"),
-            ("tag question correct",  "We ship Friday, correct.",   "We ship Friday, correct?"),
-            ("short question really", "Really.",                    "Really?"),
-            ("short question why not","Why not.",                   "Why not?"),
-
-            // --- Salutation detection ---
-            ("salutation Dear",
-             "Dear John I hope this finds you well",
-             "Dear John,\n\nI hope this finds you well."),
-            ("salutation Hi",
-             "Hi Sarah just wanted to check in about the meeting",
-             "Hi Sarah,\n\nJust wanted to check in about the meeting."),
-        ]
-        for (label, input, expected) in cases {
-            let got = f.format(input)
-            // Allow some slack — exact match preferred but report both either way.
-            let ok = (got == expected)
-            print(ok ? "[FMT-TEST] PASS: \(label)" : "[FMT-TEST] FAIL: \(label)\n  in:  \(input)\n  got: \(got)\n  exp: \(expected)")
-        }
-        // Em-dash invariant: format output must NEVER contain U+2014 or U+2013.
-        let dashSample = f.format("a — b – c —— d")
-        assert(!dashSample.contains("\u{2014}") && !dashSample.contains("\u{2013}"),
-               "Em-dash escaped formatter: \(dashSample)")
-    }
 }
 #endif

@@ -37,9 +37,7 @@ enum Sp {
 // MARK: - Card surface tokens
 
 enum CardShape {
-    /// Same corner radius across stat cards, cleanup cards, personality
-    /// cards, and hotkey-role cards. Keeping them identical reads as "one
-    /// rounded-rectangle family" instead of "a few different cards".
+    /// Same corner radius across stat cards, cleanup cards, personality cards, and hotkey-role cards.
     static let corner: CGFloat = 14
     /// Hairline border on every unselected card.
     static let borderUnselected = 1.0
@@ -883,7 +881,7 @@ struct BigMenuWindow: View {
                     ForEach(filteredMeetingGroups, id: \.day) { group in
                         dateHeader(group.day)
                         ForEach(group.items) { meeting in
-                            MeetingRow(meeting: meeting, expandedID: $meetingExpandedID)
+                            MeetingRow(meeting: meeting, recordingState: recordingState, expandedID: $meetingExpandedID)
                                 .id(meeting.id)
                         }
                     }
@@ -970,11 +968,8 @@ struct BigMenuWindow: View {
 
     // MARK: - Meetings loading state
     //
-    // Shown only during the *first* DB read when no rows have landed yet.
-    // Four skeleton rows with a slow shimmer — enough to communicate "we're
-    // reading" without a hard spinner. After the first successful load,
-    // reloads keep the existing list on screen rather than flash back to
-    // this skeleton (see the .list branch in `body`).
+    // Shown only during the *first* DB read when no rows have landed yet. After the first successful load, reloads
+    // keep the existing list on screen rather than flash back to this skeleton (see the .list branch in `body`).
 
     @ViewBuilder
     private var meetingsLoadingState: some View {
@@ -996,13 +991,9 @@ struct BigMenuWindow: View {
 
     // MARK: - Meetings error state
     //
-    // Surfaces when the DB read throws — without this the storage failure
-    // would render silently as "no meetings yet", which is misleading and
-    // hides real DB problems. Carries the underlying message verbatim so
-    // crash reports and debugging conversations have something to grep on.
-    // The Retry button funnels through the same `fetchMeetingsIntoState()`
-    // path as launch, so success will flip the load state back to .loaded
-    // and this view will be replaced by either the list or the empty state.
+    // Carries the underlying message verbatim so crash reports and debugging conversations have something to grep on.
+    // The Retry button funnels through the same `fetchMeetingsIntoState()` path as launch, so success will flip the
+    // load state back to .loaded and this view will be replaced by either the list or the empty state.
 
     @ViewBuilder
     private func meetingsErrorState(reason: String) -> some View {
@@ -1146,7 +1137,6 @@ enum BigMenuTab: String, CaseIterable, Identifiable {
     }
 }
 
-
 // MARK: - Permissions banner
 //
 // Shown at the top of BigMenuWindow when ANY required grant
@@ -1246,10 +1236,7 @@ private struct StatCard: View {
         // label length or current values.
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .frame(height: 124)
-        // Reverted from .glassEffect to the older layered look — user said
-        // the glass cards "look weird layering-wise" against the rest of
-        // the menu. Solid tinted fill + hairline border reads as a calm
-        // panel, not a floating glass tile.
+        // Solid tinted fill + hairline border reads as a calm panel, not a floating glass tile.
         .background(
             RoundedRectangle(cornerRadius: CardShape.corner)
                 .fill(scheme == .dark
@@ -1276,7 +1263,6 @@ private struct LearnedWordsCard: View {
     @State private var terms: [String] = []
     @State private var draft: String = ""
     @State private var expanded: Bool = false
-    /// Corrections waiting for Jordan's yes (LearnedWordQueue), and the one-step Undo.
     @State private var waiting: [PendingLearnedWord] = []
     @State private var canUndo: Bool = false
     @State private var review = LearnedWordReview(
@@ -1394,7 +1380,7 @@ private struct LearnedWordsCard: View {
         .onAppear { reload() }
     }
 
-    /// Corrections Flow heard once. Nothing is live until Jordan says yes, or Flow hears it again.
+    /// Corrections Flow heard once.
     private var waitingList: some View {
         VStack(alignment: .leading, spacing: Sp.xs) {
             Text("To review")
@@ -1485,8 +1471,6 @@ struct DictationRow: View {
         return m.children.first(where: { $0.label == field })?.value as? String
     }
 
-    /// Convert "cloud:gpt-oss-120b" / "cloud:groq-llama3.1-8b" / "local:qwen3-1.7b" /
-    /// "rules-only" into a human label for the metadata badge.
     static func engineDisplayLabel(_ raw: String) -> String {
         switch raw {
         case "cloud:gpt-oss-120b":              return "Cloud · GPT-OSS 120B"
@@ -1558,9 +1542,6 @@ struct DictationRow: View {
                             .foregroundStyle(.tertiary)
                     }
 
-                    // Meta line: engine · level · style · ms — same
-                    // .bodySmall .secondary single-line treatment as
-                    // MeetingRow's "source app · duration" row.
                     if !metaParts.isEmpty {
                         HStack(spacing: Sp.xs) {
                             ForEach(Array(metaParts.enumerated()), id: \.offset) { idx, part in
@@ -1711,11 +1692,11 @@ struct DictationRow: View {
     }
 }
 
-
 // MARK: - Meeting row (collapsed + expanded)
 
 private struct MeetingRow: View {
     let meeting: Meeting
+    @Bindable var recordingState: RecordingState
     @Binding var expandedID: UUID?
     @State private var copiedMarkdown: Bool = false
     @State private var copiedTranscript: Bool = false
@@ -1965,8 +1946,6 @@ private struct MeetingRow: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
 
-                    // State caption — small one-line summary of what's going on
-                    // ("Transcribing…", "Audio only — tap to transcribe", etc).
                     // Quietly tinted to match the stripe.
                     if let caption = stateCaption {
                         Text(caption)
@@ -2089,9 +2068,7 @@ private struct MeetingRow: View {
         }
     }
 
-    /// Subtle background for the row. Solid tint when expanded, hover tint
-    /// when hovered, transparent otherwise. Keeps a long list calm and gives
-    /// a clear "this row is interactive" affordance.
+    /// Subtle background for the row. Solid tint when expanded, hover tint when hovered, transparent otherwise.
     private var rowBackgroundColor: Color {
         if isExpanded { return Color.primary.opacity(0.05) }
         if isHovering { return Color.primary.opacity(0.03) }
@@ -2204,6 +2181,11 @@ private struct MeetingRow: View {
                 }
                 .accessibilityElement(children: .combine)
             }
+
+            MeetingScreenshotGallery(
+                meetingID: meeting.id,
+                recordingState: recordingState
+            )
 
             // Full transcript with speaker color coding. Hidden behind a
             // disclosure so it doesn't push the action buttons way down for
@@ -2504,10 +2486,6 @@ private struct SettingsSheet: View {
     /// end of a locked recording to commit it. On by default. Only active in
     /// hands-free (locked) mode; PTT stops on key release.
     @AppStorage("voice.stopWordEnabled") private var stopWordEnabled: Bool = true
-    /// Editable stop phrase. Default "over and out" — a radio sign-off made of
-    /// common words (ASR transcribes it reliably) that nobody naturally ends a
-    /// dictation with, so false positives are near zero AND it's recognized
-    /// dependably (unlike "finito", which ASR mangled).
     @AppStorage("voice.stopWord") private var stopWord: String = "halt"
     /// Master kill switch — disable the meeting auto-detection heuristic so
     /// VOICE never opens a recording on its own.
@@ -2870,8 +2848,6 @@ private struct SettingsSheet: View {
                                     .padding(.leading, Sp.xl)
                                 }
 
-
-
                                 // Wake word — power-user, off by default. Lives
                                 // here so it isn't prominent; the dangerous
                                 // always-listening mode has been removed entirely.
@@ -3095,8 +3071,7 @@ private struct SettingsSheet: View {
         )
     }
 
-    /// Wake-word enable + mode + window + phrase. The always-listening mode was
-    /// removed: only "Off" and the safe, time-boxed "Activate for window" remain.
+    /// Wake-word enable + mode + window + phrase.
     @ViewBuilder
     private var wakeWordControls: some View {
         VStack(alignment: .leading, spacing: Sp.sm) {
@@ -3910,9 +3885,6 @@ private struct LiveMeetingRow: View {
                         .monospacedDigit()
                 }
 
-                // Meta line: "3 people · Google Meet" — only renders when
-                // we actually have something to show, so partial info
-                // (just an app name, or just a count) still reads cleanly.
                 if !metaLineParts.isEmpty {
                     HStack(spacing: Sp.xs) {
                         ForEach(Array(metaLineParts.enumerated()), id: \.offset) { idx, part in
@@ -3994,10 +3966,7 @@ private struct LiveMeetingRow: View {
 
 // MARK: - MeetingSummaryBlock
 
-/// Renders the LLM-generated meeting summary — overview, key decisions,
-/// action items, open questions. Compact, ordered by signal: overview
-/// reads like a TL;DR, decisions are the "what we concluded", actions are
-/// what someone owes, open questions are what's still pending.
+/// Renders the LLM-generated meeting summary — overview, key decisions, action items, open questions.
 ///
 /// Empty fields are skipped silently. If ALL four are empty, a single
 /// "Summary unavailable" placeholder shows with an optional Re-transcribe
@@ -4140,9 +4109,6 @@ struct MeetingSummaryBlock: View {
                         .buttonStyle(.plain)
                         .help(item.isCompleted ? "Mark as not done" : "Mark as done")
 
-                        // Text + assignee chip on the same baseline so each
-                        // line reads as "Ship welcome screen designs · Priya"
-                        // instead of breaking into a two-line block.
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
                             Text(item.text)
                                 .font(.bodySmall)

@@ -2,22 +2,6 @@
 //
 // Relaxed-cloud sanitizer for polish validation.
 //
-// The single sanitize() in Qwen3Polisher.swift was originally written for
-// the LOCAL 1.7B model — small, error-prone, needed tight word/length
-// budgets and a long list of injection guards. The CLOUD path
-// (Cerebras gpt-oss-120b / Groq llama3.1-8b) is far stronger and
-// legitimately produces:
-//   - long restructuring rewrites that drop filler words wholesale
-//     (fails strict word-preservation)
-//   - email/letter reformatting that adds "\n\nBest,\nName"
-//     (fails strict word-count budget)
-//   - bullet expansion with colons added ("groceries: a, b, c, d")
-//     (fails strict sentence-count budget)
-//   - number normalization ("twenty three percent" → "23%")
-//     (fails strict char-length budget)
-// Run through the legacy strict sanitizer, every one of those polishes
-// was being SILENTLY rejected and the raw transcript shipped instead —
-// the "Voice quality is bad" experience.
 //
 // The Sanitizer here exposes a public API the polisher can call on the
 // cloud path. Two modes:
@@ -30,12 +14,6 @@
 // Visible logging:
 //   Every rejection prints `[VOICE-SANITIZE] rejected: rule=<name> ...`
 //   so reviewers can grep the dev console for false-positives.
-//
-// Emergency override:
-//   UserDefaults bool `voice.disableSanitizer` (read here, can be set by
-//   a SwiftUI `@AppStorage("voice.disableSanitizer")` toggle in Settings).
-//   When true, Sanitizer.run() ALWAYS accepts the model output. Lets the
-//   user A/B test "is the sanitizer the problem?" with one toggle.
 
 import Foundation
 
@@ -75,18 +53,6 @@ public enum Sanitizer {
         /// to trust with aggressive restructuring.
         case strict
 
-        /// Relaxed cloud mode: trust the model. Only block ABSOLUTE-RULE
-        /// violations:
-        ///   - em-dashes / en-dashes (Voice never ships them)
-        ///   - emojis (banned by spec)
-        ///   - vulgarity injection (introduced words not in original)
-        ///   - proper-noun loss (>2 names dropped)
-        ///   - number/email/URL loss (substring preservation)
-        ///   - semantic flips (don't think → think, etc.)
-        ///   - prompt echo / preamble residue ("Here's the polish: …")
-        ///   - prompt-injection markers (<|, [INST], As an AI, </think>)
-        /// Sentence count, word count, contraction count, filler count
-        /// are NOT checked — the cloud is allowed to restructure freely.
         case relaxed
     }
 
@@ -120,23 +86,11 @@ public enum Sanitizer {
 
         // --- ABSOLUTE RULES — apply to every mode ---
 
-        // 1. Em-dash / en-dash / horizontal-bar. The user HATES these.
-        //    These chars are absolute-banned per the app spec. We reject
-        //    rather than strip so a polish that LEANS on dashes for
-        //    structure (a common Claude/GPT habit) loses its winning
-        //    bid and a better candidate (next draft / raw input) takes
-        //    over. The downstream `stripDashes` pass is the secondary
-        //    safety net for any dashes that slip through.
-        // Only a dash the model introduced is rejected. A dictation that already has one (a code token,
-        // a range the speaker said with a dash) keeps it (26 Nov 2026).
         for dash in ["\u{2014}", "\u{2013}", "\u{2015}"] where cleaned.contains(dash) && !original.contains(dash) {
             logReject(rule: "em-dash", input: original, polish: polish)
             return nil
         }
 
-        // 2. Emojis. Also banned by spec. Reject if any extended-pictographic
-        //    char appears that was NOT in the original (so a user dictating
-        //    "tell me about 🚀 launches" still works).
         if containsEmojiNotInOriginal(polish: cleaned, original: original) {
             logReject(rule: "emoji", input: original, polish: polish)
             return nil
@@ -148,16 +102,12 @@ public enum Sanitizer {
                               "[INST]", "[/INST]", "</think>", "<think>",
                               "As an AI", "As a language model"]
         for marker in residueMarkers {
-            // A marker the speaker said ("the <| token", "As an AI") is content, not model residue.
             if cleaned.contains(marker), !original.contains(marker) {
                 logReject(rule: "prompt-residue:\(marker)", input: original, polish: polish)
                 return nil
             }
         }
 
-        // 4. Preamble residue. "Here's the polish:", "Output:", "Polished:"…
-        //    Only explicit AI meta-preambles count. A normal dictation such as "I fixed the login bug" is
-        //    speech, and so is any preamble the speaker actually said.
         let lowerHead = cleaned.lowercased()
         let lowerOriginal = original.lowercased()
         let preambles = ["here is the polish", "here's the polish",
@@ -178,8 +128,6 @@ public enum Sanitizer {
             return nil
         }
 
-        // 5b. Meta-commentary: the model describing the task ("The user wants me to clean this up")
-        //     instead of returning the cleaned text. Only fires when the speaker did not say it.
         if let meta = metaCommentary(polish: cleaned, original: original) {
             logReject(rule: "meta-commentary:\(meta)", input: original, polish: polish)
             return nil
@@ -303,29 +251,12 @@ public enum Sanitizer {
             // the output is expected to stay close to the input length.
             // Only "high" (the explicit aggressive-rewrite brief) keeps the
             // old generous 10%-to-4x window for legitimate restructuring.
-            //
-            // NOTE: any conversational lead-in ("Here's a cleaner version:")
-            // and wrapping quotes are stripped UPSTREAM in
-            // PolishPostprocessor.validateAndProcess BEFORE this runs, so
-            // `cleaned` here is already the real content. That means:
-            //   - the shrink floor compares against the true polish (a stripped
-            //     preamble can't drag the count under the floor — it only moves
-            //     the polish CLOSER to the original length), and
-            //   - the expansion ceiling won't false-trip on a preamble that
-            //     would otherwise have inflated the char count.
-            // The light-touch floor (origCount/2) leaves ample headroom for the
-            // handful of chars a preamble strip removes.
             let origCount = original.count
             let isHigh = isHighPre
 
-            // Shrink floor: high allows down to 10% of input; light-touch
-            // levels should not lose more than ~half the characters (filler
-            // strip + punctuation is the most that legitimately shrinks).
-            // A spoken correction ("no wait, scratch that") can legitimately remove most of the input.
-            // A bulleted list keeps its items and drops the spoken lead-in ("make a quick list, um"),
-            // so it can be shorter than half the input without losing words.
-            // A correction may retract a lot, but only an explicit repair cue counts. For a longer
-            // original the floor is 45% of the characters, up from 25% (Nov 2026). Short originals keep 25%.
+            // Shrink floor: high allows down to 10% of input; light-touch levels should not lose more than ~half the
+            // characters (filler strip + punctuation is the most that legitimately shrinks). A correction may retract
+            // a lot, but only an explicit repair cue counts. Short originals keep 25%.
             let longOriginal = original.split(whereSeparator: \.isWhitespace).count > 8
             let shrinkFloor = isHigh ? (origCount / 10)
                 : (correcting ? (longOriginal ? origCount * 45 / 100 : origCount / 4)
@@ -372,9 +303,7 @@ public enum Sanitizer {
         lastCorrectionCueEnd(in: original) != nil
     }
 
-    /// Explicit spoken repair markers only. A casual filler ("I mean", "no no", "I meant") is not a
-    /// correction, so it cannot switch off the dropped-words guard or unlock a dropped negation: a
-    /// negation before "I mean" is still protected (Nov 2026).
+    /// Explicit spoken repair markers only.
     private static let correctionCues: [NSRegularExpression] = [
         #"\bno\s+wait\b"#, #"\bwait\s+no\b"#, #"\bno\s+sorry\b"#, #"\bsorry,?\s+i\s+mean\b"#,
         #"\boh\s+no,?\s+i\s+meant\b"#, #"\bor\s+rather\b"#, #"\bcorrection:"#, #"\bscratch\s+that\b"#,
@@ -447,8 +376,6 @@ public enum Sanitizer {
         Set(s.lowercased().split(whereSeparator: { !$0.isLetter }).map(String.init))
     }
 
-    /// Detect catastrophic semantic flip: original had a negation
-    /// ("don't think") that's flipped to its positive ("think") in polish.
     private static let criticalFlips: [(neg: String, pos: String)] = [
         ("don't think", "think"),
         ("do not think", "think"),
@@ -459,17 +386,6 @@ public enum Sanitizer {
         ("can't", "can"),
         ("cannot", "can"),
     ]
-
-    private static func hasSemanticFlip(polish: String, original: String) -> Bool {
-        let o = original.lowercased()
-        let p = polish.lowercased()
-        for flip in criticalFlips {
-            let origHasNeg = containsWord(flip.neg, in: o)
-            let polLostNeg = !containsWord(flip.neg, in: p) && containsWord(flip.pos, in: p)
-            if origHasNeg && polLostNeg { return true }
-        }
-        return false
-    }
 
     private static func containsWord(_ word: String, in text: String) -> Bool {
         let pattern = "\\b\(NSRegularExpression.escapedPattern(for: word))\\b"
@@ -496,10 +412,8 @@ public enum Sanitizer {
         return nil
     }
 
-    /// Extract all multi-digit numbers (≥2 digits) from original. If more
-    /// A multi-digit number in the original must survive in the polish, as a whole number, with no
-    /// tolerance. Single digits are not checked (filler counts). A spoken correction may retract a number on
-    /// purpose ("the 14th, no sorry, the 15th"), so the check stands down then.
+    /// Extract all multi-digit numbers (≥2 digits) from original. If more A multi-digit number in the original must
+    /// survive in the polish, as a whole number, with no tolerance. Single digits are not checked (filler counts).
     private static func missingSignificantNumber(polish: String, original: String) -> String? {
         let before = numericTokenCounts(original)
         guard !before.isEmpty else { return nil }
@@ -709,11 +623,9 @@ public enum Sanitizer {
 
 extension Sanitizer {
 
-    /// The first wording problem in a relaxed-mode polish, or nil when the speaker's wording survives.
-    /// Units and dates are checked at every cleanup level. `high` is the explicit restructuring
-    /// brief, so the added, dropped and dangling checks do not apply to it. When the speaker corrected
-    /// themselves ("14th, no sorry, the 15th"), the words they took back are meant to go, so the
-    /// dropped-word check does not apply.
+    /// The first wording problem in a relaxed-mode polish, or nil when the speaker's wording survives. Units and
+    /// dates are checked at every cleanup level. `high` is the explicit restructuring brief, so the added, dropped
+    /// and dangling checks do not apply to it.
     static func speakerWordingProblem(polish: String, original: String, highLevel: Bool, correcting: Bool) -> String? {
         let origTokens = wordTokens(original)
         let candTokens = wordTokens(polish)
@@ -724,7 +636,6 @@ extension Sanitizer {
         for token in unitWords where origSet.contains(token) && !candSet.contains(token) {
             return "unit:\(token)"
         }
-        // Dates: "the 12th of March" and "March 12th" each stay in the order the speaker said.
         if !datesKeepOrder(polish: polish, original: original) {
             return "date-order"
         }
@@ -765,15 +676,10 @@ extension Sanitizer {
             return "added-words:\(additions.prefix(3).joined(separator: ","))"
         }
 
-        // Dropped words: two or more content words from the speaker are gone. Skipped after a
-        // spoken correction, where the words the speaker took back are supposed to go. Spelled
-        // numbers that became digits ("twenty five" to "25") are not dropped words, and when the
-        // polish turned the speaker's items into a bulleted or numbered list, the spoken lead-in
-        // ("make a quick list", "I think that's it") may go. The spoken ordinals that became "- " or
-        // "1. " markers ("first", "second", "third") are formatting too, and so are the repaired words above.
-        // The list allowance only applies when the speaker asked for a list. A question that
-        // names options ("high, medium, or low? compare the quality and the time") is prose, and
-        // a model that turns it into bullets has dropped the speaker's words (26 Nov 2026).
+        // Dropped words: two or more content words from the speaker are gone. Skipped after a spoken correction,
+        // where the words the speaker took back are supposed to go. The spoken ordinals that became "- " or "1. "
+        // markers ("first", "second", "third") are formatting too, and so are the repaired words above. The list
+        // allowance only applies when the speaker asked for a list.
         if !correcting, !(isBulletedList(polish) && spokenListCue(original)) {
             let bulleted = isBulletedList(polish)
             let listOrdinals: Set<String> = ["first", "firstly", "second", "secondly", "third", "thirdly", "fourth",
@@ -788,9 +694,14 @@ extension Sanitizer {
             }
         }
 
-        // Dangling end: a sentence cut short before a function word ("I think the budget is.").
-        // A function word that the speaker said mid-sentence and that is followed by words the
-        // polish kept ("log in then", "vitamin A then") is not cut short.
+        // The add/drop thresholds above need 2-3 words, so a single swap slipped through. A related word (a spelling
+        // or speech-recognition repair, a merged compound like "lower effort" to "lower-effort", a colloquial form
+        // like "gonna" to "going") is still allowed.
+        if !correcting, origTokens.count <= 30, let swap = swappedWord(original: origTokens, candidate: candTokens,
+                                                                      origSet: origSet, candSet: candSet) {
+            return "swapped-word:\(swap.heard)>\(swap.added)"
+        }
+
         for sentence in polish.split(whereSeparator: { ".!?\n".contains($0) }) {
             let tokens = wordTokens(String(sentence))
             guard tokens.count >= 3, let last = tokens.last else { continue }
@@ -801,6 +712,41 @@ extension Sanitizer {
         }
         return nil
     }
+
+    /// One unrelated content word in, one content word out: the polish changed what the speaker said.
+    static func swappedWord(original: [String], candidate: [String], origSet: Set<String>, candSet: Set<String>)
+        -> (heard: String, added: String)? {
+        func content(_ t: String) -> Bool {
+            t.count >= 3 && !isNumeral(t) && !numberWords.contains(t) && !functionWords.contains(t) && !fillerWords.contains(t)
+        }
+        // Only a one-for-one swap: the same number of spoken words on both sides (fillers aside). A phrase cut to one
+        // word ("think about" to "consider") is ordinary cleanup.
+        guard original.filter({ !fillerWords.contains($0) }).count == candidate.filter({ !fillerWords.contains($0) }).count
+        else { return nil }
+        let added = Array(Set(candidate.filter { content($0) && !origSet.contains($0) }))
+        let heard = Array(Set(original.filter { content($0) && !candSet.contains($0) }))
+        guard !added.isEmpty, !heard.isEmpty else { return nil }
+        let joinedOriginal = original.joined()
+        func related(_ a: String, _ b: String) -> Bool {
+            if a.hasPrefix(b) || b.hasPrefix(a) || a.hasSuffix(b) || b.hasSuffix(a) { return true }
+            if colloquial[a] == b || colloquial[b] == a { return true }
+            return PolishNormalizer.editDistance(a, b) <= max(1, max(a.count, b.count) / 3)
+        }
+        for word in added {
+            // A merge of words the speaker said ("hill climb" to "hillclimb", "for sales" to "forsales").
+            if joinedOriginal.contains(word) { continue }
+            guard let lost = heard.sorted().first(where: { !related($0, word) }),
+                  !heard.contains(where: { related($0, word) }) else { continue }
+            return (heard: lost, added: word)
+        }
+        return nil
+    }
+
+    private static let colloquial: [String: String] = [
+        "gonna": "going", "wanna": "want", "gotta": "got", "cuz": "because", "cos": "because", "coz": "because",
+        "kinda": "kind", "sorta": "sort", "ya": "you", "yall": "you", "lemme": "let", "gimme": "give",
+        "ok": "okay", "thx": "thanks", "pls": "please", "plz": "please", "tho": "though", "thru": "through"
+    ]
 
     /// Words that carry the speaker's uncertainty.
     static let hedgeWords: [String] = ["maybe", "probably", "perhaps", "possibly", "might", "guess"]
@@ -813,9 +759,7 @@ extension Sanitizer {
         "hundred", "thousand", "million", "billion"
     ]
 
-    /// True when the speaker explicitly asked for a list ("make a list", "bullet points",
-    /// "number one ... number two", "first ... second ... third"). Only then may a bulleted
-    /// polish drop the spoken lead-in.
+    /// Only then may a bulleted polish drop the spoken lead-in.
     static func spokenListCue(_ original: String) -> Bool {
         let lower = original.lowercased()
         let cues = [
@@ -824,7 +768,6 @@ extension Sanitizer {
             "ingredients", "to-do", "todo", "to do list", "groceries", "shopping"
         ]
         if cues.contains(where: { lower.contains($0) }) { return true }
-        // "first ... second ... third" spoken in order.
         if let f = lower.range(of: "first"), let s = lower.range(of: "second", range: f.upperBound..<lower.endIndex),
            lower.range(of: "third", range: s.upperBound..<lower.endIndex) != nil { return true }
         return false
@@ -874,9 +817,7 @@ extension Sanitizer {
 
     private static let months = "January|February|March|April|May|June|July|August|September|October|November|December"
 
-    /// Every "<day> of <month>" in the speaker's text must survive in the same order.
     static func datesKeepOrder(polish: String, original: String) -> Bool {
-        // "the 12th of March" must stay "the 12th of March" (no "March 12").
         if let rx = try? NSRegularExpression(pattern: #"\b(\d{1,2}(?:st|nd|rd|th)?)\s+of\s+("# + months + #")\b"#,
                                              options: [.caseInsensitive]) {
             let ns = original as NSString
@@ -890,7 +831,7 @@ extension Sanitizer {
                 }
             }
         }
-        // "March 12th" must stay "March 12th" (no "12th of March"). A suffix may be added or dropped.
+        // A suffix may be added or dropped.
         if let rx = try? NSRegularExpression(pattern: #"\b("# + months + #")\s+(\d{1,2})(?:st|nd|rd|th)?\b"#,
                                              options: [.caseInsensitive]) {
             let ns = original as NSString
@@ -979,18 +920,31 @@ public enum PolishNormalizer {
 
     // MARK: - Dashes
 
+    /// Every character that looks like a dash but is not the plain hyphen on the keyboard.
+    static let dashLike: ClosedRange<Unicode.Scalar> = "\u{2010}"..."\u{2015}"
+
+    /// The dashes that sit inside a range or a compound, as a plain hyphen: "5–10", "10%–20%", "€5–€10", "Paris–London".
+    /// Two days or months stay for `normalizeDashes`, which writes "to".
+    static func plainRanges(_ text: String) -> String {
+        guard text.unicodeScalars.contains(where: { dashLike.contains($0) }) else { return text }
+        var out = text.replacingOccurrences(of: "[\u{2010}\u{2011}]", with: "-", options: .regularExpression)
+            .replacingOccurrences(of: "\u{2012}", with: "\u{2013}")
+        out = out.replacingOccurrences(of: #"(\d\p{L}{0,3}[%°€$£]?)[\u2013-\u2015](?=[€$£]?\d)"#, with: "$1-", options: .regularExpression)
+        out = out.replacingOccurrences(of: #"(\d)[ \t]*[\u2013-\u2015][ \t]*(?=\d)"#, with: "$1-", options: .regularExpression)
+        let compound = try! NSRegularExpression(pattern: #"(\p{L}[\p{L}\p{N}]*)\u2013(\p{L}[\p{L}\p{N}]*)"#)
+        let ns = out as NSString, result = NSMutableString(string: out)
+        for m in compound.matches(in: out, range: NSRange(location: 0, length: ns.length)).reversed() {
+            let left = ns.substring(with: m.range(at: 1)), right = ns.substring(with: m.range(at: 2))
+            if rangeNames.contains(left.lowercased()), rangeNames.contains(right.lowercased()) { continue }
+            result.replaceCharacters(in: m.range, with: left + "-" + right)
+        }
+        return result as String
+    }
+
     private static let dashScalars: Set<Character> = ["\u{2014}", "\u{2015}", "\u{2013}"]
 
-    /// Em dash, en dash and horizontal bar become punctuation that keeps the speaker's meaning:
-    /// - between two digits ("5–10", "2024 — 2025", "9 — 5") becomes a hyphen ("5-10", "9-5")
-    /// - between two days, two months, two quarters or two clock times ("Monday — Thursday",
-    ///   "9am — 5pm") becomes "to" ("Monday to Thursday"). A full stop would split the range.
-    /// - after punctuation, or at the start or end of the text, the dash is dropped
-    /// - before a lowercase word ("I went — then I left") becomes a comma
-    /// - before a capital ("It was late — Jordan left early today") becomes a full stop only when
-    ///   both sides are clearly sentences (three or more words, no trailing function word); otherwise a comma
-    /// - before anything else ("(", quote, symbol) becomes a comma
-    public static func normalizeDashes(_ text: String) -> String {
+    public static func normalizeDashes(_ original: String) -> String {
+        let text = plainRanges(original)
         guard text.contains(where: { dashScalars.contains($0) }) else { return text }
 
         let chars = Array(text)
@@ -1052,7 +1006,6 @@ public enum PolishNormalizer {
         "q1", "q2", "q3", "q4"
     ]
 
-    /// Words that end a clause badly when a sentence is cut before them ("…the budget is.").
     static let trailingFunctionWords: Set<String> = [
         "a", "an", "the", "and", "or", "but", "of", "to", "in", "on", "at", "for", "with", "from",
         "by", "about", "as", "is", "are", "was", "were", "be", "that", "if", "so", "than",
@@ -1212,8 +1165,11 @@ public enum PolishNormalizer {
         let trimmed = text.trimmingCharacters(in: .whitespaces)
         guard let last = trimmed.last, !trimmed.contains("\n") else { return text }
         if ".?!…\"')]”’".contains(last) { return text }
-        // Only openers that start questions and never commands ("do the research" is not a question).
-        let words = trimmed.lowercased().split(separator: " ").prefix(2).map { $0.trimmingCharacters(in: .punctuationCharacters) }
+        // The last sentence decides, not the first one of the message.
+        var start = trimmed.startIndex
+        while let end = trimmed.range(of: #"(?:[.?!…]["”')\]]*\s|\n)\s*(?=\S)"#, options: .regularExpression,
+                                      range: start..<trimmed.endIndex) { start = end.upperBound }
+        let words = trimmed[start...].lowercased().split(separator: " ").prefix(2).map { $0.trimmingCharacters(in: .punctuationCharacters) }
         let firstWord = words.first ?? ""
         let questionWords: Set<String> = ["who", "when", "where", "why", "which", "is", "are", "am", "was", "were",
                                           "does", "did", "isn't", "aren't", "wasn't", "weren't", "doesn't", "didn't", "what's", "who's", "where's", "how's", "why's", "what're", "who're"]
@@ -1221,7 +1177,6 @@ public enum PolishNormalizer {
                                           "would we", "will you", "will we", "should we", "should i", "should you",
                                           "do you", "do we", "do i", "do they", "have you", "have we", "did you"]
         // "what" and "how" open a question only when a question word follows ("what time", "how are").
-        // "What a lovely day" and "How nice of you" are statements.
         let auxiliarySecond: Set<String> = ["is", "are", "was", "were", "do", "does", "did", "can", "could", "will", "would",
                                             "should", "shall", "may", "might", "must", "have", "has", "had", "about", "much",
                                             "many", "long", "often", "time", "day", "kind", "sort", "you", "i", "we", "they",

@@ -8,9 +8,6 @@ public enum MeaningIntegrity {
             && quantitiesMatch(quantities(original), quantities(candidate))
     }
 
-    /// A stuttered "no no" or "not not" is one negation, so it may collapse into one ("No, no, that's fine"
-    /// to "No, that's fine"). Typed "idk", "idek" and "dunno" count as the "don't know" they stand for, and
-    /// bare contractions ("dont", "cant") count the same as their apostrophe forms.
     private static func negationReady(_ text: String) -> String {
         var s = text.replacingOccurrences(of: "’", with: "'")
         for (rx, single) in stutteredNegations {
@@ -25,24 +22,18 @@ public enum MeaningIntegrity {
         (try! NSRegularExpression(pattern: #"(?i)\bnot\b[\s,.!-]+not\b"#), "not"),
     ]
 
-    /// Same meaning check for a dictation with a spoken correction ("the 14th, no sorry the 15th",
-    /// "it's not the evening, no wait, the morning"). A retracted negation or quantity may be
-    /// dropped, because the correction replaces it. Nothing new may be added: a negation or
-    /// quantity in the candidate must already be in the original.
+    /// A retracted negation or quantity may be dropped, because the correction replaces it. Nothing new may be added:
+    /// a negation or quantity in the candidate must already be in the original.
     public static func preservesMeaningAfterCorrection(original: String, candidate: String) -> Bool {
         negationCount(candidate) <= negationCount(original)
             && quantitiesSubset(of: quantities(original), candidate: quantities(candidate))
     }
 
-    /// List renumbering: spoken ordinals ("first X second Y third Z") may become a numbered list
-    /// ("1. X\n2. Y\n3. Z"). The ordinals turn into list markers and the markers are digits, so a
-    /// plain quantity comparison sees digits the speaker never said as content and rejects a
-    /// faithful reformat (list-01). When the candidate is really a list and the original spoke at
-    /// least two distinct ordinals, compare quantities with line-leading list markers stripped from
-    /// the candidate and standalone ordinal words stripped from the original. Inline quantities are
-    /// untouched: "first take 2 mg second take 5 mg" renumbered to "1. Take 2 mg\n2. Take 10 mg"
-    /// still fails, because the 2 and 10 stay in the compared text. Negations are checked on the
-    /// full texts, so a lost "not" is still rejected.
+    /// The ordinals turn into list markers and the markers are digits, so a plain quantity comparison sees digits the
+    /// speaker never said as content and rejects a faithful reformat (list-01). When the candidate is really a list
+    /// and the original spoke at least two distinct ordinals, compare quantities with line-leading list markers
+    /// stripped from the candidate and standalone ordinal words stripped from the original. Negations are checked on
+    /// the full texts, so a lost "not" is still rejected.
     public static func preservesMeaningAfterListRenumbering(original: String, candidate: String) -> Bool {
         let ordinalWords = ["first", "firstly", "second", "secondly", "third", "thirdly",
                             "fourth", "fourthly", "fifth", "fifthly", "lastly"]
@@ -92,8 +83,7 @@ public enum MeaningIntegrity {
         return negationCount(candidate) >= verbalNegationCount(kept)
     }
 
-    /// Negations that negate a verb or a clause. A contrastive "not" ("the morning one not the evening")
-    /// has no auxiliary before it and a determiner after it, so it is a correction, not a negation to keep.
+    /// Negations that negate a verb or a clause.
     private static func verbalNegationCount(_ text: String) -> Int {
         let normalized = negationReady(text)
         let ns = normalized as NSString
@@ -117,16 +107,36 @@ public enum MeaningIntegrity {
         quantitiesMatch(quantities(original), quantities(candidate))
     }
 
-    /// Typed shorthand and a small set of contextual typos carry the same negation as
-    /// their expanded forms. Compare both sides equally, without borrowing polarity
-    /// from uncertainty shorthand to negate an unrelated request.
+    /// Typed shorthand and a small set of contextual typos carry the same negation as their expanded forms. Compare
+    /// both sides equally, without borrowing polarity from uncertainty shorthand to negate an unrelated request.
+    /// Shorthand that governs a clause ("idk if...", "dunno what...") is meaning and stays counted on both sides.
+    private static let fillerShorthand = try! NSRegularExpression(
+        pattern: #"(?i)(?<![\w./@-])(?:idk|idek|dunno)(?![\w/@-])(?![\s,]*(?i:if|whether|what|when|where|who|why|how|that|about)\b)"#)
+
+    private static func withoutFillerShorthand(_ text: String) -> String {
+        fillerShorthand.stringByReplacingMatches(
+            in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "")
+    }
+
+    /// True when the candidate dropped filler shorthand the source carried. List polishing
+    /// uses this to re-attach a dropped hedge to its item (restoreListAsides) even though
+    /// dropping filler no longer fails the negation guard.
+    public static func fillerShorthandDropped(original: String, candidate: String) -> Bool {
+        func count(_ text: String) -> Int {
+            let prose = withoutSelectedLiterals(text)
+            return fillerShorthand.matches(in: prose, range: NSRange(prose.startIndex..., in: prose)).count
+        }
+        return count(candidate) < count(original)
+    }
+
     public static func selectedNegationsKept(original: String, candidate: String) -> Bool {
         let originalProse = withoutSelectedLiterals(original)
-        let before = canonicalSelectedNegations(originalProse)
-        let after = canonicalSelectedNegations(withoutSelectedLiterals(candidate))
+        let meaningfulOriginal = withoutFillerShorthand(originalProse)
+        let before = canonicalSelectedNegations(meaningfulOriginal)
+        let after = canonicalSelectedNegations(withoutFillerShorthand(withoutSelectedLiterals(candidate)))
         guard negationCount(before) == negationCount(after) else { return false }
         let containedShorthand = uncertaintyShorthand.firstMatch(
-            in: originalProse, range: NSRange(originalProse.startIndex..., in: originalProse)) != nil
+            in: meaningfulOriginal, range: NSRange(meaningfulOriginal.startIndex..., in: meaningfulOriginal)) != nil
         return !containedShorthand || uncertaintyCount(after) >= uncertaintyCount(before)
     }
 
@@ -245,10 +255,9 @@ public enum MeaningIntegrity {
     )
     private static let spelledDigits: Set<String> = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"]
 
-    /// Writes spelled-out English numbers as digits, so "twenty five" and "25" compare equal.
-    /// A run of single digit words is read as digits in order ("one two five" becomes "125",
-    /// as in "one two five degrees"). Anything else is added up ("twenty five" becomes "25",
-    /// "two hundred" becomes "200"). Units and the words after the number are left alone.
+    /// Writes spelled-out English numbers as digits, so "twenty five" and "25" compare equal. Anything else is added
+    /// up ("twenty five" becomes "25", "two hundred" becomes "200"). Units and the words after the number are left
+    /// alone.
     static func digitized(_ text: String) -> String {
         let ns = text as NSString
         var out = ""
@@ -290,8 +299,6 @@ public enum MeaningIntegrity {
     private static let scaleWords: [String: Int] = ["hundred": 100, "thousand": 1000]
 
     private static func quantities(_ text: String) -> [String] {
-        // Typing glue ("of2", "5km") counts the same as the spaced form ("of 2", "5 km"): split letter/digit
-        // boundaries on both sides before comparing, so fixing a missing space is not "changing a number".
         let lowered = digitized(text).lowercased()
             .replacingOccurrences(of: #"(?<=\p{L})(?=\d)|(?<=\d)(?=\p{L})"#, with: " ", options: .regularExpression)
         return quantity.matches(in: lowered, range: NSRange(lowered.startIndex..., in: lowered)).compactMap { match in

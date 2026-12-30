@@ -1,8 +1,6 @@
 // Flow: one warm llama-server per (binary, model), shared by Opt+1's typo fixer, the review editor and the general
 // dictation cleaner. Also the pidfiles that let the next Flow launch clear up servers a crashed Flow left behind.
 //
-// Why (28 Nov 2026): Opt+1 (Ornith 9B) and the general cleaner each loaded the same 5.8 GB weights, and a 32 GB Mac
-// refused the second load 15 times ("not enough free memory") while two copies were resident.
 //
 // Claims: each client names its role ("opt1", "review", "general") and how long the server stays warm for it after
 // its last use. The server stops once no role claims it, or once nothing has used it for the longest idle time any
@@ -18,6 +16,10 @@ import Foundation
 
 actor SharedLocalLlamaServer {
     static let shared = SharedLocalLlamaServer()
+    private let plannerDirectory: URL
+    init(plannerDirectory: URL = SharedLocalLlamaServer.runDirectory) {
+        self.plannerDirectory = plannerDirectory
+    }
 
     /// Parallel slots per server. Opt+1 sends up to three chunks at once; the other clients send one request.
     static let slots = 3
@@ -105,13 +107,54 @@ actor SharedLocalLlamaServer {
 
     // MARK: Clients
 
+    /// The planner owns this process. Never put it in running, reap it or stop it on release.
+    static func plannerRecord(_ data: Data, filename: String, model: String) -> (pid: pid_t, port: Int)? {
+        guard let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let raw = info["model"] as? String, path(URL(fileURLWithPath: raw)) == model,
+              let child = pid(info["childPid"]), pid(info["wrapperPid"]) == child,
+              let port = info["port"] as? Int, (1024...65535).contains(port),
+              filename == "llama-minicpm5-\(port).pid" else { return nil }
+        return (child, port)
+    }
+
+    private static func plannerPort(key: Key, role: String, directory: URL) async -> Int? {
+        guard role == "opt1" || role == "review",
+              key.binary.hasSuffix("/flow-mlx-server"), key.model.lowercased().contains("minicpm5"),
+              let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        else { return nil }
+        for file in files where file.lastPathComponent.hasPrefix("llama-minicpm5-") && file.pathExtension == "pid" {
+            guard let data = try? Data(contentsOf: file),
+                  let record = plannerRecord(data, filename: file.lastPathComponent, model: key.model),
+                  isAlive(record.pid), let cmd = commandLine(of: record.pid),
+                  cmd.contains("mlx-dspark serve "), cmd.contains("--host 127.0.0.1 "),
+                  (cmd + " ").contains("--port \(record.port) ") else { continue }
+            var req = URLRequest(url: URL(string: "http://127.0.0.1:\(record.port)/health")!)
+            req.timeoutInterval = 0.6
+            guard let (body, response) = try? await healthSession.data(for: req),
+                  (response as? HTTPURLResponse)?.statusCode == 200,
+                  response.url == req.url,
+                  let h = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  h["status"] as? String == "ok", let target = h["target"] as? String,
+                  path(URL(fileURLWithPath: target)) == key.model,
+                  (h["context_window"] as? Int ?? 0) >= 12288,
+                  isAlive(record.pid), (try? Data(contentsOf: file)) == data else { continue }
+            return record.port
+        }
+        return nil
+    }
+
     /// The port of a ready server for these weights, or nil. Claims the server for `role` either way, so it is kept warm
     /// for `idleSeconds` after its last use. Never starts a server.
     func readyPort(binary: URL, model: URL, role: String, idleSeconds: Double,
-                   onStop: (@Sendable () -> Void)? = nil) -> Int? {
+                   onStop: (@Sendable () -> Void)? = nil) async -> Int? {
         let key = Key(binary: Self.path(binary), model: Self.path(model))
         claim(role: role, Claim(key: key, idleSeconds: idleSeconds, onStop: onStop))
-        guard let entry = running[key], entry.ready else { return nil }
+        guard let entry = running[key], entry.ready else {
+            guard running[key] == nil, starts[key] == nil,
+                  let port = await Self.plannerPort(key: key, role: role, directory: plannerDirectory),
+                  claims[role]?.key == key, running[key] == nil else { return nil }
+            return port
+        }
         entry.lastUse = ContinuousClock.now
         return entry.port
     }
@@ -124,6 +167,19 @@ actor SharedLocalLlamaServer {
         claim(role: role, Claim(key: key, idleSeconds: idleSeconds, onStop: onStop))
         if let entry = running[key], entry.ready {
             entry.lastUse = ContinuousClock.now
+            return .success(Endpoint(port: entry.port, freshlyStarted: false))
+        }
+        if let pending = starts[key] {
+            return await pending.value.map { Endpoint(port: $0.port, freshlyStarted: false) }
+        }
+        if let port = await Self.plannerPort(key: key, role: role, directory: plannerDirectory) {
+            guard claims[role]?.key == key else { return .failure(.cancelled) }
+            return .success(Endpoint(port: port, freshlyStarted: false))
+        }
+        // Another client can complete or start an acquisition during the health check.
+        guard claims[role]?.key == key else { return .failure(.cancelled) }
+        if let entry = running[key], entry.ready {
+            entry.lastUse = .now
             return .success(Endpoint(port: entry.port, freshlyStarted: false))
         }
         if let pending = starts[key] {
@@ -318,17 +374,26 @@ actor SharedLocalLlamaServer {
             armIdle(key, after: idle - quiet)
             return
         }
-        if claims["plan"]?.key == key {
-            // Plan sends HTTP requests directly. Its active token generation is not reflected in lastUse.
+        if Self.needsPlanSlotCheck(modelPath: key.model, hasPlanClaim: claims["plan"]?.key == key) {
+            // Plan can borrow an Opt+1 server through its pidfile without acquiring a "plan"
+            // claim. Its direct HTTP prefill and generation never touch the actor's lastUse.
             let previousUse = entry.lastUse
             let idleSlots = await Self.planSlotsIdle(port: entry.port)
             guard running[key] === entry, entry.ready else { return }
             if entry.lastUse != previousUse || idleSlots != true {
-                armIdle(key, after: 60)
+                // A busy slot is positive evidence of use. Give follow-up turns the same
+                // warm interval as a local call. Unknown status retries without refreshing it.
+                if idleSlots == false { entry.lastUse = ContinuousClock.now }
+                armIdle(key, after: idleSlots == false ? idleSeconds(for: key) : 60)
                 return
             }
         }
         await stopServer(key, reason: "idle")
+    }
+
+    static func needsPlanSlotCheck(modelPath: String, hasPlanClaim: Bool) -> Bool {
+        // Check the whole path since a resolved Hugging Face snapshot ends in a hash.
+        hasPlanClaim || modelPath.lowercased().contains("minicpm5")
     }
 
     private static func planSlotsIdle(port: Int) async -> Bool? {
@@ -424,10 +489,9 @@ actor SharedLocalLlamaServer {
         return WatchedProcess(process: process, pidfile: pidfile)
     }
 
-    /// One pipe for every wrapper Flow starts. Flow holds the write end and never writes to it or closes it, so
-    /// the read end, a wrapper's stdin, reaches end-of-file at the moment Flow is gone, however it went. A wrapper
-    /// waits on that in the kernel. It used to ask "is Flow alive?" by starting `/bin/sleep` twice a second per
-    /// server, all day: about 18,000 short processes an hour with the usual three servers warm.
+    /// One pipe for every wrapper Flow starts. Flow holds the write end and never writes to it or closes it, so the
+    /// read end, a wrapper's stdin, reaches end-of-file at the moment Flow is gone, however it went. A wrapper waits
+    /// on that in the kernel.
     static let lifeline: Pipe = {
         let pipe = Pipe()
         // Not inherited by anything else Flow starts: a stray holder of the write end would keep servers alive.
@@ -550,9 +614,7 @@ actor SharedLocalLlamaServer {
 
     // MARK: Flags
 
-    /// The speculative-decoding flags for Ornith, kept in this one place for the Phase 3 check: draft-mtp with three
-    /// drafts (default) when this llama-server build knows that mode, else the n-gram lookup Opt+1 used before
-    /// 28 Nov 2026. `voice.opt1SpecType` = "none" or "ngram-simple" overrides it for an A/B test.
+    /// `voice.opt1SpecType` = "none" or "ngram-simple" overrides it for an A/B test.
     static func ornithSpecArguments(binary: URL) -> [String] {
         switch UserDefaults.standard.string(forKey: specTypeKey) ?? "draft-mtp" {
         case "none":
@@ -566,12 +628,9 @@ actor SharedLocalLlamaServer {
 
     /// PURE's `voice.cleanupSpecType`: "ngram-simple" (default) or "none".
     static let cleanupSpecTypeKey = "voice.cleanupSpecType"
-    /// Dictation cleanup mostly repeats its input, so the server guesses the next words from the prompt and the
-    /// model checks a run of them in one pass. Every guess is verified, so the reply is the same text: 130 of
-    /// 130 replayed dictations were identical across three runs, and dictations over 20 words came back 15 to
-    /// 35% sooner (M1 Max under other load, 3 Dec 2026; the same request timed both ways, with a repeat of the
-    /// baseline to show drift: `bench/cleanup-speed/server_speed.py`). Long dictations were the ones that
-    /// missed the cleanup deadline and were pasted with rules only.
+    /// Dictation cleanup mostly repeats its input, so the server guesses the next words from the prompt and the model
+    /// checks a run of them in one pass. Long dictations were the ones that missed the cleanup deadline and were
+    /// pasted with rules only.
     static let cleanupNgramArguments = ["--spec-type", "ngram-simple", "--spec-ngram-simple-size-n", "2",
                                         "--spec-ngram-simple-size-m", "12"]
 

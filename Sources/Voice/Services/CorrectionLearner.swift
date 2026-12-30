@@ -1,6 +1,5 @@
 // CorrectionLearner.swift
 //
-// Wispr-Flow-style "learn from correction" dictionary.
 //
 // When VOICE auto-pastes a transcript and the user immediately fixes a
 // misheard word right there in the text field (e.g. ASR wrote "Diatype" as
@@ -22,13 +21,8 @@
 //      feeds ASR boosting via UserDictionary → CombinedDictionary, and the
 //      polish vocab via ProperNounVocabulary) and surfaced via a toast.
 //
-// 22 Nov 2026 (autodict): the evidence now goes to AutoDictionary, which keeps
-// heard -> written with examples, counts and dates, and routes names, misspellings
-// and misheard phrases to the right place. The read-back changed too: the field is
-// read right after the verified paste, and only what changed inside the pasted text
-// counts. The old alignment matched a short paste against earlier text in the same
-// field and queued "Smaller", "empty", "start" and "pale" as corrections he never
-// made. Opt+1 results he keeps are evidence; Opt+1 Undo is negative evidence.
+// The read-back changed too: the field is read right after the verified paste, and only what changed inside the
+// pasted text counts.
 //
 // GUARDRAILS (AutoDictionary.classify + editedSpan): never crash on denied /
 // stale AX, never learn when the field was cleared, skip common English
@@ -48,7 +42,7 @@ final class CorrectionLearner {
 
     /// Read-backs after a paste: a quick fix, then a slower one. Each reads twice, a moment apart, and
     /// only a field that stopped changing counts (a half-typed word is not a correction).
-    private let checkDelays: [TimeInterval] = [8, 30]
+    private let checkDelays: [TimeInterval] = [8, 30, 120]
     private let settleDelay: TimeInterval = 1.5
     /// An Opt+1 result still in the field after this long, and not undone, counts as kept.
     private let keepDelay: TimeInterval = 30
@@ -88,6 +82,12 @@ final class CorrectionLearner {
         guard AXIsProcessTrusted(), snapshot.focusedElement != nil else { return }
         let trimmed = pastedText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 3 else { return }
+        // A new dictation used to cancel the previous paste's check outright, so a fix made after the
+        // last check (or during a 30 s gap) was lost. Read the old field once more before replacing it;
+        // runCheck's signature dedupe makes a repeat check harmless.
+        if let old = pending, let current = paster.currentText(of: old.snapshot) {
+            runCheck(current: current)
+        }
         checkTask?.cancel()
         pending = nil
         // The paste is verified, so the field now holds it: this is the baseline every edit is read against.
@@ -130,7 +130,7 @@ final class CorrectionLearner {
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard !Task.isCancelled, let self else { return }
             self.keepTasks[diffID] = nil
-            // Still there: he kept it. (Changed or gone: no evidence either way.)
+            // (Changed or gone: no evidence either way.)
             guard let field = self.paster.currentText(of: target),
                   Self.uniqueLiteralPasteRange(in: field, pasted: text) == range else { return }
             self.report(self.dictionary.observe(before: original, after: polished, source: .opt1Kept, operation: diffID))
@@ -154,8 +154,12 @@ final class CorrectionLearner {
         guard var state = pending else { return }
         // Field cleared (or emptied) → never learn.
         guard !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, current != state.baseline else { return }
-        // Do not learn when the paste is ambiguous or the change could be outside it.
-        guard let range = state.exactPastedRange,
+        // Do not learn when the change could be outside the paste. The unique-literal range is best;
+        // when the same text also occurs elsewhere in the field it is nil, so fall back to the
+        // backwards-found range track() recorded (the last occurrence, where the paste landed).
+        // editedSpan/correctedPaste still refuse any change outside that range.
+        let range = state.exactPastedRange ?? state.pastedRange
+        guard
               let correction = Self.correctedPaste(baseline: state.baseline, pasted: state.pasted,
                                                    pastedRange: range, current: current),
               let edit = Self.editedSpan(baseline: state.baseline, pastedRange: range, current: current) else { return }
@@ -217,9 +221,7 @@ final class CorrectionLearner {
         return correction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : String(correction)
     }
 
-    /// The words he changed inside the pasted text: the baseline and the current field share a prefix and
-    /// a suffix; what is between them must lie inside the paste. Edits elsewhere, typing after the paste,
-    /// or a new paste give nil. Both sides are widened to whole words.
+    /// Edits elsewhere, typing after the paste, or a new paste give nil. Both sides are widened to whole words.
     nonisolated static func editedSpan(baseline: String, pastedRange: NSRange, current: String) -> (before: String, after: String)? {
         let a = Array(baseline.utf16), b = Array(current.utf16)
         var p = 0
@@ -253,7 +255,7 @@ final class CorrectionLearner {
             switch event.change {
             case .promoted:
                 Telemetry.log("vocab.learned", properties: ["kind": event.kind.rawValue])
-                print("[VOICE-CORRECTION] learned a \(event.kind.rawValue) from the user's fixes")
+                print("[VOICE-CORRECTION] learned a \(event.kind.rawValue) from your fixes")
                 onWordLearned?(event.written)
             case .removed:
                 Telemetry.log("vocab.unlearned", properties: ["kind": event.kind.rawValue])

@@ -25,11 +25,13 @@ enum PillBackdropPolicy {
         case snapshot
     }
 
+    static func canReuse(crop: CGRect, scale: CGFloat, age: Double, destination: CGRect, destinationScale: CGFloat) -> Bool {
+        crop == destination && scale == destinationScale && age >= 0 && age < 8
+    }
+
     /// Frames a second while the pill is open or working.
     static let activeFps = 30
-    /// Frames a second while it rests. The resting pill is a few points tall, so a slower backdrop reads the
-    /// same, and each frame costs a screen read-back plus a texture upload: at 30 a second the engine sat at
-    /// about 26% of a core all day whenever anything moved behind the pill (sampled 3 Dec 2026; 5 a second plus a copy-free frame on 3 Dec evening).
+    /// Frames a second while it rests.
     static let restingFps = 5
     /// Frames a second while a nearly opaque skin rests. Jet lets 6% of the picture through a sliver a few
     /// points tall, so nobody can see how fresh it is, and one frame a second costs next to nothing.
@@ -44,6 +46,12 @@ enum PillBackdropPolicy {
 
     /// A kept frame older than this is replaced the next time the pill rests.
     static let staleAfter: TimeInterval = 30
+
+    /// The caller passes the age of the newest frame, or of the stream itself when no frame has arrived yet.
+    static func stalled(age: TimeInterval, fps: Int) -> Bool {
+        let limit = max(3.0, 6.0 / Double(max(fps, 1)))
+        return age > limit
+    }
 
     static func mode(isGlass: Bool, isShown: Bool, resting: Bool, hasFrame: Bool, frameAge: TimeInterval,
                      tucked: Bool = false) -> Mode {
@@ -106,19 +114,118 @@ final class PillBackdrop: NSObject {
     /// When the pill last changed display, until the new display's first frame arrives (timed in events.jsonl).
     @ObservationIgnored private var switchedAt: CFTimeInterval?
 
+    @ObservationIgnored private var recent: [CGDirectDisplayID: (PillBackdropFrame, CFTimeInterval, CGRect)] = [:]
+    @ObservationIgnored private var preview: Task<Void, Never>?
+    @ObservationIgnored private var previewDisplay: CGDirectDisplayID?
+    @ObservationIgnored private var retry: Task<Void, Never>?
+    @ObservationIgnored private var desiredFPS = 0
+    @ObservationIgnored private var frameCrop = CGRect.zero
+    @ObservationIgnored private var retries = 0
     private enum Wanted { case off, live, snapshot }
+
+    func cancelPreview() {
+        preview?.cancel()
+        preview = nil
+        previewDisplay = nil
+    }
+
+    /// One destination crop during the existing pointer dwell. Never keep a second stream running.
+    func anticipate(screen: NSScreen, rect: CGRect) {
+        guard wanted == .live, available, !rect.isEmpty,
+              let next = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
+              next != displayID, next != previewDisplay, CGPreflightScreenCaptureAccess() else { return }
+        cancelPreview()
+        // A list without this display used to start a full window-list read each time; the gate now reads at most
+        // once in flight, on-screen only, and backs off a missing display.
+        guard let content = Self.lists.usable(for: next)?.content,
+              let display = content.displays.first(where: { $0.displayID == next }),
+              let me = content.applications.first(where: { $0.processID == ProcessInfo.processInfo.processIdentifier })
+        else { Self.lists.prefetch(for: next, reason: "anticipate"); return }
+        let filter = SCContentFilter(display: display, excludingApplications: [me], exceptingWindows: [])
+        let config = Self.configuration(rect: rect, screen: screen, fps: 30)
+        let scale = screen.backingScaleFactor
+        let requested = CACurrentMediaTime()
+        previewDisplay = next
+        preview = Task { @MainActor [weak self] in
+            defer { if !Task.isCancelled { self?.previewDisplay = nil; self?.preview = nil } }
+            guard !Task.isCancelled, let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config),
+                  !Task.isCancelled, let self, self.wanted == .live, CACurrentMediaTime() - requested < 0.8,
+                  image.width == config.width, image.height == config.height else { return }
+            let luma = await Task.detached(priority: .userInitiated) {
+                Output.averageLuma(CIImage(cgImage: image), context: Output.previewContext)
+            }.value
+            guard !Task.isCancelled, self.wanted == .live else { return }
+            let still = PillBackdropFrame(image: image, luma: luma,
+                                          scale: scale, displayID: next)
+            let now = CACurrentMediaTime()
+            if self.displayID == next {
+                guard self.captured == rect, self.switchedAt != nil, self.frameAt < requested else { return }
+                self.frame = still
+                self.frameCrop = rect
+                self.frameAt = now
+                self.noteReady("preview")
+            } else {
+                self.recent[next] = (still, now, rect)
+            }
+        }
+    }
+
+    private func noteReady(_ path: String) {
+        guard let at = switchedAt else { return }
+        switchedAt = nil
+        Telemetry.log("pill.backdrop.switch", properties: [
+            "ms": Int(((CACurrentMediaTime() - at) * 1000).rounded()), "list": path])
+    }
+
+    func resetDisplays() {
+        stop()
+        displayID = nil
+        // One settled read follows the burst of changes.
+        Self.lists.displaysChanged()
+    }
 
     /// ScreenCaptureKit binds a stream to its original display. Updating the source rectangle
     /// alone would crop that old display with coordinates from the destination.
     func prepareForDisplay(of window: NSWindow) {
         let next = window.screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
         guard next != displayID else { return }
+        let now = CACurrentMediaTime()
+        recent = recent.filter { now - $0.value.1 < 8 }
+        if let old = displayID, let frame, frame.displayID == old, !frameCrop.isEmpty {
+            recent[old] = (frame, frameAt, frameCrop)
+        }
         halt()
-        // 5 Dec 2026 ("the glass takes about a second on the other monitor"): the last frame stays until the new
-        // display's first one arrives, so the pill fades in as glass instead of the flat fallback. `frameAge` treats it
-        // as stale, so a resting pill still takes a fresh snapshot.
-        if displayID != nil, frame != nil { switchedAt = CACurrentMediaTime() } else { frame = nil }
+        retries = 0
+        if next != previewDisplay { cancelPreview() }
+        captured = window.frame
+        switchedAt = displayID == nil ? nil : now
+        // Never show another monitor's pixels. A rapid return can reuse the same crop.
+        if let next, let cached = recent.removeValue(forKey: next), PillBackdropPolicy.canReuse(
+            crop: cached.2, scale: cached.0.scale, age: now - cached.1, destination: window.frame,
+            destinationScale: window.backingScaleFactor) {
+            frame = cached.0
+            frameAt = cached.1
+            frameCrop = cached.2
+            noteReady("cached")
+        } else { frame = nil }
+        if recent.count > 2, let oldest = recent.min(by: { $0.value.1 < $1.value.1 }) { recent[oldest.key] = nil }
         displayID = next
+    }
+
+    /// When the current stream started; the stall watchdog measures from here until a frame lands.
+    @ObservationIgnored private var streamStartedAt: CFTimeInterval = 0
+
+    /// Restarts a live stream that stopped delivering frames (see `PillBackdropPolicy.stalled`).
+    /// Cheap when healthy: one age check. Called from `follow` and from the panel's pointer timer,
+    /// so a stall is caught even while the pill just sits there.
+    func watchStall(window: NSWindow) {
+        guard wanted == .live, stream != nil, !starting else { return }
+        let now = CACurrentMediaTime()
+        let last = max(frame != nil ? frameAt : streamStartedAt, output?.lastCallbackAt ?? 0)
+        let age = last > 0 ? now - last : 0
+        if PillBackdropPolicy.stalled(age: age, fps: desiredFPS) {
+            recover(window: window, ticket: generation)
+        }
     }
 
     /// Keeps the live capture in step with the panel: where it is, and how lively it should be.
@@ -126,23 +233,56 @@ final class PillBackdrop: NSObject {
         available = CGPreflightScreenCaptureAccess()
         guard available, fps > 0, window.isVisible else { stop(); return }
         wanted = .live
+        desiredFPS = fps
         let rect = window.frame
+        if captured != rect {
+            halt()
+            captured = rect
+            frame = nil
+            retries = 0
+        }
+        // Stalled stream (frames stopped, no error): restart it instead of showing a frozen pane.
+        if stream != nil, !starting {
+            let now = CACurrentMediaTime()
+            let last = max(frame != nil ? frameAt : streamStartedAt, output?.lastCallbackAt ?? 0)
+            let age = last > 0 ? now - last : 0
+            if PillBackdropPolicy.stalled(age: age, fps: fps) {
+                recover(window: window, ticket: generation)
+                return
+            }
+        }
         if stream == nil {
             guard !starting else { return }
-            start(window: window, rect: rect, fps: fps)
+            let initial = frame == nil ? max(PillBackdropPolicy.activeFps, fps) : fps
+            start(window: window, rect: rect, fps: initial)
             return
         }
-        guard rect != captured || fps != self.fps else { return }
-        captured = rect
+        guard fps != self.fps, let screen = window.screen else { return }
         self.fps = fps
-        guard let screen = window.screen else { return }
-        let config = Self.configuration(rect: rect, screen: screen, fps: fps)
-        stream?.updateConfiguration(config) { _ in }
+        let ticket = generation
+        stream?.updateConfiguration(Self.configuration(rect: rect, screen: screen, fps: fps)) { [weak self, weak window] error in
+            guard error != nil else { return }
+            Task { @MainActor in
+                guard let self, let window else { return }
+                self.recover(window: window, ticket: ticket)
+            }
+        }
+    }
+
+    private func recover(window: NSWindow, ticket: Int) {
+        guard ticket == generation, wanted == .live, retries < 2 else { return }
+        let rate = desiredFPS
+        retries += 1
+        halt()
+        Self.lists.discard()
+        follow(window: window, fps: rate)
     }
 
     /// Resting pill: stop the live stream but keep the last frame, so the glass keeps its backdrop.
     func hold() {
         wanted = .off
+        cancelPreview()
+        retries = 0
         halt()
     }
 
@@ -158,11 +298,16 @@ final class PillBackdrop: NSObject {
     /// Turns the capture off and forgets the frame (skin is flat, or the pill is hidden).
     func stop() {
         wanted = .off
+        cancelPreview()
+        retries = 0
         halt()
         frame = nil
+        recent.removeAll()
+        switchedAt = nil
     }
 
     private func halt() {
+        retry?.cancel(); retry = nil
         generation += 1
         starting = false
         stream?.stopCapture { _ in }
@@ -182,32 +327,26 @@ final class PillBackdrop: NSObject {
         starting = true
         let id = CGWindowID(window.windowNumber)
         let ticket = generation
-        Task { @MainActor in
+        if wanted == .live, retries < 2 {
+            retry = Task { @MainActor [weak self, weak window] in
+                try? await Task.sleep(for: .milliseconds(1200))
+                guard !Task.isCancelled, let self, let window else { return }
+                self.recover(window: window, ticket: ticket)
+            }
+        }
+        Task { @MainActor [self, window] in
             defer { if generation == ticket { starting = false } }
-            // All windows, not only on-screen ones: a stream started a beat before the panel was ordered in found no
-            // panel to leave out, so the glass refracted its own icons ("XXX" for the cancel cross, 30 Nov 2026).
-            // The window list is the slow part of a start (about a second the first time). A list kept from launch
-            // is good enough: the filter excludes this whole app, not single windows (3 Dec 2026).
-            // 5 Dec 2026: a kept list of any age is good enough when it has this display and this app, because the
-            // filter only needs those two. It used to expire after 60 s, and a resting pill's stream never restarts, so
-            // nearly every move to the other monitor paid the slow fetch again (about a second without glass).
+            // The gate only hands out a list that names this app (it reads all windows, rarely, when an on-screen
+            // list leaves the app out). The window list is the slow part of a start (about a second the first time).
+            // A start whose read outlasted the 1.2 s retry used to begin a second read.
             let pid = ProcessInfo.processInfo.processIdentifier
             var fromKept = false
             var stream: SCStream?
             var output: Output?
             for attempt in 0..<2 {
-                var fetched: SCShareableContent?
-                if attempt == 0, let kept = Self.kept,
-                   kept.content.displays.contains(where: { $0.displayID == displayID }),
-                   kept.content.applications.contains(where: { $0.processID == pid }) {
-                    fetched = kept.content
-                    fromKept = true
-                    Self.warm()
-                } else {
-                    fromKept = false
-                    fetched = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-                    if let fetched { Self.kept = (fetched, CACurrentMediaTime()) }
-                }
+                let readsBefore = Self.lists.reads
+                let fetched = await Self.lists.list(for: displayID, reason: attempt == 0 ? "start" : "start-retry")?.content
+                fromKept = Self.lists.reads == readsBefore
                 guard let content = fetched,
                       generation == ticket, wanted != .off,
                       let display = content.displays.first(where: { $0.displayID == displayID }) else { return }
@@ -221,21 +360,29 @@ final class PillBackdrop: NSObject {
                 }
                 let config = Self.configuration(rect: rect, screen: screen, fps: fps)
                 let path = fromKept ? "kept" : "fetched"
-                let made = Output { [weak self] image, luma in
+                let made = Output(stopped: { [weak self, weak window] in
+                    Task { @MainActor in
+                        guard let self, let window else { return }
+                        self.recover(window: window, ticket: ticket)
+                    }
+                }) { [weak self, weak window] image, luma in
                     Task { @MainActor in
                         guard let self, self.generation == ticket, self.wanted != .off else { return }
+                        if self.retry != nil, let window, self.stream != nil, self.desiredFPS != self.fps {
+                            self.follow(window: window, fps: self.desiredFPS)
+                        }
+                        self.retry?.cancel()
+                        self.retry = nil
+                        self.retries = 0
+                        self.frameCrop = rect
                         self.frame = PillBackdropFrame(image: image, luma: luma,
                                                        scale: screen.backingScaleFactor, displayID: displayID)
                         self.frameAt = CACurrentMediaTime()
-                        if let at = self.switchedAt {
-                            self.switchedAt = nil
-                            Telemetry.log("pill.backdrop.switch", properties: [
-                                "ms": Int(((self.frameAt - at) * 1000).rounded()), "list": path])
-                        }
+                        self.noteReady(path)
                         self.finishSnapshotIfDone()
                     }
                 }
-                let candidate = SCStream(filter: filter, configuration: config, delegate: nil)
+                let candidate = SCStream(filter: filter, configuration: config, delegate: made)
                 do {
                     try candidate.addStreamOutput(made, type: .screen, sampleHandlerQueue: Output.queue)
                     try await candidate.startCapture()
@@ -245,35 +392,33 @@ final class PillBackdrop: NSObject {
                 } catch {
                     PillDebugLog.write("backdrop capture failed (\(path)): \(error.localizedDescription)")
                     // A kept list from before a display was reconnected can name a display that is gone: read it again once.
-                    if fromKept { Self.kept = nil; continue }
+                    if attempt == 0, generation == ticket { Self.lists.discard(); continue }
                     return
                 }
             }
             guard let stream, let output else { return }
             // Asked to stop while this was starting: shut it down instead of keeping it.
-            guard generation == ticket, wanted != .off else { stream.stopCapture { _ in }; return }
+            guard generation == ticket, wanted != .off else { try? await stream.stopCapture(); return }
             self.stream = stream
             self.output = output
             self.captured = rect
             self.fps = fps
+            self.streamStartedAt = CACurrentMediaTime()
+            // A hover or recording may have begun while startCapture was suspended.
+            if wanted == .live, desiredFPS != fps, retry == nil { follow(window: window, fps: desiredFPS) }
             self.finishSnapshotIfDone()
         }
     }
 
-    private static var kept: (content: SCShareableContent, at: CFTimeInterval)?
-    private static var warming = false
+    static let lists = PillWindowListGate<PillShareableList> { onScreenOnly in
+        await PillShareableList.read(onScreenOnly: onScreenOnly)
+    }
 
-    /// Reads the window list ahead of time (launch, screen change, after each start) so a glass pill has its
-    /// backdrop on its first frame instead of about a second later.
+    /// Reads the window list ahead of time (launch) so a glass pill has its backdrop on its first frame instead of a
+    /// beat later. Goes through the gate: nothing happens while a read is in flight or one began under 2 s ago.
     static func warm() {
-        guard CGPreflightScreenCaptureAccess(), !warming else { return }
-        warming = true
-        Task { @MainActor in
-            defer { warming = false }
-            if let c = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) {
-                kept = (c, CACurrentMediaTime())
-            }
-        }
+        guard CGPreflightScreenCaptureAccess() else { return }
+        lists.prefetch(reason: "warm")
     }
 
     /// Captures the panel's rectangle on its display at the display's pixel density.
@@ -293,27 +438,42 @@ final class PillBackdrop: NSObject {
     }
 
     /// Turns frames into images off the main thread; brightness is measured twice a second.
-    private final class Output: NSObject, SCStreamOutput, @unchecked Sendable {
+    private final class Output: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
         static let queue = DispatchQueue(label: "flow.pill.backdrop", qos: .userInteractive)
-        private let context = CIContext(options: [.cacheIntermediates: false])
+        static let previewContext = CIContext(options: [.cacheIntermediates: false])
         private let deliver: (CGImage, Double) -> Void
         private var luma = 0.5
         private var lastLuma: CFTimeInterval = 0
+        private let heartbeatLock = NSLock()
+        private var _lastCallbackAt: CFTimeInterval = 0
+        var lastCallbackAt: CFTimeInterval {
+            heartbeatLock.lock()
+            defer { heartbeatLock.unlock() }
+            return _lastCallbackAt
+        }
 
-        init(deliver: @escaping (CGImage, Double) -> Void) { self.deliver = deliver }
+        private let stopped: () -> Void
+        init(stopped: @escaping () -> Void, deliver: @escaping (CGImage, Double) -> Void) {
+            self.stopped = stopped
+            self.deliver = deliver
+        }
+        func stream(_ stream: SCStream, didStopWithError error: Error) { stopped() }
 
         func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-            guard type == .screen, sampleBuffer.isValid, let buffer = sampleBuffer.imageBuffer else { return }
-            // Wrap the captured surface instead of re-rendering it through Core Image: that render was most of the
-            // engine's resting CPU (sampled 3 Dec 2026). The image keeps the buffer alive, which is one of three.
+            guard type == .screen, sampleBuffer.isValid else { return }
+            let now = CACurrentMediaTime()
+            heartbeatLock.lock()
+            _lastCallbackAt = now
+            heartbeatLock.unlock()
+            guard let buffer = sampleBuffer.imageBuffer else { return }
+            // The image keeps the buffer alive, which is one of three.
             var wrapped: CGImage?
             VTCreateCGImageFromCVPixelBuffer(buffer, options: nil, imageOut: &wrapped)
             let image = CIImage(cvPixelBuffer: buffer)
-            guard let cg = wrapped ?? context.createCGImage(image, from: image.extent) else { return }
-            let now = CACurrentMediaTime()
+            guard let cg = wrapped ?? Self.previewContext.createCGImage(image, from: image.extent) else { return }
             if now - lastLuma > 0.5 {
                 lastLuma = now
-                luma = Self.averageLuma(image, context: context)
+                luma = Self.averageLuma(image, context: Self.previewContext)
             }
             deliver(cg, luma)
         }
@@ -353,10 +513,10 @@ extension PillBackdropFrame {
     }
 }
 
-/// `Flow --measure-backdrop OUT.json` (5 Dec 2026): what a display switch costs the glass, per display. "fetched" is a
-/// fresh window-list read plus a stream start to its first frame (the old path once the kept list was a minute old);
-/// "kept" is a stream start on a list already in hand (the new path). Needs Screen Recording, so launch it with
-/// `open -g -n <app> --args --measure-backdrop OUT.json`. Captures a 440x220 patch; nothing is saved but numbers.
+/// "fetched" is a fresh window-list read plus a stream start to its first frame (the old path once the kept list was
+/// a minute old); "kept" is a stream start on a list already in hand (the new path). Needs Screen Recording, so
+/// launch it with `open -g -n <app> --args --measure-backdrop OUT.json`. Captures a 440x220 patch; nothing is saved
+/// but numbers.
 @MainActor enum PillBackdropProbe {
     private final class First: NSObject, SCStreamOutput, @unchecked Sendable {
         var done: CheckedContinuation<Void, Never>?
@@ -400,12 +560,17 @@ extension PillBackdropFrame {
 
     static func run(rounds: Int = 3) async -> [String: Any] {
         guard CGPreflightScreenCaptureAccess() else { return ["error": "no Screen Recording permission"] }
-        var fetches: [Int] = []
+        var fetches: [Int] = [], onScreenFetches: [Int] = []
         var kept: SCShareableContent?
+        var onScreenWindows = -1
         for _ in 0..<3 {
             let t = CACurrentMediaTime()
             kept = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             fetches.append(ms(since: t))
+            let u = CACurrentMediaTime()
+            let onScreen = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            onScreenFetches.append(ms(since: u))
+            onScreenWindows = onScreen?.windows.count ?? -1
         }
         guard let content = kept else { return ["error": "no window list", "fetch_ms": fetches] }
         var rows: [[String: Any]] = []
@@ -424,6 +589,7 @@ extension PillBackdropFrame {
             }
             rows.append(["display": Int(id), "scale": Double(screen.backingScaleFactor), "kept_ms": keptMs, "fetched_ms": fetchedMs])
         }
-        return ["fetch_ms": fetches, "displays": rows]
+        return ["fetch_ms": fetches, "fetch_onscreen_ms": onScreenFetches, "windows_all": content.windows.count,
+                "windows_onscreen": onScreenWindows, "displays": rows]
     }
 }

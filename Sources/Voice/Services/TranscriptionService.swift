@@ -72,6 +72,17 @@ final class TranscriptionService: TranscriptionEngine {
     /// `voice.asrVocabularyBoost`, overridable per instance (replay harness).
     var vocabularyBoostOverride: Bool?
 
+    /// `voice.cohereASR`, overridable per instance (replay harness, tests).
+    var cohereOverride: Bool?
+    /// How long a dictation waits for a Cohere server that is still loading before using Parakeet.
+    var cohereReadyWaitSeconds: TimeInterval = 1.0
+    private var _lastRecognizer: String?
+    /// Which recognizer produced the latest `transcribeFile` result ("cohere-transcribe-2" or a model id).
+    var lastRecognizer: String? {
+        workLock.lock(); defer { workLock.unlock() }
+        return _lastRecognizer
+    }
+
     var hasInFlightTranscription: Bool {
         workLock.lock(); defer { workLock.unlock() }
         return activeTranscriptions > 0
@@ -101,10 +112,8 @@ final class TranscriptionService: TranscriptionEngine {
         loaded && active == 0 && idleFor >= idle
     }
 
-    /// Called when the dictation key goes down. After a few idle minutes the first decode is slower: median
-    /// 195 ms within a minute of the last dictation, 366 to 393 ms after ten minutes or more (266 dictations,
-    /// 25 Nov to 2 Dec 2026). Half a second of silence decoded while he is still speaking pays that cost
-    /// before the key comes up. The decoder is an actor, so a real clip that arrives early simply runs next.
+    /// Called when the dictation key goes down. The decoder is an actor, so a real clip that arrives early simply
+    /// runs next.
     func rewarmIfIdle(after idle: TimeInterval = 120) {
         workLock.lock()
         let manager = batchManager
@@ -336,6 +345,8 @@ final class TranscriptionService: TranscriptionEngine {
         let lease = try claimDecoder()
         defer { releaseDecoder() }
 
+        // Taken here so it is let go on every way out.
+        let ahead = WorkAhead.shared.collect(url)
         let t0 = Date()
         print("[VOICE-TS] transcribeFile() ENTER — \(url.lastPathComponent) at \(t0)")
 
@@ -376,7 +387,7 @@ final class TranscriptionService: TranscriptionEngine {
         var samples: [Float]
         let tReadStart = CFAbsoluteTimeGetCurrent()
         do {
-            samples = try Self.readSamplesAt16kMono(url: url)
+            samples = try Self.readSamplesAnyWay(url: url)
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as AudioReadError {
@@ -395,6 +406,19 @@ final class TranscriptionService: TranscriptionEngine {
         let readMs = (CFAbsoluteTimeGetCurrent() - tReadStart) * 1000
         fputs("[LATENCY] ASR file-read→[Float] (\(samples.count) samples): \(Int(readMs))ms\n", stderr)
         let tDecodeStart = CFAbsoluteTimeGetCurrent()
+
+        // Any miss falls through to the Parakeet-family decode below, unchanged.
+        defer { SpeakerSound.shared.end(url) }
+        if cohereOverride ?? CohereWarmServer.enabled, CohereWarmServer.installed,
+           let cohere = await Self.cohereSegmentsOffPool(samples: samples, readySeconds: cohereReadyWaitSeconds, ahead: ahead,
+                                                         prepare: { SpeakerSound.shared.clean(url, $0, $1) }) {
+            workLock.lock(); _lastVocabularyBoost = nil; _lastRecognizer = CohereWarmServer.shared.recognizerID; workLock.unlock()
+            let elapsed = Date().timeIntervalSince(t0)
+            print("[VOICE-TS] transcribeFile() OK via Cohere in \(String(format: "%.2f", elapsed))s")
+            return cohere
+        }
+        workLock.lock(); _lastRecognizer = activeModelID?.rawValue; workLock.unlock()
+        samples = SpeakerSound.shared.clean(url, samples, 0..<samples.count)
 
         let maxModelSamples = 240_000              // 15s @ 16kHz (FluidAudio limit)
         let safeChunkSamples = 232_000             // ~14.5s — leaves margin under the model cap
@@ -527,6 +551,45 @@ final class TranscriptionService: TranscriptionEngine {
         ]
     }
 
+    /// `cohereSegments` on a GCD thread, so its blocking waits never hold a Swift concurrency thread.
+    static func cohereSegmentsOffPool(samples: [Float], readySeconds: TimeInterval, ahead: SpeechWorkAhead? = nil,
+                                      prepare: @escaping @Sendable ([Float], Range<Int>) -> [Float] = { Array($0[$1]) }) async -> [TranscriptSegment]? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: cohereSegments(samples: samples, readySeconds: readySeconds, ahead: ahead, prepare: prepare))
+            }
+        }
+    }
+
+    /// Cohere's transcript as segments (split at long pauses like the Parakeet path), or nil to fall back.
+    /// Waits up to `readySeconds` for a server that is still loading; the decode itself gets 1.5 s plus 0.1 s
+    /// per second of audio (measured p90 0.68 s on 300 dictations up to 40 s).
+    static func cohereSegments(samples: [Float], readySeconds: TimeInterval, ahead: SpeechWorkAhead? = nil,
+                               prepare: @escaping @Sendable ([Float], Range<Int>) -> [Float] = { Array($0[$1]) }) -> [TranscriptSegment]? {
+        let server = CohereWarmServer.shared
+        let native = server.nativeActive
+        guard server.waitUntilReady(seconds: native || CohereWarmServer.nativeInstalled ? 0 : readySeconds) else {
+            Telemetry.log("cohere.fallback", properties: ["reason": "not-ready"])
+            return nil
+        }
+        let seconds = Double(samples.count) / 16_000
+        var ahead = ahead
+        // The server refuses more than ten minutes at once, and those recordings went to the weaker fallback. In
+        // pieces there is no limit.
+        if native, ahead == nil, seconds > 595 {
+            ahead = SpeechWorkAhead(prepare: prepare, hear: { server.ask(samples: $0, timeout: $1) })
+            ahead?.advance(samples)
+        }
+        let early = native ? ahead?.finish(samples, timeout: CohereWarmServer.nativeBudget) : nil
+        guard let result = early ?? server.transcribe(samples: prepare(samples, 0..<samples.count), timeout: native ? CohereWarmServer.nativeBudget(audioSeconds: seconds) : 1.5 + 0.1 * seconds) else { return nil }
+        Telemetry.log("cohere.used", properties: ["ahead": early == nil ? 0 : ahead?.heard.count ?? 0, "recognizer": server.recognizerID, "ms": Int(result.milliseconds), "seconds": Int(seconds.rounded()),
+                                                  "words": result.words.count])
+        if let split = pauseSplitSegments(text: result.text, words: result.words), split.count > 1 { return split }
+        return [TranscriptSegment(speaker: "Speaker 1", text: result.text, startTime: 0,
+                                  endTime: result.words.last?.end ?? seconds, confidence: 1, suspectWords: nil,
+                                  wordConfidences: result.words.isEmpty ? nil : result.words)]
+    }
+
     /// Words of a decode split at inter-word pauses of `pauseSeconds` or more, each piece with its real span.
     /// Returns nil when the words do not spell the decoded text (boosting or the seam merge rewrote it): the
     /// caller then keeps one segment, so a split never misplaces text.
@@ -537,9 +600,10 @@ final class TranscriptionService: TranscriptionEngine {
         guard compact(words.map(\.word).joined(separator: " ")) == compact(text) else { return nil }
         var groups: [[ASRWordConfidence]] = [[words[0]]]
         for word in words.dropFirst() {
-            // Both ends must be timed to measure a pause. Without them, keep the word in the same piece.
-            if let previousEnd = groups[groups.count - 1].last?.end, let start = word.start,
-               start - previousEnd >= pauseSeconds {
+            // Both ends must be timed to measure a pause. Without them, keep the word in the same piece. The sentence
+            // has to be finished first.
+            if let previous = groups[groups.count - 1].last, let previousEnd = previous.end, let start = word.start,
+               start - previousEnd >= pauseSeconds, let last = previous.word.last, ".!?…".contains(last) {
                 groups.append([word])
             } else {
                 groups[groups.count - 1].append(word)
@@ -595,31 +659,6 @@ final class TranscriptionService: TranscriptionEngine {
 
     // MARK: - Boundary-fix helpers (see [VOICE-MERGE] block above)
 
-    /// Legacy fallback path — exactly the pre-fix behaviour. Only invoked
-    /// when our own audio-file reader can't decode the file. Keeps Voice
-    /// resilient on weird inputs (e.g. orphan recovery on a half-written
-    /// .caf where the AVAudioFile path errors out).
-    private func transcribeFile_legacyURL(
-        url: URL,
-        manager: AsrManager,
-        t0: Date
-    ) async throws -> [TranscriptSegment] {
-        var decoderState = TdtDecoderState.make(decoderLayers: batchDecoderLayerCount)
-        let result = try await manager.transcribe(url, decoderState: &decoderState, language: nil)
-        let trimmed = result.text.trimmingCharacters(in: .whitespaces)
-        let elapsed = Date().timeIntervalSince(t0)
-        print("[VOICE-TS] transcribeFile() OK (legacy URL path) → (\(trimmed.count) chars) in \(String(format: "%.2f", elapsed))s")
-        guard !trimmed.isEmpty else { return [] }
-        return [TranscriptSegment(
-            speaker: "Speaker 1",
-            text: trimmed,
-            startTime: 0,
-            endTime: result.duration,
-            confidence: result.confidence,
-            suspectWords: nil
-        )]
-    }
-
     /// Hard limit bounds the retained 16 kHz Float array to about 660 MiB.
     /// Source audio is never deleted when conversion is refused.
     static let maxAudioDurationSeconds: Double = 3 * 60 * 60
@@ -647,7 +686,75 @@ final class TranscriptionService: TranscriptionEngine {
               (1...32).contains(channels), frameCount >= 0 else { throw AudioReadError.invalidFormat }
         let seconds = Double(frameCount) / rate
         guard seconds.isFinite, seconds <= maxAudioDurationSeconds else { throw AudioReadError.tooLong }
+        // Exact at the capture rate.
+        if rate == 16_000 { return Int(frameCount) }
         return Int((seconds * 16_000).rounded(.up))
+    }
+
+    /// Every way to get the sound out of a saved recording, best first.
+    static func readSamplesAnyWay(
+        url: URL,
+        readers: [(URL) throws -> [Float]] = [
+            { try readSamplesAt16kMono(url: $0) },
+            { try readSamplesAt16kMono(url: $0, useNativeCAF: false) },
+            { try readRawCaptureCAF(url: $0) }
+        ]
+    ) throws -> [Float] {
+        var first: Error?
+        for (index, read) in readers.enumerated() {
+            do {
+                let samples = try read(url)
+                if index > 0 { Telemetry.signal("audio.read_rescued", "reader_\(index)", ["samples": samples.count]) }
+                return samples
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch AudioReadError.tooLong {
+                throw AudioReadError.tooLong
+            } catch {
+                if first == nil { first = error }
+            }
+        }
+        throw first ?? AudioReadError.invalidFormat
+    }
+
+    /// The samples of one of Flow's own captures (16 kHz mono Float32) without Core Audio. It also reads a file
+    /// that was never closed properly, whose data size is still unknown.
+    /// `from`: the first sample wanted, for a recording that is followed while it grows.
+    static func readRawCaptureCAF(url: URL, from first: Int = 0) throws -> [Float] {
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        func bigEndian(_ offset: Int, _ bytes: Int) -> UInt64? {
+            guard offset >= 0, offset + bytes <= data.count else { return nil }
+            return data[offset..<(offset + bytes)].reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
+        }
+        guard bigEndian(0, 4) == 0x63616666 else { throw AudioReadError.invalidFormat }   // "caff"
+        var offset = 8
+        var littleEndian: Bool?
+        while let kind = bigEndian(offset, 4), let rawSize = bigEndian(offset + 4, 8) {
+            let start = offset + 12
+            let size = Int64(bitPattern: rawSize)
+            if kind == 0x64657363 {   // "desc"
+                guard let rate = bigEndian(start, 8), Double(bitPattern: rate) == 16_000,
+                      bigEndian(start + 8, 4) == 0x6C70636D,   // "lpcm"
+                      let flags = bigEndian(start + 12, 4), flags & 1 == 1,
+                      bigEndian(start + 24, 4) == 1, bigEndian(start + 28, 4) == 32
+                else { throw AudioReadError.invalidFormat }
+                littleEndian = flags & 2 == 2
+            } else if kind == 0x64617461, let littleEndian {   // "data", after a 4-byte edit count
+                let end = size < 4 ? data.count : min(data.count, start + Int(min(size, Int64(data.count))))
+                let count = max(0, end - start - 4) / 4
+                guard count <= Int(maxAudioDurationSeconds * 16_000) else { throw AudioReadError.tooLong }
+                return data.withUnsafeBytes { raw in
+                    (min(max(0, first), count)..<count).map { index in
+                        let bits = raw.loadUnaligned(fromByteOffset: start + 4 + index * 4, as: UInt32.self)
+                        let value = Float(bitPattern: littleEndian ? UInt32(littleEndian: bits) : UInt32(bigEndian: bits))
+                        return value.isFinite ? value : 0
+                    }
+                }
+            }
+            guard size >= 0, size < Int64(data.count) else { break }
+            offset = start + Int(size)
+        }
+        throw AudioReadError.invalidFormat
     }
 
     /// Decode in bounded input/output blocks. Only the final mono array grows

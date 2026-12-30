@@ -1,9 +1,8 @@
 // VOICE — Last finished dictation, kept in memory only.
 // ============================================================
-// Backs Control+Command+V ("paste last transcript"). Owned by AppDelegate and
-// updated at the single place where a dictation's final text is decided, so
-// the value is the text that was (or was meant to be) pasted. Not persisted:
-// it is lost on quit, by design, to keep transcripts off disk here.
+// Owned by AppDelegate and updated at the single place where a dictation's final text is decided, so the value is the
+// text that was (or was meant to be) pasted. Not persisted: it is lost on quit, by design, to keep transcripts off
+// disk here.
 // ============================================================
 
 import Foundation
@@ -11,7 +10,6 @@ import Foundation
 struct LastTranscriptStore {
     /// The most recent non-empty final text. Empty or whitespace-only results never replace it.
     private(set) var text: String?
-    /// What the speaker said before polish, for Control+Command+Z ("use what I said").
     private(set) var raw: String?
     /// True once the raw text has replaced the polish, so a second press does nothing.
     private(set) var swappedToRaw = false
@@ -26,6 +24,20 @@ struct LastTranscriptStore {
         raw = (r.isEmpty || rawText == finalText) ? nil : rawText
         swappedToRaw = false
         rememberedAt = Date()
+        pastedAt = nil
+        pastedApp = nil
+    }
+
+    private(set) var pastedAt: Date?
+    private(set) var pastedApp: String?
+
+    mutating func markPasted(app: String?, now: Date = Date()) { pastedApp = app; pastedAt = app == nil ? nil : now }
+    mutating func markUndone() { pastedAt = nil; pastedApp = nil }
+
+    func canUndoPaste(isRecording: Bool, frontApp: String?, sinceTyping: TimeInterval, now: Date = Date()) -> Bool {
+        guard !isRecording, let at = pastedAt, let app = pastedApp, app == frontApp else { return false }
+        let age = now.timeIntervalSince(at)
+        return age >= 0 && age <= Self.useRawWindow && sinceTyping >= age
     }
 
     mutating func markSwappedToRaw() { swappedToRaw = true; if let raw { text = raw } }

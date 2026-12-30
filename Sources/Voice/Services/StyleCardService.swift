@@ -63,20 +63,6 @@ final class StyleCardService {
         cardSampleCount = envelope["sampleCount"] as? Int ?? 0
     }
 
-    private func saveToDisk(card: String, sampleCount: Int, wordCount: Int) {
-        let dir = Self.appSupportURL
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-
-        let envelope: [String: Any] = [
-            "card": card,
-            "sampleCount": sampleCount,
-            "totalWordCount": wordCount,
-            "extractedAt": ISO8601DateFormatter().string(from: Date())
-        ]
-        guard let data = try? JSONSerialization.data(withJSONObject: envelope, options: .prettyPrinted) else { return }
-        try? data.write(to: Self.cardURL, options: [.atomic, .completeFileProtection])
-    }
-
     // MARK: - Prompt injection
 
     /// Returns the Style Card formatted as a system-prompt block, or nil if
@@ -100,7 +86,6 @@ final class StyleCardService {
             fidelity = "STYLE FIDELITY: primary. The Style Card is your main voice guide. Full editorial cleanup allowed. Mild elevation OK where it strengthens clarity."
         }
         return """
-
 
 === MY WRITING STYLE (apply when rendering voice) ===
 The following Style Card describes how this specific user writes. Match their sentence \
@@ -132,19 +117,10 @@ phrases absent from the Style Card above (like "leverage", "utilize", "delve", \
     /// Saves to disk and updates in-memory state on success.
     @discardableResult
     func extractCard(from samples: [WritingSample]) async throws -> String {
-        // Privacy (14 Nov 2026): raw writing samples never leave the Mac. The old path sent them
-        // to Cerebras, and it is removed. A card can come back only from a local extractor,
+        // The old path sent them to Cerebras, and it is removed. A card can come back only from a local extractor,
         // which does not exist yet. Until then nothing is sent and nothing is saved.
         _ = samples
         throw StyleCardError.extractionFailed("Style cards need a local model, so your writing stays on this Mac. Nothing was sent.")
-    }
-
-    func clearCard() {
-        activeCard = nil
-        cardWordCount = 0
-        cardSampleCount = 0
-        try? FileManager.default.removeItem(at: Self.cardURL)
-        try? FileManager.default.removeItem(at: Self.samplesURL)
     }
 
     // MARK: - Extraction prompt
@@ -190,63 +166,11 @@ phrases absent from the Style Card above (like "leverage", "utilize", "delve", \
     - Keep total JSON under 1500 characters
     """
 
-    private static func buildExtractionPrompt(samples: [WritingSample]) -> String {
-        var out = "Extract a Style Card from these \(samples.count) writing samples:\n\n"
-        for (i, s) in samples.enumerated() {
-            out += "--- Sample \(i + 1) [\(s.context.uppercased())] ---\n\(s.text)\n\n"
-        }
-        out += "Output ONLY the Style Card JSON."
-        return out
-    }
 }
 
 // MARK: - Cerebras extraction endpoint
 
 extension CerebrasPolisher {
-    /// One-time Style Card extraction call. Non-streaming, temperature 0 for
-    /// deterministic JSON output. Separate from the polish path.
-    func extractStyleCard(systemPrompt: String, userPrompt: String) async -> String? {
-        guard UserDefaults.standard.bool(forKey: "voice.allowCloudPolishing"), Self.isAvailable else { return nil }
-
-        let extractionURL = URL(string: "https://api.cerebras.ai/v1/chat/completions")!
-        let payload: [String: Any] = [
-            "model": "qwen-3-235b-a22b-instruct-2507",
-            "messages": [
-                ["role": "system", "content": systemPrompt],
-                ["role": "user",   "content": userPrompt],
-            ],
-            "temperature": 0,
-            "max_tokens": 700,
-            "stream": false,
-            "prompt_cache_key": "voice-style-extraction",
-        ]
-
-        var req = URLRequest(url: extractionURL, timeoutInterval: 30)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("Bearer \(Self.apiKey)", forHTTPHeaderField: "Authorization")
-        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
-        req.httpBody = body
-
-        guard let (data, response) = try? await URLSession.shared.data(for: req),
-              let http = response as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let choices = json["choices"] as? [[String: Any]],
-              let message = choices.first?["message"] as? [String: Any],
-              let text = message["content"] as? String else {
-            print("[CEREBRAS] style card extraction failed")
-            return nil
-        }
-
-        // Strip accidental markdown fences.
-        let ws = CharacterSet.whitespacesAndNewlines
-        return text
-            .trimmingCharacters(in: ws)
-            .replacingOccurrences(of: "```json", with: "")
-            .replacingOccurrences(of: "```", with: "")
-            .trimmingCharacters(in: ws)
-    }
 }
 
 // MARK: - Errors

@@ -79,15 +79,8 @@ public final class PolishStatus {
     // MARK: - Most-recent-polish snapshot
 
     /// Engine label of the most recent polish, used by the history view.
-    /// Format: "cloud:qwen-3-235b" / "cloud:gpt-oss-120b" / "local:qwen3-4b"
-    /// / "local:qwen3-1.7b" / "rules-only"
     public var lastEngine: String?
 
-    /// Human-readable explanation of the routing decision for the most
-    /// recent polish. Examples:
-    ///   "word count 12 > 8 threshold, Cerebras configured"
-    ///   "Cerebras 429 → Groq fallback"
-    ///   "Cerebras timeout 3s → local"
     public var lastReason: String?
 
     /// Wall-clock latency of the most recent polish, in milliseconds.

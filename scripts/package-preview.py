@@ -70,6 +70,11 @@ def package(root, binary, products, candidate, stamp, source_hash, sources, sign
         shutil.copytree(bundle, resources / bundle.name)
         # SwiftPM command-line resource lookup also searches beside executable.
         shutil.copytree(bundle, executable.parent / bundle.name)
+    # The pill looks for its shaders in the app's main bundle. Without them the overlay is a black rectangle.
+    pill = resources / 'Voice_Voice.bundle/Contents/Resources/default.metallib'
+    if not pill.is_file() or not all(name in pill.read_bytes() for name in (b'pillGlass', b'pillSolidGlass', b'pillPlate')):
+        raise SystemExit('The pill shaders are missing from the build. Candidate is incomplete.')
+    shutil.copy2(pill, resources / 'default.metallib')
     fonts = root / 'Sources/Voice/Resources/Fonts'
     if fonts.is_dir():
         shutil.copytree(fonts, resources / 'Fonts')

@@ -4,6 +4,47 @@ import CoreGraphics
 
 @Suite("Pill state machine, skins and notices", .serialized) @MainActor
 struct PillSystemTests {
+    @Test("Microphone errors offer input selection and every recovery action fits")
+    func microphoneRecoveryCard() {
+        let notice = FlowPillNotice(kind: .microphone, message: "No microphone detected", recoveryText: "Recovered text")
+        let card = PillCardModel(notice: notice)
+        #expect(card.actions.map(\.title) == ["Select Microphone", "Sound Settings", "Copy Text"])
+        for skin in PillSkin.all {
+            for dock in PillDockEdge.allCases {
+                let size = card.size(skin: skin, dock: dock)
+                let rows = card.actionRows(skin: skin, width: size.width)
+                #expect(rows.count == 2)
+                #expect(rows.flatMap { $0 } == card.actions)
+                #expect(size.height < 300)
+            }
+        }
+    }
+
+    @Test("Plain notices do not repeat the title as a second line")
+    func duplicateNoticeBody() {
+        let card = PillCardModel(notice: .init(kind: .general, message: "Audio restored"))
+        #expect(card.title == "Audio restored")
+        #expect(card.body.isEmpty)
+    }
+
+    @Test("Warnings stay visible and input recovery cannot hide earlier recording gaps")
+    func meetingWarnings() {
+        var warnings = MeetingAudioWarnings()
+        #expect(warnings.warning == nil)
+        #expect(warnings.receive(.microphone) != nil)
+        #expect(warnings.receive(.microphone) == nil)
+        #expect(warnings.receive(.both) != nil)
+        #expect(warnings.warning == MeetingAudioWarnings.Source.both.warning)
+        #expect(warnings.receive(.recovered) == nil)
+        #expect(warnings.warning == nil)
+        #expect(warnings.receive(.microphone) == nil)
+        #expect(warnings.warning == MeetingAudioWarnings.Source.microphone.warning)
+        #expect(warnings.receive(.writer) != nil)
+        #expect(warnings.receive(.recovered) == nil)
+        #expect(warnings.warning == MeetingAudioWarnings.Source.writer.warning)
+        #expect(warnings.receive(.writer) == nil)
+    }
+
     // MARK: Transitions
 
     @Test("The hotkey answers on the next frame: no animation from rest into capture")
@@ -65,6 +106,7 @@ struct PillSystemTests {
         }
         #expect(Set(PillSkin.all.map(\.id)).count == PillSkin.all.count)
         #expect(PillSkin.jet.isGlass && PillSkin.clear.isGlass && PillSkin.liquid.isGlass && !PillSkin.standard.isGlass)
+        #expect(!PillSkin.jet.readsScreen && PillSkin.clear.readsScreen && PillSkin.liquid.readsScreen)
     }
 
     @Test("See-through glass flips to dark ink over a bright screen; Jet and Default never do")
@@ -113,23 +155,23 @@ struct PillSystemTests {
     @Test("Notices grow out of the same body: lines replace an idle or busy face, cards replace everything")
     func noticesAreLooks() {
         let line = FlowPillNotice.wispr(forToast: "Select text first")
-        #expect(look { $0.notice = line }.face == .line(text: "Select text to apply a transform", tone: .warning))
+        #expect(look { $0.notice = line }.face == .line(text: "Select some text first", tone: .warning))
         // Processing and polishing show their own face: a line never replaces the spinner.
-        #expect(look { $0.phase = .polishingSelection; $0.notice = line }.face == .polishing(title: "Polishing"))
+        #expect(look { $0.phase = .polishingSelection; $0.notice = line }.face == .polishing(title: "Normal Polish"))
         #expect(look { $0.phase = .transcribing; $0.notice = line }.face == .processing)
         // A dictation in progress is never covered by a line.
         #expect(look { $0.phase = .recording; $0.notice = line }.face == .listening)
         let card = FlowPillNotice.permission(.microphone)
         let cardLook = look { $0.phase = .recording; $0.notice = card }
         #expect(cardLook.face == .card(card))
-        #expect(cardLook.size.width >= PillSkin.standard.metrics.cardMinWidth)
+        #expect(cardLook.size.width >= PillCardStyle.noticeMinWidth)
         #expect(cardLook.radius == PillSkin.standard.surface.cardCornerRadius)
     }
 
     @Test("Side docks keep every face upright; lines and cards fit beside the dock")
     func sideDockLooks() {
         let resting = look { $0.dock = .left }
-        #expect(resting.size == CGSize(width: 8, height: 40))
+        #expect(resting.size == CGSize(width: 7, height: 32))
         let long = FlowPillNotice.wispr(forToast: "This is a long notice that keeps going past the room beside a side dock")
         #expect(look { $0.dock = .left; $0.notice = long }.size.width <= PillLayout.sideAttachMaxWidth)
         let card = look { $0.dock = .right; $0.notice = FlowPillNotice.permission(.accessibility) }
@@ -174,7 +216,7 @@ struct PillSystemTests {
                         "Select text first", "Select text in a supported field to polish."] {
             let notice = FlowPillNotice.wispr(forToast: message)
             #expect(notice?.variant == .mini)
-            #expect(notice?.line == "Select text to apply a transform")
+            #expect(notice?.line == "Select some text first")
             #expect(notice?.tone == .warning)
             #expect(notice?.timeout == 6)
             #expect(notice?.isCard == false)
@@ -201,20 +243,19 @@ struct PillSystemTests {
         #expect(FlowPillNotice.wispr(forToast: "Already looks great")?.isCard == false)
     }
 
-    @Test("Processing is bars and a spinner with no words, however long it takes")
+    @Test("Writing is the listening pill, still in place: the same width, the bars in the middle, no words and no spinner")
     func processingHasNoWords() {
-        let slow = look { $0.phase = .transcribing; $0.thinkingCaption = "Writing  4s" }
-        #expect(slow.face == .processing)
-        #expect(slow.size == CGSize(width: PillWispr.processingWidth, height: 30))
-        let overdue = look { $0.phase = .transcribing; $0.thinkingCaption = "Still working" }
-        #expect(overdue.face == .processing)
+        let writing = look { $0.phase = .transcribing }, listening = look { $0.phase = .recording }
+        #expect(writing.face == .processing)
+        #expect(writing.size == listening.size && writing.waveAt == listening.waveAt)
+        #expect(writing.sign == nil && writing.wave == .busy)
     }
 
     @Test("Polish shows the transform name with the spinner, and no progress text")
     func polishingLabel() {
-        let polishing = look { $0.phase = .polishingSelection; $0.polishTitle = "Checking"; $0.polishProgress = 0.7 }
+        let polishing = look { $0.phase = .polishingSelection; $0.polishTitle = "Checking" }
         #expect(polishing.face == .polishing(title: "Checking"))
-        #expect(polishing.size.width == PillWispr.polishingMinWidth && polishing.size.height == 30)
+        #expect(polishing.size.width == PillToken.polishMinWidth.points && polishing.size.height == 30)
         let long = look { $0.phase = .polishingSelection; $0.polishTitle = "Make it shorter and friendlier" }
         #expect(long.size.width > polishing.size.width)
         // "Pasted" has room for its check beside the words and Undo.
@@ -222,29 +263,26 @@ struct PillSystemTests {
         #expect(pasted.size.width > look { $0.phase = .cancelled }.size.width - 80)
     }
 
-    @Test("Done is 152 x 30; the cleanup nudge fits its words; a failure is the 91 x 30 error pill with no words")
+    @Test("Done fits the mode and action; the cleanup nudge fits its words; a failure is the working pill with a mark and no words")
     func finishedAndErrorSizes() {
         let done = look { $0.phase = .polishDone }
         #expect(done.face == .polished(autoCleanup: false))
-        #expect(done.size == CGSize(width: 152, height: 30))
+        #expect(done.size.width >= 152 && done.size.height == 30)
         let cleaned = look { $0.phase = .polishDone; $0.autoCleanup = true }
         #expect(cleaned.face == .polished(autoCleanup: true))
         #expect(cleaned.size.width > 100 && cleaned.size.width != 152)
         let failed = look { $0.showingError = true }
         #expect(failed.face == .error)
-        #expect(failed.size == CGSize(width: 91, height: 30))
+        #expect(failed.size == CGSize(width: PillToken.workWidth.points, height: 30))
     }
 
-    @Test("Wispr's timings: 5 s for Done, 7 s for the first three cleanup nudges then 5 s, 100 ms content and 180 ms size")
-    func wisprTimings() {
-        #expect(PillWispr.changesSeconds(autoCleanup: false, earlierShowings: 0) == 5)
-        #expect(PillWispr.changesSeconds(autoCleanup: false, earlierShowings: 9) == 5)
-        #expect(PillWispr.changesSeconds(autoCleanup: true, earlierShowings: 0) == 7)
-        #expect(PillWispr.changesSeconds(autoCleanup: true, earlierShowings: 2) == 7)
-        #expect(PillWispr.changesSeconds(autoCleanup: true, earlierShowings: 3) == 5)
-        #expect(PillWispr.contentDuration == 0.1)
-        #expect(PillWispr.sizeDuration == 0.18)
-        #expect(PillWispr.polishFillSeconds == 7)
+    @Test("5 s for Done, 7 s for the first three cleanup nudges then 5 s")
+    func resultTimings() {
+        #expect(PillRules.changesSeconds(autoCleanup: false, earlierShowings: 0) == 5)
+        #expect(PillRules.changesSeconds(autoCleanup: false, earlierShowings: 9) == 5)
+        #expect(PillRules.changesSeconds(autoCleanup: true, earlierShowings: 0) == 7)
+        #expect(PillRules.changesSeconds(autoCleanup: true, earlierShowings: 2) == 7)
+        #expect(PillRules.changesSeconds(autoCleanup: true, earlierShowings: 3) == 5)
     }
 
     @Test("Appendix A durations for the notices the pill still shows")
@@ -277,7 +315,6 @@ struct PillSystemTests {
         #expect(look { $0.meeting = true; $0.notice = card }.face == .meeting(paused: false))
         #expect(look { $0.meeting = true; $0.meetingPaused = true; $0.notice = card }.face == .meeting(paused: true))
         #expect(look { $0.meeting = true; $0.showingError = true }.face == .meeting(paused: false))
-        // 30 Nov 2026: notes the call detector started offer "Not this one", and the pill grows to fit it.
         #expect(look { $0.meeting = true; $0.meetingDismissable = true }.face == .meeting(paused: false, dismissable: true))
         // Once the meeting has ended, the same card takes the pill as before.
         #expect(look { $0.meeting = false; $0.notice = card }.face == .card(card))

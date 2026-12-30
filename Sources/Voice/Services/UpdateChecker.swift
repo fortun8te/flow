@@ -9,8 +9,6 @@
 // Public API:
 //   UpdateChecker.checkInBackground(onUpdateAvailable: { info in ... })
 //
-// version.json shape:
-//   { "version": "1.2.0", "url": "https://voice.app/download" }
 //
 // If `feedURL` is empty, returns immediately — useful while the
 // download URL is not yet provisioned.
@@ -27,7 +25,6 @@ enum UpdateChecker {
 
     /// Set this when the download URL is ready. Empty = no-op.
     private static let feedURL: URL? = nil
-    // Example: URL(string: "https://voice.app/version.json")
 
     private static let lastCheckKey = "updateChecker.lastCheck"
     private static let interval: TimeInterval = 24 * 60 * 60  // 24h

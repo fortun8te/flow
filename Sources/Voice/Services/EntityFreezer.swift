@@ -4,12 +4,6 @@
 // LLM polishing by replacing them with sentinel tokens BEFORE the model
 // sees the text, then restoring them verbatim AFTER the model returns.
 //
-// Solves a class of bugs where the polisher:
-//   - splits "jordan@example.com" → "jordan@example. Com" (sees `.com` as a
-//     sentence boundary)
-//   - mangles "let's say" → "let'say" (apostrophe handling drift)
-//   - capitalizes "github.com" → "GitHub.com" mid-paragraph
-//   - drops or rewrites already-correct identifiers
 //
 // Sentinel format: ⟦E0⟧, ⟦E1⟧, ⟦E2⟧… using mathematical white square
 // brackets (U+27E6 / U+27E7). These survive Qwen3 tokenization as a
@@ -67,9 +61,7 @@ public enum EntityFreezer {
         // Full URLs with scheme.
         ("url", #"https?://[^\s)\]\}>,]+"#),
 
-        // Bare domains with TLD — matches "github.com/user", "example.io",
-        // "api.example.co.uk/v2". Requires at least one alphanumeric label
-        // before the TLD to avoid matching ". com" or "the .net".
+        // Requires at least one alphanumeric label before the TLD to avoid matching ". com" or "the .net".
         ("domain", #"\b[A-Za-z0-9][A-Za-z0-9\-]*(?:\.[A-Za-z0-9\-]+)*\.(?:com|io|net|org|dev|app|ai|co|us|uk|gov|edu|me|tv|fm|so|sh|xyz|tech|cloud)(?:/[^\s)\]\}>,]*)?\b"#),
 
         // Backtick-protected spans (already explicitly user-marked).

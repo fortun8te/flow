@@ -1,15 +1,6 @@
 // PasteFieldContext.swift
 // ============================================================
-// What kind of text field a dictation or an Opt+1 result goes into, and how the text is shaped
-// for it (27 Nov 2026: "smarter paste, with like analysing the text box").
 //
-//   single line   AXTextField, AXSearchField, AXComboBox (search boxes, address bars, rename
-//                 fields, web <input>). Line breaks become spaces and list markers go: a browser
-//                 drops pasted line breaks without a space ("less.Figure out").
-//   multi line    AXTextArea (text views, <textarea>, contenteditable composers), and chat or
-//                 Electron composers that expose no field. Paragraphs and real lists stay:
-//                 one item per line, one marker style, at most one blank line, no double spaces.
-//   unknown       Anything else: the text is only tidied (never in code editors).
 //
 // Chat apps where Enter sends get multi-line text as one pasted block (Cmd+V). No path types a
 // Return key for a line break: the typed fallback refuses any text with a line break
@@ -47,7 +38,6 @@ enum PasteFieldContext {
         "com.apple.MobileSMS", "ru.keepcoder.Telegram", "com.telegram.desktop",
         "com.microsoft.teams", "com.microsoft.teams2", "com.facebook.archon",
         "notion.id", "md.obsidian", "com.apple.Notes", "com.apple.TextEdit", "com.apple.mail",
-        // Editors whose composer is a web or Electron view (28 Nov 2026: a line break was flattened in Cursor and VS Code).
         "com.microsoft.VSCode", "com.todesktop.230313mzl4w4u92", "com.linear",
     ]
 
@@ -245,7 +235,6 @@ enum PasteFieldContext {
         guard !next.isEmpty else { return head }
         if endsSentence(head) || endsWithJoiner(head) { return head + " " + next }
         // A line that ended without punctuation and a new sentence after it: the break was a full stop.
-        // Not after a word that cannot end a sentence ("We met with\nJohn"): that line was wrapped.
         let lastWord = head.split(whereSeparator: { !$0.isLetter && $0 != "'" }).last.map { $0.lowercased() } ?? ""
         if startsSentence(next), !continuationWords.contains(lastWord) { return head + ". " + next }
         return head + " " + next
@@ -415,12 +404,6 @@ enum PasteFieldContext {
     static func sameFieldText(_ a: String, _ b: String) -> Bool {
         a == b || comparable(a) == comparable(b)
     }
-
-    // MARK: Blank lines Chromium's Accessibility drops (29 Nov 2026)
-    //
-    // In a paragraph editor (T3 Code, Codex, Claude, Slack: one <p> per line) Chromium reports an empty
-    // paragraph as nothing: "a\n\nb" reads back "a\nb" from kAXValue and kAXSelectedText. Opt+1 polished that
-    // flattened text and pasted it over the selection, so every blank line the user typed was removed.
 
     /// The text with every run of line breaks (and the spaces around them) as one "\n".
     static func lineBreakInsensitive(_ text: String) -> String {

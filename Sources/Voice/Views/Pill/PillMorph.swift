@@ -1,13 +1,12 @@
 import SwiftUI
 import AppKit
 
-// MARK: - The one body
+// MARK: - Drawing the pill
 //
-// `PillBlobView` draws every piece of the pill (the body, a tip, the buds beside it) as one
-// metaball field in PillShaders.metal, and places each piece's content on top. It is
-// `Animatable` over `PillGeometry`, so the shape and the content positions spring together, frame
-// by frame, from one look to the next. Content cross-fades are timed to the shape: the old face
-// leaves fast, the new one waits for the shape to arrive.
+// `PillMotor` says what is on the pill at a moment, `PillFrameView` draws exactly that: the shape as one metaball
+// field (PillShaders.metal), the tip as a plate of its own, and on top the sign, the bars, the words and the
+// buttons, each at its own place and opacity. `PillMotionView` runs the two on the screen's clock, and stops the
+// clock as soon as the pill has come to rest.
 
 /// Everything the pill can do when clicked.
 struct PillActions {
@@ -21,18 +20,17 @@ struct PillActions {
     /// Fold the Changes card back into the pill (Esc, a click elsewhere, idle, Undo).
     var closeChanges: () -> Void = {}
     var toggleChangesOriginal: () -> Void = {}
-    /// The "Done. See changes" pill timed out: clear the finished result.
     var hideChanges: () -> Void = {}
     var undoCancel: () -> Void = {}
     var undoPaste: () -> Void = {}
     var undoHide: () -> Void = {}
     var stopMeeting: () -> Void = {}
-    /// "Not this one" on notes the call detector started.
     var discardMeeting: () -> Void = {}
     var openMeeting: () -> Void = {}
     var dismissNotice: () -> Void = {}
     var copyRecovery: (UUID) -> Bool = { _ in false }
     var hoverSegment: (PillReadySegment?) -> Void = { _ in }
+    /// The microphone sign: choose another one.
 }
 
 /// What the waveform and labels read live from the engine.
@@ -42,6 +40,11 @@ struct PillLiveValues {
     var lastPolishLevel = "medium"
     /// When the running meeting started, for the elapsed timer. Nil until the engine knows it.
     var meetingStartedAt: Date?
+    var meetingProblem: String?
+    /// The microphone's level, read by the bars themselves: a new level redraws them and nothing else.
+    var meter: (@MainActor () -> Float)?
+    /// The full name of the microphone that is recording, for VoiceOver.
+    var micName: String?
 }
 
 /// Pointer state the body reacts to.
@@ -50,264 +53,442 @@ struct PillPointer: Equatable {
     var pressed = false
 }
 
-struct PillBlobView: View, Animatable {
-    var geometry: PillGeometry
-    var animatableData: PillGeometry {
-        get { geometry }
-        set { geometry = newValue }
-    }
+/// The pill in motion. Hand it the look the pill should have now; it finds its own way there from wherever it is.
+struct PillMotionView: View {
     let look: PillLook
-    /// Buds and tip still drawn while they melt back into the body.
-    let shownLead: PillBud?
-    let shownTrail: PillBud?
-    let shownTip: PillTipText?
+    let geometry: PillGeometry
+    let dock: PillDockEdge
+    let spring: PillSkin.Motion.Spring
+    /// Seconds into the spring the first frame is drawn (`PillPace.head` for the hotkey).
+    var head = 0.0
     let live: PillLiveValues
     let actions: PillActions
     let pointer: PillPointer
-    /// Previews only: fades the body's content (frame strips show the cross-fade).
-    var contentOpacity: Double = 1
-    @Environment(\.pillSkin) private var skin
+    @State private var motor = PillMotor()
+    /// The change that has come to rest. While it is the last one, nothing here ticks.
+    @State private var settled = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// The work the glow follows, and a fixed frame for offscreen inspection.
     @Environment(\.pillGlow) private var glow
     @Environment(\.pillGlowFreeze) private var frozenGlow
 
-    /// The glow shows only on the working faces (dictation processing, Opt+1 polishing).
-    private var glowFace: Bool {
-        switch look.face {
-        case .processing, .polishing: return true
-        default: return false
+    var body: some View {
+        // The same aim twice does nothing, so this is safe in every update and never a frame late.
+        let _ = motor.aim(look, geometry: geometry, dock: dock, spring: spring, head: head, glow: glow,
+                          reduceMotion: reduceMotion, at: Date.timeIntervalSinceReferenceDate)
+        let still = settled == motor.generation
+        let lit = look.face.glows && glow != nil && frozenGlow == nil
+        TimelineView(.animation(paused: still)) { tick in
+            // At rest the picture stands still. While the work runs only its light follows the clock.
+            PillFrameView(frame: frame(at: still ? motor.settlesAt : max(motor.aimedAt, tick.date.timeIntervalSinceReferenceDate)),
+                          live: live, actions: actions, pointer: pointer, waves: motor.smoother,
+                          light: still && lit ? { calm(motor.light(at: max(motor.settlesAt, $0))) } : nil)
+        }
+        .task(id: motor.generation) {
+            let generation = motor.generation
+            let left = motor.settlesAt - Date.timeIntervalSinceReferenceDate
+            if left > 0 { try? await Task.sleep(for: .seconds(left + 0.01)) }
+            if !Task.isCancelled { settled = generation }
         }
     }
 
-    var body: some View {
-        if glowFace, let frozenGlow {
-            content(glow: frozenGlow)
-        } else if glowFace, let glow {
-            // The only clock the glow needs, and only while there is work. No frame cap: the bar and its sheen
-            // draw at the display's full refresh rate (60 or 120 Hz) while visible.
-            TimelineView(.animation) { tick in
-                content(glow: still(glow.frame(at: tick.date.timeIntervalSinceReferenceDate)))
-            }
-        } else {
-            content(glow: .off)
-        }
+    private func frame(at time: Double) -> PillFrame {
+        var frame = motor.frame(at: time)
+        if let frozenGlow, look.face.glows { frame.glow = frozenGlow }
+        frame.glow = calm(frame.glow)
+        return frame
     }
 
     /// Reduce Motion: the bar still fills, without the travelling sheen.
-    private func still(_ frame: PillGlowFrame) -> PillGlowFrame {
-        guard reduceMotion else { return frame }
-        var copy = frame
-        copy.sheen = -2
-        return copy
+    private func calm(_ glow: PillGlowFrame) -> PillGlowFrame {
+        var glow = glow
+        if reduceMotion { glow.sheen = -2 }
+        return glow
     }
+}
 
-    private func content(glow: PillGlowFrame) -> some View {
+/// A pill at rest in one look, without a motor (the skin picker's thumbnails).
+struct PillBlobView: View {
+    let geometry: PillGeometry
+    let look: PillLook
+    var shownLead: PillBud?
+    var shownTrail: PillBud?
+    var shownTip: PillTipText?
+    let live: PillLiveValues
+    let actions: PillActions
+    let pointer: PillPointer
+
+    var body: some View {
+        PillFrameView(frame: .settled(look, geometry: geometry), live: live, actions: actions, pointer: pointer)
+    }
+}
+
+/// One moment of the pill.
+struct PillFrameView: View {
+    let frame: PillFrame
+    let live: PillLiveValues
+    let actions: PillActions
+    let pointer: PillPointer
+    var waves: PillWaveSmoother?
+    /// The progress light by the clock, for a pill at rest at work. Nil: the light of `frame`.
+    var light: ((Double) -> PillGlowFrame)?
+    @Environment(\.pillSkin) private var skin
+    @Environment(\.pillPolish) private var polish
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
         ZStack(alignment: .topLeading) {
-            PillBodyLayer(geometry: geometry, look: look, pointer: pointer, glow: glow)
-            bodyContent.opacity(contentOpacity).environment(\.pillGlowFrame, glow)
-            budContent(.lead, shownLead)
-            budContent(.trail, shownTrail)
-            tipContent
-        }
-    }
-
-    // MARK: Content
-
-    /// 0 until the shape has nearly reached the face's size, then up to 1: words appear only
-    /// once the body can hold them.
-    private var fit: Double {
-        let frame = geometry.slot(.body).rect
-        guard look.size.width > 0, look.size.height > 0 else { return 1 }
-        let ratio = min(frame.width / look.size.width, frame.height / look.size.height,
-                        look.size.width / max(frame.width, 1), look.size.height / max(frame.height, 1))
-        return Double(min(1, max(0, (ratio - 0.86) / 0.14)))
-    }
-
-    private var bodyContent: some View {
-        let frame = geometry.slot(.body)
-        // Wispr's content curve for every change: the old face and the new one both take 100 ms.
-        return PillFaceView(face: look.face, size: look.size, live: live, actions: actions)
-            .opacity(fit)
-            .id(look.face.key)
-            .transition(.asymmetric(
-                insertion: .opacity.animation(PillWispr.contentCurve),
-                removal: .opacity.animation(PillWispr.contentCurve)))
-            .frame(width: frame.rect.width, height: frame.rect.height)
-            .clipShape(PillShape(radius: frame.radius))
-            .offset(x: frame.rect.minX, y: frame.rect.minY)
-    }
-
-    @ViewBuilder private func budContent(_ slot: PillSlot, _ bud: PillBud?) -> some View {
-        let frame = geometry.slot(slot)
-        if let bud, frame.presence > 0.02 {
-            PillBudView(bud: bud, actions: actions)
-                .frame(width: frame.rect.width, height: frame.rect.height)
-                .opacity(Double(min(1, max(0, (frame.presence - 0.55) / 0.45))))
-                .offset(x: frame.rect.minX, y: frame.rect.minY)
-        }
-    }
-
-    @ViewBuilder private var tipContent: some View {
-        let frame = geometry.slot(.tip)
-        if let tip = shownTip, frame.presence > 0.02 {
-            HStack(spacing: 4) {
-                Text(tip.label).font(skin.type.font(.tooltip))
-                if !tip.key.isEmpty { Text(tip.key).font(skin.type.font(.tooltipKey)) }
+            ForEach(Array(frame.under.enumerated()), id: \.offset) { _, old in
+                layers(old, gone: true).opacity(1 - frame.opacity).allowsHitTesting(false).accessibilityHidden(true)
             }
-            .foregroundStyle(skin.palette.ink)
-            .lineLimit(1)
-            .fixedSize()
-            .frame(width: frame.rect.width, height: frame.rect.height)
-            .clipped()
-            .opacity(Double(min(1, max(0, (frame.presence - 0.55) / 0.45))))
-            .offset(x: frame.rect.minX, y: frame.rect.minY)
-            .allowsHitTesting(false)
+            layers(frame, gone: false).opacity(frame.opacity)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func layers(_ frame: PillFrame, gone: Bool) -> some View {
+        let geometry = frame.geometry, body = geometry.slot(.body)
+        return ZStack(alignment: .topLeading) {
+            lit(frame) { glow in
+                PillBodyLayer(values: geometry.shaderValues, dock: geometry.dockValues, blend: geometry.blend, rest: geometry.rest,
+                              pointer: pointer, glow: glow)
+            }
+            if frame.tip > 0.004 { tip(frame) }
+            ZStack(alignment: .topLeading) {
+                // Push-to-talk: a click anywhere on the pill stops and pastes. Hands-free has its own button.
+                if !gone, frame.look.face.state.clickFinishes {
+                    Color.clear.contentShape(Rectangle()).onTapGesture(perform: actions.finish)
+                        .accessibilityElement().accessibilityLabel("Finish and Paste").accessibilityAddTraits(.isButton)
+                }
+                marks(frame, in: body.rect, gone: gone, dark: false)
+                if frame.glow.isOn || light != nil {
+                    // Over the bright bar the same marks in dark ink, so they read on both sides of its edge.
+                    let pill = geometry.pill.rect
+                    marks(frame, in: body.rect, gone: true, dark: true)
+                        .compositingGroup() // kept as one picture while the bar's edge moves over it
+                        .mask(alignment: .topLeading) {
+                            lit(frame) { glow in
+                                let bar = PillGlowGeometry.fillRect(pill.size, fill: max(0, glow.fill))
+                                    .offsetBy(dx: pill.minX - body.rect.minX, dy: pill.minY - body.rect.minY)
+                                Rectangle().frame(width: bar.width, height: bar.height).offset(x: bar.minX, y: bar.minY)
+                            }
+                        }
+                        .opacity(light == nil ? frame.glow.strength : 1)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .frame(width: body.rect.width, height: body.rect.height, alignment: .topLeading)
+            .clipShape(PillShape(radius: body.radius))
+            .offset(x: body.rect.minX, y: body.rect.minY)
+            buds(frame.leads, at: geometry.slot(.lead))
+            buds(frame.trails, at: geometry.slot(.trail))
+        }
+    }
+
+    /// What the progress light draws or cuts, on its own clock once the pill around it stands still.
+    private func lit<Content: View>(_ frame: PillFrame, @ViewBuilder _ content: @escaping (PillGlowFrame) -> Content) -> some View {
+        TimelineView(.animation(minimumInterval: reduceMotion ? 0.1 : 1.0 / 60, paused: light == nil)) { tick in
+            content(light?(tick.date.timeIntervalSinceReferenceDate) ?? frame.glow)
+        }
+    }
+
+    // MARK: On the body
+
+    /// The sign, the bars and the words. `dark` leaves out what the glow never covers (buttons, cards).
+    private func marks(_ frame: PillFrame, in body: CGRect, gone: Bool, dark: Bool) -> some View {
+        let sign = frame.geometry.sign, wave = frame.geometry.wave
+        return ZStack(alignment: .topLeading) {
+            if !dark, !gone, polish.loadingModel, case .polishing = frame.look.face { PillShimmer(width: body.width) }
+            if frame.wave > 0.004 {
+                PillWaveform(levels: [], animated: !reduceMotion, barLevel: live.meter == nil ? live.barLevel : nil,
+                             voice: frame.voice, busy: frame.busy, meter: live.meter, shared: waves, vertical: frame.waveVertical,
+                             tint: dark ? PillSkin.barInk : nil)
+                    .frame(width: 60, height: 60)
+                    .offset(x: wave.x - body.minX - 30, y: wave.y - body.minY - 30)
+                    .opacity(frame.wave)
+                    .allowsHitTesting(false)
+            }
+            ForEach(frame.words) { words in
+                if words.look.face.line != nil {
+                    line(words, in: body, sign: sign.x - body.minX, gone: gone, dark: dark)
+                } else if !dark {
+                    let size = words.look.size, pin = words.look.face.isCard ? frame.dock.pin : .center
+                    PillFaceView(face: words.look.face, size: size, live: live, actions: actions)
+                        .opacity(words.opacity)
+                        .offset(x: (body.width - size.width) * pin.x, y: (body.height - size.height) * pin.y)
+                        .allowsHitTesting(!words.leaving && !gone)
+                }
+            }
+            ForEach(frame.signs) { shown in
+                signView(shown, live: !gone && !shown.leaving, ink: dark ? PillSkin.barInk : skin.palette.ink)
+                    .frame(width: 24, height: 28)
+                    .offset(x: sign.x - body.minX - 12, y: sign.y - body.minY - 14)
+                    .opacity(shown.opacity)
+            }
+        }
+        .frame(width: body.width, height: body.height, alignment: .topLeading)
+    }
+
+    @ViewBuilder private func signView(_ shown: PillFrame.Shown<PillSign>, live on: Bool, ink: Color) -> some View {
+        if case .mic = shown.value, on {
+            // Only a sign. A menu here would hold up the recording's own clock, and a click has always meant finish.
+            // Another microphone is chosen from the pill's right-click menu.
+            PillSignView(sign: shown.value, ink: ink).allowsHitTesting(false)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Microphone: " + (live.micName ?? "in use"))
+        } else {
+            PillSignView(sign: shown.value, ink: ink).allowsHitTesting(false).accessibilityHidden(true)
+        }
+    }
+
+    /// One line of words after the sign, and the button that belongs to it at the far end.
+    @ViewBuilder private func line(_ words: PillFrame.Words, in body: CGRect, sign: CGFloat, gone: Bool, dark: Bool) -> some View {
+        let look = words.look, on = !gone && !words.leaving
+        let content = lineContent(words, in: body, sign: sign, dark: dark)
+        if case .polished(let auto, _) = look.face, on {
+            PillChangesFace(autoCleanup: auto, openChanges: actions.openChanges, hide: actions.hideChanges) { content }
+        } else {
+            content.allowsHitTesting(on)
+        }
+    }
+
+    private func lineContent(_ words: PillFrame.Words, in body: CGRect, sign: CGFloat, dark: Bool) -> some View {
+        let look = words.look, button = button(for: look.face)
+        let start = look.pad + (look.sign == nil ? PillToken.wordsStart : .signToWords).points
+        let room = button == nil ? look.size.width - start - look.pad - PillToken.wordsEnd.points + 1 : look.wordsNeed - start
+        return ZStack(alignment: .topLeading) {
+            Text(look.face.line ?? "")
+                .font(skin.type.font(look.face.speaksAsButton ? .button : .label)).foregroundStyle(dark ? PillSkin.barInk : skin.palette.ink)
+                .lineLimit(1).truncationMode(.tail)
+                .frame(width: max(1, room), height: body.height, alignment: .leading)
+                // The words ride on their sign: the two are one line, wherever the sign is at this moment.
+                .offset(x: look.sign == nil ? start : start + sign - look.signAt)
+                .opacity(words.opacity)
+                .accessibilityLabel(look.face == .warming ? "Warming up speech recognition" : look.face.line ?? "")
+            if let button, !dark {
+                PillChip(title: button.title, action: button.action)
+                    .frame(width: max(1, body.width - PillToken.buttonInset.points), height: body.height, alignment: .trailing)
+                    .opacity(words.button)
+            }
+        }
+        .frame(width: body.width, height: body.height, alignment: .topLeading)
+    }
+
+    private func button(for face: PillFace) -> (title: String, action: () -> Bool)? {
+        guard let button = face.state.button else { return nil }
+        switch button {
+        case .seeChanges: return (button.title, { actions.openChanges(); return false })
+        case .undoCancel: return (button.title, { actions.undoCancel(); return true })
+        case .undoPaste: return (button.title, { actions.undoPaste(); return true })
+        case .undoHide: return (button.title, { actions.undoHide(); return true })
+        }
+    }
+
+    // MARK: Beside the body
+
+    private func buds(_ shown: [PillFrame.Shown<PillBud>], at slot: PillSlotFrame) -> some View {
+        ForEach(shown) { bud in
+            PillBudView(bud: bud.value, vertical: frame.look.vertical, actions: actions)
+                .frame(width: slot.rect.width, height: slot.rect.height)
+                .opacity(bud.opacity)
+                .offset(x: slot.rect.minX, y: slot.rect.minY)
+                .allowsHitTesting(!bud.leaving)
+                .accessibilityHidden(bud.leaving)
+        }
+    }
+
+    private func tip(_ frame: PillFrame) -> some View {
+        let slot = frame.geometry.slot(.tip).rect
+        return ZStack(alignment: .topLeading) {
+            PillBodyLayer(values: frame.geometry.tipValues, blend: 0, pointer: PillPointer())
+            ZStack {
+                ForEach(frame.tips) { tip in
+                    HStack(spacing: 4) {
+                        if let mic = tip.value.mic {
+                            PillSignView(sign: .mic(mic), ink: skin.palette.ink).padding(.trailing, PillTipText.micGap - 4)
+                        }
+                        Text(tip.value.label).font(skin.type.font(.tooltip))
+                        if !tip.value.key.isEmpty { Text(tip.value.key).font(skin.type.font(.tooltipKey)) }
+                    }
+                    .foregroundStyle(skin.palette.ink)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .opacity(tip.opacity)
+                }
+            }
+            .frame(width: slot.width, height: slot.height)
+            .clipShape(PillShape(radius: slot.height / 2))
+            .offset(x: slot.minX, y: slot.minY)
+        }
+        .opacity(frame.tip)
+        .allowsHitTesting(false)
+    }
+}
+
+extension PillFace {
+    /// The working faces set their words in the button's weight.
+    var speaksAsButton: Bool {
+        switch self {
+        case .warming, .polishing: return true
+        default: return false
         }
     }
 }
 
-/// The metaball field itself, drawn by the skin's renderer.
+/// The shape itself, drawn by the skin's renderer.
 struct PillBodyLayer: View {
-    let geometry: PillGeometry
-    let look: PillLook
+    /// Six floats per piece (`PillGeometry.shaderValues`), in panel points.
+    let values: [Float]
+    var dock: (Float, Float, Float, Float) = (0, 0, 0, 0)
+    let blend: CGFloat
+    /// 1 at rest, 0 while open.
+    var rest = 0.0
+    var potato = false
     let pointer: PillPointer
     /// The progress glow drawn into the body (off outside work).
     var glow: PillGlowFrame = .off
     @Environment(\.pillSkin) private var skin
     @Environment(\.pillBackdrop) private var backdrop
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    private static let library = ShaderLibrary.bundle(.module)
+    // .main, not .module: the shipping app is the Xcode target, where resources land in the app bundle.
+    private static let library = ShaderLibrary.bundle(.main)
+    /// What the shader paints over. Almost clear: a frame without the shader shows nothing instead of a black block.
+    private static let canvas = Color(white: 1, opacity: 0.004)
 
     var body: some View {
-        // Only the glass's slow drift needs a clock here. The progress glow's clock is in `PillBlobView`.
-        let moving = !reduceMotion && skin.isGlass && skin.motion.drift > 0 && !look.face.isResting
-        if moving {
-            TimelineView(.animation(minimumInterval: 1.0 / 30)) { tick in
-                layer(time: tick.date.timeIntervalSinceReferenceDate)
-            }
-        } else {
-            layer(time: 0)
+        // Only the glass's slow drift needs a clock here. Everything else comes with the frame.
+        let moving = !reduceMotion && skin.isGlass && skin.motion.drift > 0 && rest < 0.5
+        // Same view moving or still: no swap in the middle of a morph.
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !moving)) { tick in
+            layer(time: moving ? tick.date.timeIntervalSinceReferenceDate : 0)
         }
+        .allowsHitTesting(false)
     }
 
-    /// A failure is shown by its red edge alone, so glass skins must draw it too.
-    private var errorEdge: Color? { look.face == .error ? look.tint : nil }
+    private var hover: Float { pointer.location == nil || rest > 0.5 ? 0 : 1 }
+    private var light: Shader.Argument { .float4(Float(glow.fill), Float(glow.sheen), Float(glow.flash), Float(glow.strength)) }
 
     @ViewBuilder private func layer(time: Double) -> some View {
-        let values = geometry.shaderValues
         let s = skin.surface
-        // The progress glow: fill, sheen phase, completion flash, strength. A negative fill is "off".
-        let sweep = glow
-        let hover: Float = pointer.location == nil || look.face.isResting ? 0 : 1
-        let p = pointer.location ?? .zero
         switch skin.renderer {
         case .plate:
-            plate(values: values, sweep: sweep, hover: hover, pointer: p)
+            plate()
+        case .glass(let glass) where glass.tone != nil:
+            solid(glass, tone: glass.tone ?? 0)
         case .glass(let glass):
             if let backdrop {
                 Image(decorative: backdrop.image, scale: backdrop.scale)
                     .resizable()
                     .layerEffect(Self.library.pillGlass(
-                        .floatArray(values), .float(geometry.blend), .float(0.6),
-                        .color(glass.tint), .color(errorEdge ?? glass.rim), .float(glass.bevel), .float(glass.refraction),
+                        .floatArray(values), .float(blend), .float(0.6),
+                        .color(glass.tint), .color(glass.rim), .float(glass.bevel), .float(glass.refraction),
                         .float(glass.dispersion), .float(glass.frost), .float(glass.magnify), .float(glass.dark ? 1 : 0),
                         .float(glass.saturation),
                         .color(s.shadow), .float(s.shadowRadius), .float(s.shadowY),
-                        .color(skin.palette.light), .float4(Float(sweep.fill), Float(sweep.sheen), Float(sweep.flash), Float(sweep.strength)),
-                        .float2(p), .float(hover),
-                        .float(skin.motion.drift > 0 ? time / skin.motion.drift : 0)),
+                        .color(skin.palette.light), light,
+                        .float2(pointer.location ?? .zero), .float(hover), .float(potato ? 1 : 0),
+                        .float(skin.motion.drift > 0 ? time / skin.motion.drift : 0), .float4(dock.0, dock.1, dock.2, dock.3)),
                         maxSampleOffset: CGSize(width: glass.refraction * 1.6 + glass.frost + 30, height: glass.refraction * 1.6 + glass.frost + 30))
             } else {
                 // No capture (no Screen Recording permission, or offscreen): a blur behind the
                 // body and the glass's own rim and tint on top.
-                let body = geometry.slot(.body)
                 ZStack(alignment: .topLeading) {
                     Color.clear
-                    Color.clear
-                        .background(.ultraThinMaterial, in: PillShape(radius: body.radius))
-                        .frame(width: body.rect.width, height: body.rect.height)
-                        .offset(x: body.rect.minX, y: body.rect.minY)
+                        .background(.ultraThinMaterial, in: PillShape(radius: CGFloat(values[4])))
+                        .frame(width: CGFloat(values[2]), height: CGFloat(values[3]))
+                        .offset(x: CGFloat(values[0]), y: CGFloat(values[1]))
                         .environment(\.colorScheme, glass.dark ? .dark : .light)
-                    plate(values: values, sweep: sweep, hover: hover, pointer: p, fill: glass.fallbackTint, edge: errorEdge ?? glass.rim.opacity(0.6))
+                    plate(fill: glass.fallbackTint, edge: glass.rim.opacity(0.6))
                 }
             }
         }
     }
 
-    private func plate(values: [Float], sweep: PillGlowFrame, hover: Float, pointer: CGPoint,
-                       fill: Color? = nil, edge: Color? = nil) -> some View {
-        let s = skin.surface
-        let resting = look.face.isResting
-        return Rectangle().fill(Color.black)
+    /// Only the part of the panel the pill and its light reach is drawn: the shader runs for every pixel of it.
+    private var reach: CGRect {
+        var area = CGRect.null
+        for slot in stride(from: 0, to: values.count, by: 6) where values[slot + 5] > 0 && values[slot + 2] > 0 {
+            area = area.union(CGRect(x: CGFloat(values[slot]), y: CGFloat(values[slot + 1]),
+                                     width: CGFloat(values[slot + 2]), height: CGFloat(values[slot + 3])))
+        }
+        guard !area.isNull else { return CGRect(x: 0, y: 0, width: 1, height: 1) }
+        let margin: CGFloat = glow.isOn ? 88 : skin.surface.shadowRadius + skin.surface.shadowY + 6
+        area = area.insetBy(dx: -margin, dy: -margin)
+        if dock.3 > 0 { area = area.union(CGRect(x: area.minX, y: 0, width: 1, height: 1)) }
+        // In steps, so a pill in motion keeps its drawing surface instead of getting a new one every frame.
+        let step: CGFloat = 32
+        let x = max(0, (area.minX / step).rounded(.down) * step), y = max(0, (area.minY / step).rounded(.down) * step)
+        return CGRect(x: x, y: y, width: max(step, ((area.maxX - x) / step).rounded(.up) * step),
+                      height: max(step, ((area.maxY - y) / step).rounded(.up) * step))
+    }
+
+    /// The shape in the drawing surface's own points.
+    private func local(_ area: CGRect) -> [Float] {
+        var local = values
+        for slot in stride(from: 0, to: local.count, by: 6) where local[slot + 2] > 0 {
+            local[slot] -= Float(area.minX)
+            local[slot + 1] -= Float(area.minY)
+        }
+        return local
+    }
+
+    /// Black glass, without a look at the screen behind it.
+    private func solid(_ glass: PillSkin.Glass, tone: Double) -> some View {
+        let s = skin.surface, area = reach, at = pointer.location ?? .zero
+        return Rectangle().fill(Self.canvas)
+            .colorEffect(Self.library.pillSolidGlass(
+                .float(tone), .floatArray(local(area)), .float(blend), .float(0.6),
+                .color(glass.tint), .color(glass.rim), .float(glass.bevel), .float(glass.refraction),
+                .float(glass.dispersion), .float(glass.frost), .float(glass.magnify), .float(glass.dark ? 1 : 0),
+                .float(glass.saturation), .color(s.shadow), .float(s.shadowRadius), .float(s.shadowY),
+                .color(skin.palette.light), light,
+                .float2(CGPoint(x: at.x - area.minX, y: at.y - area.minY)), .float(hover), .float(potato ? 1 : 0), .float(-1),
+                .float4(dock.0 - Float(area.minY), dock.1 - Float(area.minX), dock.2, dock.3)))
+            .frame(width: area.width, height: area.height)
+            .offset(x: area.minX, y: area.minY)
+    }
+
+    private func plate(fill: Color? = nil, edge: Color? = nil) -> some View {
+        let s = skin.surface, area = reach
+        let at = pointer.location ?? .zero
+        let open = hover > 0 ? s.edgeHover : s.edge
+        func between(_ working: Color, _ resting: Color) -> Color { rest <= 0 ? working : rest >= 1 ? resting : working.mix(with: resting, by: rest) }
+        return Rectangle().fill(Self.canvas)
             .colorEffect(Self.library.pillPlate(
-                .floatArray(values), .float(geometry.blend), .float(0.6),
-                .color(fill ?? (resting ? s.restingFill : s.fill)),
-                .color(edge ?? (look.tint ?? (resting ? s.restingEdge : (hover > 0 ? s.edgeHover : s.edge)))),
-                .float(look.tint != nil ? 1.25 : s.edgeWidth),
-                .color(resting ? .clear : s.shadow), .float(s.shadowRadius), .float(s.shadowY),
-                .color(skin.palette.light), .float4(Float(sweep.fill), Float(sweep.sheen), Float(sweep.flash), Float(sweep.strength)),
-                .float2(pointer), .float(hover)))
+                .floatArray(local(area)), .float(blend), .float(0.6),
+                .color(fill ?? between(s.fill, s.restingFill)), .color(edge ?? between(open, s.restingEdge)), .float(s.edgeWidth),
+                .color(rest >= 1 ? .clear : s.shadow.opacity(1 - rest)), .float(s.shadowRadius), .float(s.shadowY),
+                .color(skin.palette.light), light,
+                .float2(CGPoint(x: at.x - area.minX, y: at.y - area.minY)), .float(hover), .float(potato ? 1 : 0),
+                .float4(dock.0 - Float(area.minY), dock.1 - Float(area.minX), dock.2, dock.3)))
+            .frame(width: area.width, height: area.height)
+            .offset(x: area.minX, y: area.minY)
     }
 }
 
-// MARK: - Faces (the body's content)
+// MARK: - Faces with a layout of their own
 
+/// The open pill, live words, cards and a meeting. Everything else is a sign, bars and a line of words.
 struct PillFaceView: View {
     let face: PillFace
     let size: CGSize
     let live: PillLiveValues
     let actions: PillActions
     @Environment(\.pillSkin) private var skin
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let m = skin.metrics, p = skin.palette
         Group {
             switch face {
-            case .resting, .tucked:
-                Color.clear
             case .ready:
                 PillGlyphButton(segment: .dictate, label: "Dictate", actions: actions, action: actions.dictate) {
                     PillMicGlyph().stroke(p.ink, style: StrokeStyle(lineWidth: 1.3, lineCap: .round, lineJoin: .round))
                         .frame(width: m.micGlyph, height: m.micGlyph)
                 }
                 .frame(width: size.width, height: size.height)
-            case .starting:
-                PillWaveform(levels: [], animated: false, barLevel: 0, live: false)
-            case .listening:
-                PillWaveform(levels: live.levels, animated: !reduceMotion, barLevel: live.barLevel, live: true)
-                    .frame(width: size.width, height: size.height)
-                    .contentShape(Rectangle())
-                    .onTapGesture(perform: actions.finish)
-            case .handsFree:
-                PillWaveform(levels: live.levels, animated: !reduceMotion, barLevel: live.barLevel, live: true)
-            case .processing:
-                // Wispr's processing: resting bars and the spinner, no words, over the glow bar.
-                PillGlowInk(size: size) {
-                    HStack(spacing: 6) {
-                        PillWaveform(levels: [], animated: false, barLevel: 0, live: false)
-                        PillSpokeSpinner()
-                    }
-                    .frame(width: size.width, height: size.height)
-                }
-            case .polishing(let title):
-                PillGlowInk(size: size) { PillPolishingFace(title: title, size: size) }
-            case .polished(let auto):
-                PillChangesFace(autoCleanup: auto, size: size, openChanges: actions.openChanges, hide: actions.hideChanges)
-            case .cancelled:
-                wordsWithUndo("Transcript cancelled", mark: nil, undo: actions.undoCancel)
-            case .pasted:
-                wordsWithUndo("Pasted", mark: .success, undo: actions.undoPaste)
-            case .hiddenForHour:
-                wordsWithUndo("The Flow Bar will be hidden for an hour", mark: nil, undo: actions.undoHide)
-            case .line(let text, let tone):
-                HStack(spacing: 7) {
-                    PillToneMark(tone: tone, size: m.noticeIcon)
-                    Text(text).font(skin.type.font(.label)).foregroundStyle(p.ink).lineLimit(1).truncationMode(.tail)
-                }
-                .padding(.horizontal, m.noticePadding)
-                .accessibilityElement(children: .combine)
+            case .livePreview(let text, _):
+                PillLivePreviewFace(text: text, size: size).allowsHitTesting(false)
             case .card(let notice):
                 PillCardContent(model: PillCardModel(notice: notice), size: size,
                                 dismiss: actions.dismissNotice, copy: actions.copyRecovery)
@@ -315,7 +496,7 @@ struct PillFaceView: View {
                 PillChangesCard(diff: diff, original: original, size: size, actions: actions)
             case .meeting(let paused, let dismissable):
                 HStack(spacing: 4) {
-                    PillMeetingLabel(paused: paused, startedAt: live.meetingStartedAt)
+                    PillMeetingLabel(paused: paused, startedAt: live.meetingStartedAt, problem: live.meetingProblem)
                     if dismissable {
                         // Caught automatically: one click throws this call away and keeps nothing.
                         PillRoundControl(label: "Not this one", fill: p.controlFill, diameter: 22, action: actions.discardMeeting) {
@@ -324,125 +505,97 @@ struct PillFaceView: View {
                         }
                         .help("Not this one: stop and keep nothing")
                     }
-                    PillRoundControl(label: "Stop notes", fill: p.controlFill, diameter: 22, action: actions.stopMeeting) {
+                    PillRoundControl(label: "Stop Notes", fill: p.controlFill, diameter: 22, action: actions.stopMeeting) {
                         RoundedRectangle(cornerRadius: 2, style: .continuous).fill(p.controlInk).frame(width: 8.5, height: 8.5)
                     }
+                    .padding(.leading, dismissable ? -4 : 0)
                 }
                 .frame(width: size.width, height: size.height)
                 .contentShape(Rectangle())
                 .onTapGesture(perform: actions.openMeeting)
-            case .error:
-                // Wispr's error pill: the resting bars inside a red edge. No icon, no words.
-                PillWaveform(levels: [], animated: false, barLevel: 0, live: false)
+            default:
+                // A sign, bars or a line: `PillFrameView` draws those.
+                Color.clear
             }
         }
         .fixedSize()
         .frame(width: size.width, height: size.height)
     }
-
-    private func wordsWithUndo(_ words: String, mark: PillTone?, undo: @escaping () -> Void) -> some View {
-        let m = skin.metrics
-        return HStack(spacing: m.statusGap) {
-            if let mark { PillToneMark(tone: mark, size: PillWispr.statusMark) }
-            Text(words).font(skin.type.font(.label)).foregroundStyle(skin.palette.ink).lineLimit(1)
-            PillChip(title: "Undo") { undo(); return true }
-        }
-        .padding(.leading, m.statusPadding)
-        .padding(.trailing, 5)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(words)
-    }
 }
 
 /// Eight spokes in a ring, fading one step at a time (Wispr's spinner: opacity 0.88 down to 0.15).
 struct PillSpokeSpinner: View {
-    @Environment(\.pillSkin) private var skin
+    let ink: Color
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.pillFilm) private var film
 
     var body: some View {
-        let ink = skin.palette.ink
-        TimelineView(.periodic(from: .now, by: 0.125)) { tick in
+        TimelineView(.animation(minimumInterval: 0.125, paused: reduceMotion)) { tick in
             // Discrete steps: the brightest spoke moves on by one every 125 ms, so a cycle is one second.
-            let step = reduceMotion ? 0 : Int((tick.date.timeIntervalSinceReferenceDate / 0.125).rounded(.down)) % 8
-            Canvas { context, size in
-                let centre = CGPoint(x: size.width / 2, y: size.height / 2)
-                for spoke in 0..<8 {
-                    let age = (spoke - step + 8) % 8
-                    let opacity = 0.88 - (0.88 - 0.15) * Double(age) / 7
-                    let angle = Double(spoke) / 8 * 2 * .pi
-                    var path = Path()
-                    path.move(to: CGPoint(x: centre.x + 3.2 * cos(angle), y: centre.y + 3.2 * sin(angle)))
-                    path.addLine(to: CGPoint(x: centre.x + 5.6 * cos(angle), y: centre.y + 5.6 * sin(angle)))
-                    context.stroke(path, with: .color(ink.opacity(opacity)),
-                                   style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
-                }
-            }
+            let step = reduceMotion ? 0 : Int(((film?.time ?? tick.date.timeIntervalSinceReferenceDate) / 0.125).rounded(.down)) % 8
+            // A picture of its own: without the group the canvas is drawn again on every frame of the light around it.
+            PillSpokes(step: step, ink: ink).equatable().compositingGroup()
         }
-        .frame(width: PillWispr.spinner, height: PillWispr.spinner)
+        .frame(width: PillToken.spinnerSize.points, height: PillToken.spinnerSize.points)
         .accessibilityHidden(true)
     }
 }
 
-/// "Done. See changes" (152 x 30, Wispr's polish_completed_action) and "Cleaned up!" (the cleanup nudge).
-/// Click opens the changes. It hides itself after 5 s (7 s for the first three cleanup nudges); the
-/// countdown pauses while the pointer is on it and resumes with the time that was left.
-struct PillChangesFace: View {
+/// The spokes at one step. Drawn again only when the step or the ink changes, however often the pill around it moves.
+private struct PillSpokes: View, Equatable {
+    let step: Int
+    let ink: Color
+
+    var body: some View {
+        Canvas { context, size in
+            let centre = CGPoint(x: size.width / 2, y: size.height / 2)
+            for spoke in 0..<8 {
+                let age = (spoke - step + 8) % 8
+                let opacity = 0.88 - (0.88 - 0.15) * Double(age) / 7
+                let angle = Double(spoke) / 8 * 2 * .pi
+                var path = Path()
+                path.move(to: CGPoint(x: centre.x + 3.2 * cos(angle), y: centre.y + 3.2 * sin(angle)))
+                path.addLine(to: CGPoint(x: centre.x + 5.6 * cos(angle), y: centre.y + 5.6 * sin(angle)))
+                context.stroke(path, with: .color(ink.opacity(opacity)), style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+            }
+        }
+    }
+}
+
+/// What the finished polish does while its line is up: a click opens the changes, and it leaves by itself after 5 s
+/// (7 s for the first three cleanup nudges). The countdown waits while the pointer is on it and goes on with the
+/// time that was left.
+struct PillChangesFace<Content: View>: View {
     let autoCleanup: Bool
-    let size: CGSize
     let openChanges: () -> Void
     let hide: () -> Void
-    @Environment(\.pillSkin) private var skin
-    @State private var hovering = false
+    @ViewBuilder let content: () -> Content
     @State private var deadline: ContinuousClock.Instant?
     @State private var secondsLeft: Double?
     @State private var timer: Task<Void, Never>?
-    /// The finish: the glow has already swept to full in the polishing face; a check appears.
-    @State private var finished = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    static let shownKey = "flow.cleanupChangesShownCount"
 
     var body: some View {
-        let p = skin.palette
-        // Light glass over a bright screen turns its ink dark; the pale pink would vanish there.
-        let pink = skin.onBrightGlass ? Color(red: 0.72, green: 0.12, blue: 0.62) : Color(red: 1, green: 0xbc / 255, blue: 0xf2 / 255)
-        HStack(spacing: 0) {
-            if finished {
-                PillToneMark(tone: .success, size: 12).transition(.scale.combined(with: .opacity))
-                    .padding(.trailing, 5)
+        content()
+            .contentShape(Rectangle())
+            .onTapGesture(perform: openChanges)
+            .onHover { inside in
+                if inside { NSCursor.pointingHand.set(); pause() } else { NSCursor.arrow.set(); resume() }
             }
-            if autoCleanup {
-                Text("Cleaned up!").font(skin.type.font(.button)).foregroundStyle(p.ink)
-                Text("  See what's changed").font(skin.type.font(.button)).foregroundStyle(pink)
-            } else {
-                Text("Done.").font(skin.type.font(.button)).foregroundStyle(p.ink)
-                Text(" See changes").font(skin.type.font(.button)).foregroundStyle(pink)
-            }
-        }
-        .lineLimit(1)
-        .padding(.horizontal, skin.metrics.statusPadding)
-        .frame(width: size.width, height: size.height)
-        .background(Capsule().fill(hovering ? (skin.onBrightGlass ? Color.black.opacity(0.1) : Color(white: 0.29)) : .clear))
-        .contentShape(Rectangle())
-        .onTapGesture(perform: openChanges)
-        .onHover { inside in
-            hovering = inside
-            if inside { NSCursor.pointingHand.set(); pause() } else { NSCursor.arrow.set(); resume() }
-        }
-        .onAppear { begin() }
-        .onDisappear { timer?.cancel() }
-        .accessibilityLabel(autoCleanup ? "Cleaned up. See what's changed" : "Done. See changes")
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction { openChanges() }
+            .onAppear { begin() }
+            .onDisappear { timer?.cancel() }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel((autoCleanup ? PillWord.cleanedUp : .polished).now + ". " + PillWord.seeChanges.now)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { openChanges() }
     }
 
     private func begin() {
-        withAnimation(.spring(response: 0.3, dampingFraction: 0.6).delay(0.12)) { finished = true }
         var seconds = 5.0
         if autoCleanup {
-            let shown = UserDefaults.standard.integer(forKey: Self.shownKey)
-            seconds = PillWispr.changesSeconds(autoCleanup: true, earlierShowings: shown)
-            UserDefaults.standard.set(shown + 1, forKey: Self.shownKey)
+            let key = "flow.cleanupChangesShownCount"
+            let shown = UserDefaults.standard.integer(forKey: key)
+            seconds = PillRules.changesSeconds(autoCleanup: true, earlierShowings: shown)
+            UserDefaults.standard.set(shown + 1, forKey: key)
         }
         run(seconds: seconds)
     }
@@ -474,6 +627,8 @@ struct PillChangesFace: View {
 
 struct PillBudView: View {
     let bud: PillBud
+    /// Beside a standing pill the wand and its arrow stand too.
+    var vertical = false
     let actions: PillActions
     @Environment(\.pillSkin) private var skin
     @AppStorage("flow.lastPolishLevel") private var lastPolishLevel = "medium"
@@ -486,7 +641,7 @@ struct PillBudView: View {
                 PillCrossGlyph().stroke(p.ink, style: StrokeStyle(lineWidth: 1.5, lineCap: .round)).frame(width: 8, height: 8)
             }
         case .finish:
-            PillGlyphButton(segment: nil, label: "Finish and paste", actions: actions, action: actions.finish) {
+            PillGlyphButton(segment: nil, label: "Finish and Paste", actions: actions, action: actions.finish) {
                 ZStack {
                     Circle().fill(p.confirmFill).frame(width: 20, height: 20)
                     PillCheckGlyph().stroke(p.confirmInk, style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
@@ -494,21 +649,23 @@ struct PillBudView: View {
                 }
             }
         case .note:
-            PillGlyphButton(segment: .note, label: "New note", actions: actions, action: actions.newNote) {
+            PillGlyphButton(segment: .note, label: "New Note", actions: actions, action: actions.newNote) {
                 Image(systemName: "smallcircle.filled.circle").font(.system(size: 12.5)).foregroundStyle(p.ink)
             }
         case .wand:
-            HStack(spacing: 0) {
+            let stack = vertical ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+            stack {
                 PillGlyphButton(segment: .wand, label: "Polish", actions: actions, action: { actions.polish(lastPolishLevel) }) {
                     Image(systemName: "wand.and.stars").font(.system(size: 12.5)).foregroundStyle(p.ink)
                 }
-                .frame(width: skin.metrics.thickness)
-                PillGlyphButton(segment: .wandOptions, label: "Polish options", actions: actions, action: actions.polishOptions) {
+                .frame(width: skin.metrics.thickness, height: skin.metrics.thickness)
+                PillGlyphButton(segment: .wandOptions, label: "Polish Options", actions: actions, action: actions.polishOptions) {
                     PillChevronUpGlyph().stroke(p.inkSecondary, style: StrokeStyle(lineWidth: 1.2, lineCap: .round, lineJoin: .round))
                         .frame(width: 9, height: 9)
                 }
-                .frame(width: skin.metrics.readyOptions)
-                .padding(.trailing, 2)
+                .frame(width: vertical ? skin.metrics.thickness : skin.metrics.readyOptions,
+                       height: vertical ? skin.metrics.readyOptions : skin.metrics.thickness)
+                .padding(vertical ? .bottom : .trailing, 2)
             }
         }
     }
@@ -553,15 +710,15 @@ struct PillPressStyle: ButtonStyle {
 }
 
 /// The meeting face's left part: a pulsing red dot, "Notes" and the elapsed time at 60%.
-/// The "Not this one" control beside Stop on caught notes.
 enum PillMeetingDismiss {
     /// Its button (22 pt plus its 6 pt hit margin) and the gap before Stop.
-    static let extraWidth: CGFloat = 32
+    static let extraWidth: CGFloat = 28
 }
 
 struct PillMeetingLabel: View {
     let paused: Bool
     let startedAt: Date?
+    var problem: String?
     @Environment(\.pillSkin) private var skin
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -572,7 +729,14 @@ struct PillMeetingLabel: View {
             } else {
                 PillMeetingDot()
             }
-            Text("Notes").font(PillCardType.title(skin)).foregroundStyle(skin.palette.ink).lineLimit(1)
+            if problem != nil {
+                // Use the Notes label's space. Long timers, side docks and the
+                // two controls on automatically caught calls keep their room.
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12, weight: .semibold)).foregroundStyle(skin.palette.ink)
+            } else {
+                Text("Notes").font(PillCardType.title(skin)).foregroundStyle(skin.palette.ink).lineLimit(1)
+            }
             if let startedAt {
                 TimelineView(.periodic(from: .now, by: 1)) { tick in
                     Text(Self.elapsed(from: startedAt, to: tick.date))
@@ -584,7 +748,8 @@ struct PillMeetingLabel: View {
         }
         .fixedSize()
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(paused ? "Notes paused" : "Notes recording")
+        .accessibilityLabel(problem ?? (paused ? "Notes paused" : "Notes recording"))
+        .help(problem ?? "Show Notes")
     }
 
     /// m:ss, or h:mm:ss after an hour.
@@ -620,11 +785,11 @@ extension PillSkin.Metrics {
         switch state {
         case .resting: return resting.width
         case .ready: return readyLength
-        case .starting, .pushToTalk: return pushToTalkLength
-        case .handsFree: return handsFreeLength
-        case .processing: return PillWispr.processingWidth
+        case .starting, .pushToTalk: return workLength
+        case .handsFree: return workLength
+        case .processing: return workLength
         case .meeting: return meetingLength
-        case .audioFailure, .pasteFailure, .microphoneUnavailable: return PillWispr.errorWidth
+        case .audioFailure, .pasteFailure, .microphoneUnavailable: return workLength
         }
     }
 

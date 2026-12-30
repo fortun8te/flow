@@ -45,10 +45,8 @@ public final class HyperbolicPolisher {
 
     // MARK: - Config
 
-    /// API key read from UserDefaults. Returns nil (not empty string) when absent
-    /// so callers can distinguish "key not set" from "key is an empty string".
-    /// Hyperbolic keys don't share a stable prefix the way Cerebras (`csk-`) or
-    /// Groq (`gsk_`) do, so we just validate length.
+    /// API key read from UserDefaults. Hyperbolic keys don't share a stable prefix the way Cerebras (`csk-`) or Groq
+    /// (`gsk_`) do, so we just validate length.
     public static var apiKey: String? {
         let stored = SecretStore.shared.read(.hyperbolic)
         let looksValid = stored.count >= 20

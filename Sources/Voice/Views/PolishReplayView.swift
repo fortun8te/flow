@@ -31,9 +31,6 @@ struct GoldenCase: Identifiable, Codable, Equatable {
     let notes: String?
     let cleanupLevel: String?
     let personality: String?
-    /// Optional triple-ASR snapshot embedded in a golden case (lets a case
-    /// freeze "what each model said" so the replay view shows the same data
-    /// every run without needing to re-record).
     let tripleASR: TripleASRCapture?
 
     // Explicit CodingKeys + custom decode so older cases that omit
@@ -80,11 +77,8 @@ struct GoldenCase: Identifiable, Codable, Equatable {
 
 // MARK: - TripleASRCapture
 //
-// Snapshot of all three ASR transcripts (Parakeet v2, Granite 4.0, Moonshine
-// Tiny) plus the merged + polished outputs from a single dictation. Persisted
-// to ~/Library/Application Support/Voice/last_triple_asr.json after each live
-// dictation that took the triple-model merge path, so the Polish Replay
-// window can surface "what each model said" even after a restart.
+// Snapshot of all three ASR transcripts (Parakeet v2, Granite 4.0, Moonshine Tiny) plus the merged + polished outputs
+// from a single dictation.
 //
 // Read-only consumer of the merge pipeline — nothing here changes ASR routing.
 

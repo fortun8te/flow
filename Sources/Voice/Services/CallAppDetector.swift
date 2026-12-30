@@ -1,16 +1,3 @@
-// CallAppDetector.swift
-// Notices when Jordan is on a call, so meeting notes can start by themselves (30 Nov 2026 rewrite).
-//
-// Signal: which app is reading the microphone right now (Core Audio process objects, macOS 14.2+). Flow's own
-// process is excluded, so dictation never looks like a call.
-//   • Call apps (Zoom, Teams, Slack huddles, FaceTime, Discord, Webex): the app holds the mic for 6 s.
-//   • Messengers (WhatsApp, Telegram): 15 s, so a quick voice message is not a call.
-//   • Browsers (Chrome, Arc, Safari, Brave, Edge, Firefox): 8 s, AND either a video call on the user's calendar right
-//     now or a browser window titled like a call (Google Meet, Zoom, Teams, Whereby, Webex, Jitsi). A browser using
-//     the mic for anything else is ignored.
-// The call ends when that app has let go of the mic for 15 s, or quits.
-// "Not this one" suppresses the current call until it ends; a manual Stop does the same (no new transition fires).
-//
 // Never touches ScreenCaptureKit (no screen-recording indicator from detection). Window titles come from
 // CGWindowList, which only reads them; nothing is captured.
 // On macOS older than 14.2 it falls back to the old rule: a known call app is frontmost while the mic is in use.
@@ -27,6 +14,10 @@ final class CallAppDetector {
     /// `(active, bundleID)`: bundleID is the app that owns the call.
     var onCallStateChange: ((Bool, String?) -> Void)?
 
+    /// Delay the *transition* while dictating instead of losing the only start edge.
+    /// A later tick must still prove that the call is active.
+    var canStart: (() -> Bool)?
+
     static let knownCallApps: [String: String] = [
         "com.hnc.Discord": "Discord",
         "us.zoom.xos": "Zoom",
@@ -39,6 +30,8 @@ final class CallAppDetector {
         "ru.keepcoder.Telegram": "Telegram",
         "com.cisco.webexmeetingsapp": "Webex",
         "Cisco-Systems.Spark": "Webex",
+        "org.whispersystems.signal-desktop": "Signal",
+        "com.facebook.archon": "Messenger",
         // Browsers: only with a call on the calendar or a call-titled window.
         "com.google.Chrome": "Browser",
         "company.thebrowser.Browser": "Browser",
@@ -47,12 +40,38 @@ final class CallAppDetector {
         "com.microsoft.edgemac": "Browser",
         "org.mozilla.firefox": "Browser",
         "com.vivaldi.Vivaldi": "Browser",
+        "company.thebrowser.dia": "Browser",
+        "ai.perplexity.comet": "Browser",
+        "app.zen-browser.zen": "Browser",
+        "com.operasoftware.Opera": "Browser",
     ]
 
-    private static let messengers: Set<String> = ["desktop.WhatsApp", "net.whatsapp.WhatsApp", "ru.keepcoder.Telegram"]
+    private static let messengers: Set<String> = ["desktop.WhatsApp", "net.whatsapp.WhatsApp", "ru.keepcoder.Telegram",
+                                                  "org.whispersystems.signal-desktop", "com.facebook.archon"]
     private static let browsers: Set<String> = Set(knownCallApps.filter { $0.value == "Browser" }.map(\.key))
     private static let callTitles = ["google meet", "meet -", "meet –", "zoom meeting", "zoom workplace", "microsoft teams",
-                                     "| microsoft teams", "whereby", "webex", "jitsi", "around", "gather", "riverside", "huddle"]
+                                     "| microsoft teams", "whereby", "webex", "jitsi", "around.co", "gather.town", "riverside.fm", "huddle"]
+
+    /// Called only on a MeetBridge signal. A switch to a non-browser window
+    /// should never turn that app into the source of a meeting.
+    static func browserSource(frontmost: String?, active: String?) -> String? {
+        [active, frontmost].compactMap { $0 }.first { browsers.contains($0) }
+    }
+
+    static func callWindowTitle(_ value: String) -> Bool {
+        let title = value.lowercased()
+        // The dashboard and recording archive contain the names of calls too.
+        // Require an explicit live session, never an ordinary lesson or replay.
+        if title.contains("ecom uni") || title.contains("ecomuni") {
+            if ["recording", "replay", "playlist", "watch.ecomuniversity.com"].contains(where: { title.contains($0) }) {
+                return false
+            }
+            if ["live call", "live coaching", "live workshop"].contains(where: { title.contains($0) }) { return true }
+        }
+        if callTitles.contains(where: { title.contains($0) }) { return true }
+        return title.range(of: #"(?<![a-z-])[a-z]{3}-[a-z]{4}-[a-z]{3}(?![a-z-])"#, options: .regularExpression) != nil
+            && title.contains("meet")
+    }
 
     /// Friendly label for an app key ("Zoom", "Google Meet" …).
     static func label(for bundle: String?) -> String {
@@ -64,15 +83,25 @@ final class CallAppDetector {
     // MARK: - State
 
     private var timer: Timer?
-    private let tickInterval: TimeInterval = 3
+    private let tickInterval: TimeInterval = 6
     private var workspaceObservers: [NSObjectProtocol] = []
     /// When each candidate app was first seen holding the mic in this unbroken run.
     private var holdingSince: [String: Date] = [:]
     private var lastSeen: [String: Date] = [:]
     private let stopAfter: TimeInterval = 15
+    /// Muting in some web calls lets go of the microphone. While the call window is still there, wait longer.
+    private let mutedBrowserGrace: TimeInterval = 45
+    /// Joining a call and then switching tabs hides its title. Seeing it recently is enough.
+    private var callTitleSeen: [String: Date] = [:]
+    private let titleMemory: TimeInterval = 180
+    /// Looks closer while an app might be starting a call, so the wait is the hold time and not the poll.
+    private let eagerInterval: TimeInterval = 2
+    private var currentInterval: TimeInterval = 0
+    /// Replaced in tests. The titles of a browser's windows, also on other Spaces and minimised.
+    var windowTitles: (String) -> [String] = CallAppDetector.liveWindowTitles
+    var calendarCallNow: () -> Bool = { MeetingCalendarService.shared.currentCall != nil }
 
     private(set) var currentActiveBundle: String?
-    /// "Not this one" (or a manual stop) for the current call: stay quiet until it ends.
     private(set) var suppressedBundle: String?
 
     // Legacy fallback streaks (macOS < 14.2).
@@ -89,13 +118,21 @@ final class CallAppDetector {
             Task { @MainActor [weak self] in self?.handleAppTerminated(bundle: bundle) }
         }
         workspaceObservers = [terminateObs]
-        let t = Timer.scheduledTimer(withTimeInterval: tickInterval, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.tick() }
-        }
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
+        schedule(every: tickInterval)
         tick()
         print("[CallAppDetector] started — mic owner every \(Int(tickInterval))s")
+    }
+
+    private func schedule(every interval: TimeInterval) {
+        guard timer == nil || interval != currentInterval else { return }
+        timer?.invalidate()
+        currentInterval = interval
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.tick() }
+        }
+        t.tolerance = interval * 0.15
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
     }
 
     func stop() {
@@ -106,6 +143,7 @@ final class CallAppDetector {
         timer = nil
         holdingSince.removeAll()
         lastSeen.removeAll()
+        callTitleSeen.removeAll()
         positiveStreak.removeAll()
         negativeStreak.removeAll()
         suppressedBundle = nil
@@ -116,7 +154,6 @@ final class CallAppDetector {
         print("[CallAppDetector] stopped")
     }
 
-    /// Ignore the current call until it ends ("Not this one", or he stopped the notes himself).
     func suppressCurrentCall() {
         guard let bundle = currentActiveBundle else { return }
         suppressedBundle = bundle
@@ -147,28 +184,67 @@ final class CallAppDetector {
         return 6
     }
 
-    /// A browser counts only with evidence of a call: the calendar says one is on now, or a window is titled like one.
-    private func browserLooksLikeCall(_ bundle: String) -> Bool {
-        if MeetingCalendarService.shared.currentCall != nil { return true }
-        let pids = Set(NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier == bundle }.map(\.processIdentifier))
-        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return false }
-        for w in windows {
-            guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, pids.contains(pid),
-                  let title = (w[kCGWindowName as String] as? String)?.lowercased(), !title.isEmpty else { continue }
-            if Self.callTitles.contains(where: { title.contains($0) }) { return true }
+    /// A browser counts only with evidence of a call: the calendar says one is on now, or a window is or was
+    /// just titled like one.
+    private func browserLooksLikeCall(_ bundle: String, now: Date) -> Bool {
+        if calendarCallNow() { return true }
+        noteCallTitle(bundle, now: now)
+        return callTitleSeen[bundle].map { now.timeIntervalSince($0) <= titleMemory } ?? false
+    }
+
+    @discardableResult
+    private func noteCallTitle(_ bundle: String, now: Date) -> Bool {
+        guard windowTitles(bundle).contains(where: Self.callWindowTitle) else { return false }
+        callTitleSeen[bundle] = now
+        return true
+    }
+
+    /// Titles only, nothing is captured. Installed web apps (com.google.Chrome.app.…) belong to their browser.
+    private static func liveWindowTitles(_ bundle: String) -> [String] {
+        let pids = Set(NSWorkspace.shared.runningApplications.filter {
+            $0.bundleIdentifier == bundle || $0.bundleIdentifier?.hasPrefix(bundle + ".") == true
+        }.map(\.processIdentifier))
+        guard !pids.isEmpty, let windows = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] else { return [] }
+        return windows.compactMap { window in
+            guard let pid = window[kCGWindowOwnerPID as String] as? pid_t, pids.contains(pid),
+                  let title = window[kCGWindowName as String] as? String, !title.isEmpty else { return nil }
+            return title
         }
-        return false
     }
 
     private func tick() {
-        guard let users = MicActivityProbe.inputUsers() else { legacyTick(); return }
-        let now = Date()
+        guard #available(macOS 14.2, *) else { legacyTick(); return }
+        // A transient probe error is not evidence that the foreground app owns
+        // the microphone. Never downgrade to the old global-mic heuristic.
+        guard let users = MicActivityProbe.inputUsers() else {
+            // The same release grace absorbs a brief outage, but a failed
+            // probe must not keep an automatic recording running forever.
+            evaluate(holders: [], now: Date())
+            return
+        }
         let holders = Set(users.compactMap { normalize($0.bundleID) })
+        evaluate(holders: holders, now: Date())
+        schedule(every: currentActiveBundle == nil && !holders.isEmpty ? eagerInterval : tickInterval)
+    }
+
+    func evaluate(holders: Set<String>, now: Date) {
+        // Only a *confirmed* call gets the 15-second release grace. Several
+        // short voice notes must not add up to one continuous microphone hold.
+        holdingSince = holdingSince.filter { bundle, _ in
+            guard holders.contains(bundle), let last = lastSeen[bundle] else { return false }
+            return (0...tickInterval * 2).contains(now.timeIntervalSince(last))
+        }
         for bundle in holders {
             lastSeen[bundle] = now
             if holdingSince[bundle] == nil { holdingSince[bundle] = now }
         }
-        for (bundle, seen) in lastSeen where now.timeIntervalSince(seen) > stopAfter {
+        for bundle in holders where Self.browsers.contains(bundle) { noteCallTitle(bundle, now: now) }
+        for (bundle, seen) in lastSeen {
+            let silent = now.timeIntervalSince(seen)
+            guard silent > stopAfter else { continue }
+            if bundle == currentActiveBundle, Self.browsers.contains(bundle), silent <= mutedBrowserGrace,
+               noteCallTitle(bundle, now: now) { continue }
             lastSeen[bundle] = nil
             holdingSince[bundle] = nil
         }
@@ -177,14 +253,16 @@ final class CallAppDetector {
             if lastSeen[active] == nil {
                 print("[CallAppDetector] \(active) let go of the mic — call ended")
                 currentActiveBundle = nil
+                callTitleSeen[active] = nil
                 if suppressedBundle == active { suppressedBundle = nil }
                 onCallStateChange?(false, active)
             }
             return
         }
+        guard canStart?() != false else { return }
         let ready = holders.filter { bundle in
             guard let since = holdingSince[bundle], now.timeIntervalSince(since) >= holdNeeded(bundle) else { return false }
-            return !Self.browsers.contains(bundle) || browserLooksLikeCall(bundle)
+            return !Self.browsers.contains(bundle) || browserLooksLikeCall(bundle, now: now)
         }
         // Prefer a real call app over a browser when both hold the mic.
         if let chosen = ready.sorted(by: { (Self.browsers.contains($0) ? 1 : 0, $0) < (Self.browsers.contains($1) ? 1 : 0, $1) }).first {
@@ -211,14 +289,16 @@ final class CallAppDetector {
                 if suppressedBundle == active { suppressedBundle = nil }
                 onCallStateChange?(false, active)
             }
-        } else if let chosen = positiveStreak.filter({ $0.value >= 2 }).max(by: { $0.value < $1.value })?.key {
+        } else if canStart?() != false, let chosen = positiveStreak.filter({ $0.value >= 2 }).max(by: { $0.value < $1.value })?.key {
             currentActiveBundle = chosen
             onCallStateChange?(true, chosen)
         }
     }
 
     private func handleAppTerminated(bundle: String?) {
-        guard let bundle, let key = normalize(bundle) else { return }
+        // Browser renderers and audio helpers can exit during a live call.
+        // Only the owning application quitting ends a call immediately.
+        guard let key = bundle, Self.knownCallApps[key] != nil else { return }
         holdingSince[key] = nil
         lastSeen[key] = nil
         if currentActiveBundle == key {

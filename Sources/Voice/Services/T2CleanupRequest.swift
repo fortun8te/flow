@@ -1,9 +1,6 @@
 import Foundation
 
 /// The v3 training control table, for automatic dictation only. Off never makes a request.
-/// Installation receipt in manifest.json must bind capability to the active file:
-/// {"active":"t2.gguf","contracts":{"t2.gguf":["t2-cleanup-control-v3"]}}
-/// A filename or a UI choice alone does not establish that a model learned these controls.
 struct T2CleanupOptions: Equatable, Sendable {
     static let contract = "t2-cleanup-control-v3"
     /// Prose requires separate reviewed supervision; the base contract permits automatic structure only.

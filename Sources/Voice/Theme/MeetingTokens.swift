@@ -4,13 +4,8 @@
 // transcribed / failed) and the row interaction surface (hover,
 // active/expanded, hairline border).
 //
-// These exist because BigMenuWindow.swift currently spells the
-// same opacity literals (0.03 hover, 0.05 expanded, 0.06 border)
-// and the same state colors (.red, .orange) inline at ~20 call
-// sites. New views that touch the meeting list — context menus,
-// the calendar's "meetings on this day" hover state, the audio
-// player's recording indicator — should pull from here instead
-// of guessing fresh numbers.
+// These exist because BigMenuWindow.swift currently spells the same opacity literals (0.03 hover, 0.05 expanded, 0.06
+// border) and the same state colors (.red, .orange) inline at ~20 call sites.
 //
 // Numeric opacities mirror the existing values in BigMenuWindow
 // so adopting these tokens in new code reads visually identical
@@ -49,14 +44,9 @@ extension Color {
     /// a smooth opacity pulse driven by the row view.
     static let meetingRecording: Color = .red
 
-    /// Amber for transcribing-in-flight and "audio only, tap to
-    /// transcribe". Visibly different from `meetingRecording` so
-    /// users can tell "live" from "processing" at a glance.
+    /// Visibly different from `meetingRecording` so users can tell "live" from "processing" at a glance.
     static let meetingTranscribing: Color = .orange
 
-    /// Same amber as `meetingTranscribing` — kept as a separate
-    /// token so the call site reads as intent ("this row has
-    /// audio but no segments") rather than as a color reuse.
     static let meetingUntranscribed: Color = .orange
 
     /// Done rows render no leading stripe; transparent keeps a
@@ -64,8 +54,6 @@ extension Color {
     static let meetingDone: Color = .clear
 
     /// Red for terminal failure (transcribe failed, audio missing).
-    /// Same hue as `meetingRecording` because the user's mental
-    /// model — "something is wrong, look here" — overlaps.
     static let meetingFailed: Color = .red
 
     // MARK: Row surface tints
@@ -75,9 +63,6 @@ extension Color {
     // `@Environment(\.colorScheme)` plumbing at the call site.
 
     /// Background tint for a row the cursor is hovering over.
-    /// Subtle enough that a long list doesn't shimmer when the
-    /// pointer drifts across it, strong enough to read as an
-    /// affordance ("this row is clickable").
     static let rowHover: Color = Color.primary.opacity(0.03)
 
     /// Background tint for the row that is currently expanded

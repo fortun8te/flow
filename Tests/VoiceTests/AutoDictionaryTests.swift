@@ -361,7 +361,7 @@ final class AutoDictionaryTests: XCTestCase {
         XCTAssertEqual(store.entry(heard: "porperly", written: "properly")?.status, .live)
         XCTAssertEqual(store.entry(heard: "github", written: "GitHub")?.status, .pending)
         let saved = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
-        XCTAssertEqual(saved["rulesRevision"] as? Int, 1)
+        XCTAssertEqual(saved["rulesRevision"] as? Int, AutoDictionary.Rules.revision)
     }
 
     func testLowercaseAndSnippetEntriesNeverRewriteCapitals() {

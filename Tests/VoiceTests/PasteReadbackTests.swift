@@ -131,6 +131,13 @@ final class PasteReadbackTests: XCTestCase {
                        .finish(.notLanded))
     }
 
+    func testAMissedTextWithParagraphsIsPastedOnceMore() {
+        XCTAssertEqual(PasteReadback.nextStep(verdict: .notLanded, firstVerdict: .notLanded, canType: false, canPaste: true), .pasteOnce)
+        XCTAssertEqual(PasteReadback.nextStep(verdict: .notLanded, firstVerdict: .unknown, canType: false, canPaste: true), .finish(.notLanded))
+        XCTAssertEqual(PasteReadback.nextStep(verdict: .unknown, firstVerdict: .notLanded, canType: false, canPaste: true), .finish(.unknown))
+        XCTAssertEqual(PasteReadback.nextStep(verdict: .notLanded, firstVerdict: .notLanded, canType: false, canPaste: true, lastLook: false), .lookAgain)
+    }
+
     func testReadableMissAfterInconclusiveLookKeepsRecoveryWithoutTyping() {
         let step = PasteReadback.nextStep(verdict: .notLanded, firstVerdict: .unknown, canType: true)
         XCTAssertEqual(step, .finish(.notLanded))

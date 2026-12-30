@@ -20,11 +20,32 @@ enum DictationRecoveryRules {
         return true
     }
 
+    static func isWordless(_ entry: Meeting) -> Bool {
+        entry.segments.isEmpty && (entry.finalText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// True for a dictation of the last week that has sound on disk but no words, such as one with drawings whose
+    /// words were never read.
+    static func needsWords(_ entry: Meeting, now: Date, audioFileExists: Bool) -> Bool {
+        entry.kind == .dictation && isWordless(entry) && audioFileExists
+            && now.timeIntervalSince(entry.date) < 7 * 24 * 60 * 60
+    }
+
+    /// Run `work`, and again after each wait when it throws. The last error is the one reported.
+    @MainActor
+    static func trying<T>(waits: [Double], _ work: @MainActor () async throws -> T) async throws -> T {
+        for wait in waits {
+            do { return try await work() } catch is CancellationError { throw CancellationError() } catch {
+                try await Task.sleep(for: .seconds(wait))
+            }
+        }
+        return try await work()
+    }
+
     /// Shown when a capture produced no transcript. Says what to check.
     static let emptyTranscriptMessage =
         "No words transcribed. Check your microphone in Sound settings."
 
-    /// The same notice, naming the microphone that recorded the silence (22 Nov 2026: 11 of 43 runs ended empty).
     static func emptyTranscriptMessage(mic: String?) -> String {
         guard let mic = mic?.trimmingCharacters(in: .whitespacesAndNewlines), !mic.isEmpty else {
             return emptyTranscriptMessage
@@ -35,10 +56,9 @@ enum DictationRecoveryRules {
     /// A press shorter than this with nothing heard is a slip of the fn key, not a failed dictation.
     static let accidentalTapSeconds: TimeInterval = 1.0
 
-    /// The empty-transcript notice, or nil when the key was only tapped. Of 56 silent captures between
-    /// 28 Nov and 2 Dec 2026, 33 were held under a second; each one raised a six-second microphone alert.
-    static func emptyTranscriptNotice(mic: String?, heldSeconds: TimeInterval) -> String? {
-        guard heldSeconds.isFinite, heldSeconds >= accidentalTapSeconds else { return nil }
+    /// The empty-transcript notice, or nil when the key was only tapped.
+    static func emptyTranscriptNotice(mic: String?, heldSeconds: TimeInterval, newerRecording: Bool = false) -> String? {
+        guard !newerRecording, heldSeconds.isFinite, heldSeconds >= accidentalTapSeconds else { return nil }
         return emptyTranscriptMessage(mic: mic)
     }
 

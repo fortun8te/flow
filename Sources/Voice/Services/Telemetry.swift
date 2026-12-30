@@ -8,12 +8,6 @@
 // Helps users (and us, when they share the file) debug issues
 // without crash reporters or analytics SDKs.
 //
-// Public API:
-//   Telemetry.log("event_name", properties: [...])
-//   Telemetry.signal("phase", "detail", properties: [...])  // state transitions
-//   Telemetry.snapshot(reason:, extra:)                     // health/config dump
-//   Telemetry.maskKey(_:)  -> "csk-abcd…(len 51)"           // never logs secrets
-//   Telemetry.logURL  -> URL?
 //
 // Auto-rotates at 5MB: events.jsonl -> events.jsonl.1 (clobbered).
 //
@@ -27,7 +21,6 @@ import Foundation
 enum Telemetry {
 
     private static let queue = DispatchQueue(label: "voice.telemetry", qos: .utility)
-    // 100 MB (25 Nov 2026, was 5 MB): one rotated slot is kept, so a small cap erased route and outcome history.
     private static let maxBytes: UInt64 = 100 * 1024 * 1024
     private static let isoFormatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -127,10 +120,8 @@ enum Telemetry {
         log(phase, properties: props)
     }
 
-    /// Redact an API key down to a short prefix + length so the JSONL log
-    /// proves *which* key is loaded (or that none is) WITHOUT ever writing the
-    /// secret. Empty input → "<none>". Short input → "<set len N>" (no prefix,
-    /// so a tiny accidental value can't be reconstructed).
+    /// Redact an API key down to a short prefix + length so the JSONL log proves *which* key is loaded (or that none
+    /// is) WITHOUT ever writing the secret. Empty input → "<none>".
     static func maskKey(_ key: String) -> String {
         if key.isEmpty { return "<none>" }
         guard key.count >= 8 else { return "<set len \(key.count)>" }
@@ -170,8 +161,6 @@ enum Telemetry {
             "os": ProcessInfo.processInfo.operatingSystemVersionString,
         ]
         // Merge caller-supplied context (engine, failure reasons, config flags).
-        // Callers pass the raw key under "cloud_key_raw"; we mask it here so the
-        // secret never leaves this function unredacted.
         for (k, v) in extra {
             if k == "cloud_key_raw", let raw = v as? String {
                 props["cloud_key"] = maskKey(raw)

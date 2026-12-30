@@ -34,6 +34,8 @@
 	<string>Flow reads upcoming meetings only when you connect your calendar.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Flow transcribes your speech to text on-device.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Flow listens to what your speakers play so it can keep music out of your dictation.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Flow listens for the wake phrase to start dictation hands-free. Recognition runs on-device.</string>
 </dict>

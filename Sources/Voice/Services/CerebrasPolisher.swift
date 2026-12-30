@@ -4,10 +4,6 @@
 // Llama 3.3 70B at ~2000 tokens/sec — polish lands in 200-500ms with
 // near-frontier quality, compared to ~600-1500ms on our local 4B model.
 //
-// Use cases:
-//   - User opts in via Settings → "Cloud polish (Cerebras)"
-//   - Long / multi-topic / complex dictations route to Cerebras
-//   - Short utterances stay local for offline use and minimal latency
 //
 // Privacy: Cerebras' TOS (as of late 2025) explicitly does NOT train on
 // API requests. Data is processed for the inference call and not retained
@@ -116,8 +112,7 @@ public final class CerebrasPolisher {
     /// Timestamp of the most recent successful polish, used by `isHealthy()`.
     public private(set) var lastSuccessAt: Date?
 
-    /// One-line metrics snapshot for logging. Example:
-    /// `"Cerebras: 47 successes, avg=312ms, fails={timeout-firsttoken: 3, rate-limit: 1}"`
+    /// One-line metrics snapshot for logging.
     public var metrics: String {
         let total = successCount + failureCounts.values.reduce(0, +)
         if total == 0 { return "Cerebras: idle" }
@@ -154,21 +149,6 @@ public final class CerebrasPolisher {
 
     /// Last failure reason, if any. Set by polish() when a cloud call fails.
     /// Used by the orchestrator to surface a toast.
-    ///
-    /// Structured values (see `FailureReason` enum):
-    ///   - "rate-limit"           — HTTP 429
-    ///   - "auth"                 — HTTP 401/403
-    ///   - "timeout-firsttoken"   — no first SSE byte within first-token budget
-    ///   - "timeout-total"        — request exceeded total timeout
-    ///   - "network"              — connection/DNS failure
-    ///   - "server-error"         — HTTP 5xx
-    ///   - "bad-request"          — HTTP 400
-    ///   - "empty-response"       — empty body / no streamed content
-    ///   - "not-configured"       — toggle off or missing API key
-    ///   - "encode-failed"        — JSON serialization of payload failed
-    ///   - "rate-limit-local"     — local rate limiter blocked the call
-    /// Compound values get a "transient: …" / "permanent: …" prefix to
-    /// indicate the retry layer's verdict.
     public private(set) var lastFailureReason: String?
 
     /// Internal result type for the single-attempt helper.
@@ -321,12 +301,8 @@ public final class CerebrasPolisher {
             ],
             "temperature": 0.2,
             "max_tokens": maxTokens,
-            // gpt-oss-120b is a REASONING model: at default effort it spends
-            // the whole max_tokens budget "thinking" before emitting the
-            // answer, so on larger inputs `content` came back EMPTY → the app
-            // demoted to the slow local 4B (the "it's using local / it's slow"
-            // bug). Light-touch polish needs zero reasoning — "low" makes it
-            // emit the cleaned text immediately. Cerebras accepts this field.
+            // Light-touch polish needs zero reasoning — "low" makes it emit the cleaned text immediately. Cerebras
+            // accepts this field.
             "reasoning_effort": "low",
             "stream": true,
             "stream_options": ["include_usage": true],
@@ -532,14 +508,8 @@ public final class CerebrasPolisher {
         case 401, 403: return .permanentFailure("auth")
         case 404: return .permanentFailure("bad-request")
         case 429:
-            // Cerebras free tier is 30 RPM. A 429 doesn't mean "this request
-            // is unrecoverable forever" — it means "you sent too many in the
-            // last 60 seconds." The rate window typically resets within
-            // 5-15 seconds for a burst, so a transient retry with the
-            // existing backoff (200ms + 500ms) gives the window a chance to
-            // clear. If it's still 429 after 2 retries, the caller falls
-            // through to local. Treat as transient so the retry layer kicks
-            // in instead of immediately demoting.
+            // Cerebras free tier is 30 RPM. If it's still 429 after 2 retries, the caller falls through to local.
+            // Treat as transient so the retry layer kicks in instead of immediately demoting.
             return .transientFailure("rate-limit")
         case 500..<600: return .transientFailure("server-error")
         default: return .transientFailure("server-error")
@@ -551,11 +521,8 @@ public final class CerebrasPolisher {
         failureCounts[reason, default: 0] += 1
     }
 
-    /// Heuristic guard for the reasoning-channel fallback. Returns true when
-    /// the text reads like exposed chain-of-thought rather than a final
-    /// answer, so we can refuse to surface it. Conservative on purpose: we'd
-    /// rather drop a borderline case than splice "Let me think..." into the
-    /// user's polished output.
+    /// Heuristic guard for the reasoning-channel fallback. Returns true when the text reads like exposed chain-of-
+    /// thought rather than a final answer, so we can refuse to surface it.
     ///
     /// NOTE: This only runs when `content` was empty AND a reasoning field had
     /// text — the common gpt-oss-on-some-hosts case where the *entire* answer
@@ -573,7 +540,6 @@ public final class CerebrasPolisher {
         return markers.contains { head.hasPrefix($0) || head.contains($0) }
     }
 }
-
 
 /// Whether a streamed cloud answer is complete. A nonempty prefix is not an answer: a stream cut
 /// off at the token limit or stopped by a content filter is refused, and so is one that ends with

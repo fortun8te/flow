@@ -280,3 +280,27 @@ struct PillScreenFollowerTests {
         #expect(PillLayout.pixelAligned(CGPoint(x: 10.3, y: 4.74), scale: 1) == CGPoint(x: 10, y: 5))
     }
 }
+
+extension PillScreenFollowerTests {
+    @Test("A cancelled boundary crossing cannot reuse stale dwell")
+    func interruptedDwell() {
+        var f = PillScreenFollower()
+        f.force(1, at: 0)
+        #expect(f.observe(pointerScreen: 2, at: 1) == nil)
+        f.returnedToCurrentScreen()
+        #expect(f.pendingDelay(at: 1.1) == nil)
+        #expect(f.observe(pointerScreen: 2, at: 2) == nil)
+        #expect(f.observe(pointerScreen: 2, at: 2.08) == 2)
+    }
+
+    @Test("Speech starts at the centre, propagates out and returns to exact rest")
+    func speechEnvelope() {
+        let wave = PillWaveSmoother()
+        _ = wave.step(toward: 0.6, at: 0)
+        #expect(wave.envelope.level(at: 0) > wave.envelope.level(at: 0.5))
+        #expect(wave.envelope.level(at: 0.5) > wave.envelope.level(at: 1))
+        for i in 1...120 { _ = wave.step(toward: 0, at: Double(i) / 60) }
+        #expect(wave.value == 0)
+        #expect(wave.envelope.level(at: 1) == 0)
+    }
+}

@@ -29,7 +29,6 @@ enum PillTiming {
     static let engineToastSeconds: TimeInterval = 2.0
     /// Animated frame moves (reposition, screen change). Zero with Reduce Motion.
     static func frameMoveDuration(heightChanged: Bool, reduceMotion: Bool) -> TimeInterval {
-        // 23 Nov 2026: 0.20 s trimmed to 0.18 s; the pill should settle within a fifth of a second.
         reduceMotion ? 0 : (heightChanged ? 0.18 : 0.008)
     }
 }
@@ -92,15 +91,21 @@ extension PillLayout {
     }
 }
 
-/// The quick switch between screens: the window fades out on the old screen and in on the new one while
-/// the pill shrinks a little toward its dock and grows back (`OverlayPillView` scales on these notices).
+/// One way to go somewhere else, for another screen and another place, at rest and while it works: the window
+/// fades out while the pill goes a few points past its own edge, and at the new place it comes back in from that
+/// place's edge (`OverlayPillView` moves on these notices). It never slides across the screen.
 enum PillScreenSwitch {
     static let notification = Notification.Name("flow.pillScreenSwitch")
     static let phaseKey = "phase"
-    // 23 Nov 2026: out 0.07 s + in 0.11 s = 0.18 s in total (was 0.06 + 0.16 = 0.22 s).
-    static let outSeconds = 0.07
-    static let inSeconds = 0.11
-    static let shrink: CGFloat = 0.92
+    // Most of the transition belongs to the destination. Keep the dock edge pinned.
+    static let outSeconds = 0.045
+    static let inSeconds = 0.095
+
+    /// Toward the edge the pill is docked on: that is where it goes and where it comes from.
+    static func travel(_ dock: PillDockEdge) -> CGSize {
+        if dock.isSide { return CGSize(width: dock.pin.x == 0 ? -5 : 5, height: 0) }
+        return CGSize(width: 0, height: dock.pin.y == 0 ? -5 : 5)
+    }
 }
 
 /// Which screen the pill lives on. It follows the pointer: a new screen wins once the pointer has stayed
@@ -108,8 +113,6 @@ enum PillScreenSwitch {
 /// the screen it just left, within `cooldown` of a switch, needs `returnDwell`, so a pointer resting on a
 /// boundary cannot make it ping-pong. Pure: screens are display ids, time is seconds.
 struct PillScreenFollower: Equatable {
-    // 23 Nov 2026: returnDwell 0.35 s made going back to the screen just left feel stuck; now 0.12 s, still
-    // enough to stop a pointer resting on a boundary from ping-ponging.
     static let dwell: TimeInterval = 0.07
     static let returnDwell: TimeInterval = 0.12
     static let cooldown: TimeInterval = 0.8
@@ -139,6 +142,12 @@ struct PillScreenFollower: Equatable {
     /// How long the pointer must stay on `screen` before the pill follows it.
     func requiredDwell(for screen: Int, at now: TimeInterval) -> TimeInterval {
         screen == previous && now - switchedAt < Self.cooldown ? Self.returnDwell : Self.dwell
+    }
+
+    /// Clear a pending crossing as soon as the pointer returns. The first movement
+    /// on the next visit must earn a fresh dwell, even if the pointer then stops.
+    mutating func returnedToCurrentScreen() {
+        candidate = nil
     }
 
     /// Feed where the pointer is. Returns the screen to switch to now, or nil to stay.
@@ -172,6 +181,12 @@ struct PillScreenFollower: Equatable {
 /// Click-through: the panel takes clicks only on what the pill draws (`OverlayPillView` reports
 /// it). Everything else falls through to the app underneath.
 enum PillHitBand {
+    /// The strip of menu bar on either side of a notch: the pill hangs lower, but its window and halo reach up there.
+    static func belongsToMenuBar(_ mouse: CGPoint, notch: CGRect?, menuBarBottom: CGFloat?) -> Bool {
+        guard let notch, let menuBarBottom else { return false }
+        return mouse.y >= menuBarBottom && (mouse.x < notch.minX || mouse.x > notch.maxX)
+    }
+
     /// The open idle pill (its clickable resting target), shared with the skins.
     static let idlePillSize = CGSize(width: PillSkin.standard.metrics.readyLength, height: PillSkin.standard.metrics.thickness)
     static let pickerButtonSize: CGFloat = PillSkin.standard.metrics.pickerSize
@@ -208,6 +223,8 @@ class OverlayPanel: NSPanel {
     var onConfirm: (() -> Void)?
     var onUndoCancel: (() -> Void)?
     var onUndoPaste: (() -> Void)?
+    var canUndoDictation: (() -> Bool)?
+    var onUndoDictation: (() -> Void)?
     /// Called when the companion meeting dot is tapped during dictation,
     /// or when any meeting-stop affordance in the pill fires.
     var onStopMeeting: (() -> Void)?
@@ -383,12 +400,9 @@ class OverlayPanel: NSPanel {
     /// Start the 5 s poll. Fires immediately so the first detection doesn't
     /// wait a full interval. Called once from `observeScreenChanges()`.
     ///
-    /// 5 s vs the previous 3 s: the AX window-title check (used to detect
-    /// Google Meet / Zoom inside a browser tab) dispatches to a background
-    /// queue so it never blocks the main thread, but the GCD scheduling and
-    /// background work still consume CPU + power ~20 times per minute. At 5 s
-    /// that drops to 12 times per minute. Detection latency goes from ≤3 s to
-    /// ≤5 s — imperceptible for a "you just joined a meeting" trigger.
+    /// 5 s vs the previous 3 s: the AX window-title check (used to detect Google Meet / Zoom inside a browser tab)
+    /// dispatches to a background queue so it never blocks the main thread, but the GCD scheduling and background
+    /// work still consume CPU + power ~20 times per minute. At 5 s that drops to 12 times per minute.
     private func startMeetingPollTimer() {
         guard meetingPollTimer == nil else { return }
         meetingPollTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] timer in
@@ -408,12 +422,11 @@ class OverlayPanel: NSPanel {
         let bundleID = app.bundleIdentifier
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self, BackgroundActivityGate.meetingDetectionEnabled else { return }
-            let (isMeeting, source) = self.detectMeetingForBundle(bundleID, pid: pid)
+            let (isMeeting, _) = self.detectMeetingForBundle(bundleID, pid: pid)
             DispatchQueue.main.async { [weak self] in
                 guard let self, BackgroundActivityGate.meetingDetectionEnabled,
                       NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
-                self.recordingState.isMeetingAppActive = isMeeting
-                self.recordingState.meetingSourceBundleID = isMeeting ? source : nil
+                self.recordingState.applyMeetingPoll(isMeeting: isMeeting)
             }
         }
     }
@@ -481,7 +494,7 @@ class OverlayPanel: NSPanel {
     }
 
     private var showsCaptureActivity: Bool {
-        resolvedPhase.keepsPillVisible || recordingState.isCapturingMeeting
+        FlowVoiceCall.shared.active || resolvedPhase.keepsPillVisible || recordingState.isCapturingMeeting
     }
 
     private func showActivePill() {
@@ -491,6 +504,7 @@ class OverlayPanel: NSPanel {
             // A pending idle fade must finish before it can move or hide the live pill.
             screenSwitchGeneration += 1
             switchingTo = nil
+            resetScreenMorph()
             repositionImmediate(animated: false)
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0
@@ -509,7 +523,7 @@ class OverlayPanel: NSPanel {
     private func updateBackdrop() {
         let skin = PillSkin.named(UserDefaults.standard.string(forKey: "pillSkin"))
         let resting = isIdlePhase && !idleExpanded && recordingState.flowNotice == nil
-        let glass = skin.isGlass
+        let glass = skin.readsScreen
         if glass { backdrop.prepareForDisplay(of: self) }
         // Hidden by the readiness gate: keep one frame of the backdrop ready (no stream), so the pill's glass is
         // complete on its first visible frame.
@@ -594,6 +608,8 @@ class OverlayPanel: NSPanel {
 
     /// The notch above a top-centre pill on the current screen (screen coordinates), for the wake zone.
     private var currentNotch: CGRect?
+    /// The place the last target frame belongs to; the pill hears of it when the panel is there (`place(at:)`).
+    private var nextPlace: (dock: PillDockEdge, notch: CGRect?)?
     private var tuckTimer: DispatchWorkItem?
     private var lastTuckEnabled = PillIdleTuck.enabled()
 
@@ -644,7 +660,6 @@ class OverlayPanel: NSPanel {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.repositionImmediate(animated: true)
-            // "Hide when idle" switched in Settings: tuck or come back now.
             let enabled = PillIdleTuck.enabled()
             if enabled != self.lastTuckEnabled { self.lastTuckEnabled = enabled; self.refreshTuck(restart: true) }
             self.updateBackdrop()
@@ -702,6 +717,9 @@ class OverlayPanel: NSPanel {
         menu.addItem(micItem)
         add("Dictation history", #selector(menuHistory))
         add("Paste last dictation", #selector(menuPasteLast))
+        if canUndoDictation?() == true { add("Undo last dictation", #selector(menuUndoDictation)) }
+        let drawings = DrawCapture.shared.lastDrawingCount
+        if drawings > 0 { add(drawings == 1 ? "Copy last drawing" : "Copy last \(drawings) drawings", #selector(menuCopyDrawing)) }
         return menu
     }
 
@@ -714,13 +732,14 @@ class OverlayPanel: NSPanel {
     @objc private func menuPasteLast() {
         NotificationCenter.default.post(name: .voicePasteLastTranscriptPressed, object: nil)
     }
+    @objc private func menuUndoDictation() { onUndoDictation?() }
+    @objc private func menuCopyDrawing() { DrawCapture.shared.copyLast() }
     @objc private func menuHistory() {
         NotificationCenter.default.post(name: Notification.Name("flow.openHistory"), object: nil)
     }
     @objc private func menuSettings() {
         NotificationCenter.default.post(name: Notification.Name("flow.openSettings"), object: nil)
     }
-    /// True while the "hidden for an hour" card is up: the window stays visible for its Undo.
     private var hideCardShowing = false
     private var undoHideObserver: NSObjectProtocol?
     @objc private func menuHide() {
@@ -747,7 +766,6 @@ class OverlayPanel: NSPanel {
             NSAnimationContext.runAnimationGroup { ctx in ctx.duration = 0.1; self.animator().alphaValue = 0 }
         }
     }
-    /// Undo from the "hidden for an hour" card.
     func undoHide() {
         hideCardShowing = false
         hiddenUntil = nil
@@ -767,6 +785,7 @@ class OverlayPanel: NSPanel {
         refreshTuck()
         NotificationCenter.default.post(name: Notification.Name("flow.pillPointerExited"), object: nil)
         let previousAlpha = alphaValue
+        NotificationCenter.default.post(name: PillScreenSwitch.notification, object: nil, userInfo: [PillScreenSwitch.phaseKey: "out"])
         alphaValue = 0
         dragDock = nil
         let snapSampler = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
@@ -789,7 +808,8 @@ class OverlayPanel: NSPanel {
             }
             self.pillDragActive = false
             self.repositionImmediate(animated: false)
-            self.alphaValue = previousAlpha
+            // It comes up out of its new edge as the ghost lands.
+            if previousAlpha > 0.99 { self.arrive() } else { self.resetScreenMorph(); self.alphaValue = previousAlpha }
             self.refreshTuck(restart: true)
         }
         // The pill reappears on its new edge as the ghost lands.
@@ -808,7 +828,7 @@ class OverlayPanel: NSPanel {
     @objc private func handleScreenParametersChanged() {
         DispatchQueue.main.async { [weak self] in
             self?.cachedScreens = NSScreen.screens  // refresh screen list cache
-            PillBackdrop.warm()                     // a new display joins the kept capture list before the pill moves there
+            self?.backdrop.resetDisplays()
             self?.cachedDockTopEdge = nil           // force re-read after screen change
             self?.restartDisplayLink()
             self?.repositionImmediate(animated: true)
@@ -1021,11 +1041,11 @@ class OverlayPanel: NSPanel {
     }
 
     /// A pointer move left the pill's screen: decide now, or check again once the dwell has passed.
-    private func followPointerScreen() {
+    private func followPointerScreen(at pointer: NSPoint = NSEvent.mouseLocation) {
         guard !pillDragActive else { return }
         let now = CACurrentMediaTime()
         let attached = cachedScreens
-        let mouse = PillScreenFollower.screenIndex(for: NSEvent.mouseLocation, frames: attached.map(\.frame))
+        let mouse = PillScreenFollower.screenIndex(for: pointer, frames: attached.map(\.frame))
             .map { Self.displayID(attached[$0]) }
         let before = screenFollower.current
         if let to = screenFollower.observe(pointerScreen: mouse, at: now), to != before {
@@ -1035,39 +1055,86 @@ class OverlayPanel: NSPanel {
         }
         if let delay = screenFollower.pendingDelay(at: now), !screenCheckScheduled {
             screenCheckScheduled = true
+            if !placement.tucked, !placement.fullscreenSuppressed, !gateHidden, hiddenUntil == nil,
+               let mouse, let screen = attached.first(where: { Self.displayID($0) == mouse }),
+               let crop = computeTargetFrame(forPreview: screen) {
+                backdrop.anticipate(screen: screen, rect: crop)
+            }
             DispatchQueue.main.asyncAfter(deadline: .now() + delay + 0.002) { [weak self] in
                 guard let self else { return }
                 self.screenCheckScheduled = false
-                if !self.followedScreenFrame.contains(NSEvent.mouseLocation) { self.followPointerScreen() }
+                guard self.isVisible, !self.pillDragActive else {
+                    self.screenFollower.returnedToCurrentScreen()
+                    return
+                }
+                // Sample even if the last pointer event was coalesced on the way back.
+                self.followPointerScreen()
             }
         }
     }
 
-    /// Moves the panel to a frame on another screen: the pill fades and shrinks a little toward its dock
-    /// on the old screen (60 ms), then appears on the new one and grows back as it fades in. It never
-    /// slides across the gap between screens.
+    private func resetScreenMorph() {
+        NotificationCenter.default.post(name: PillScreenSwitch.notification, object: nil,
+                                        userInfo: [PillScreenSwitch.phaseKey: "reset"])
+    }
+
+    /// The panel at a frame, and what the pill has to know about that place, in one step: it never draws one
+    /// place's layout at another.
+    private func place(at target: NSRect) {
+        if frame != target { setFrame(target, display: true) }
+        applyPlacement()
+    }
+
+    private func applyPlacement() {
+        guard let next = nextPlace else { return }
+        if placement.dock != next.dock { placement.dock = next.dock }
+        if placement.underNotch != (next.notch != nil) { placement.underNotch = next.notch != nil }
+        currentNotch = next.notch
+        guard let notch = next.notch else { return }
+        let radius = PillTopDock.notchRadius(height: notch.height)
+        if placement.notchRadius != radius { placement.notchRadius = radius }
+        if placement.notchWidth != notch.width { placement.notchWidth = notch.width }
+    }
+
+    /// The pill comes in at the place it is at now.
+    private func arrive() {
+        NotificationCenter.default.post(name: PillScreenSwitch.notification, object: nil,
+                                        userInfo: [PillScreenSwitch.phaseKey: "in"])
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = PillScreenSwitch.inSeconds
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            self.animator().alphaValue = 1
+        }
+    }
+
+    /// Moves the panel to another screen or another place: out in 45 ms, in at the new one in 95 ms.
     private func moveToScreen(_ target: NSRect) {
         guard !pillDragActive, switchingTo != target else { return }
+        if switchingTo != nil, hiddenUntil == nil, !gateHidden {
+            // Already on its way out: it comes in at the newer place.
+            switchingTo = target
+            currentTargetFrame = target
+            return
+        }
         screenSwitchGeneration += 1
         let generation = screenSwitchGeneration
         currentTargetFrame = target
-        // Keep live dictation visible throughout a display crossing; only the resting pill fades.
-        let animate = isIdlePhase && isVisible && alphaValue > 0.99 && hiddenUntil == nil && !gateHidden
-            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        // Reduce Motion keeps the fade; the pill leaves out the few points of travel. One that is still coming in
+        // turns round from where it is.
+        let animate = isVisible && alphaValue > 0.05 && hiddenUntil == nil && !gateHidden
         guard animate else {
             // A switch still fading when this one lands has lost its fade-in (the generation moved on):
             // bring the pill back at once, or it would stay invisible on the new screen.
             let interrupted = isVisible && hiddenUntil == nil && !gateHidden && alphaValue < 0.99
+            if switchingTo != nil || interrupted { resetScreenMorph() }
             switchingTo = nil
-            setFrame(target, display: true)
+            place(at: target)
             if interrupted {
                 NSAnimationContext.runAnimationGroup { ctx in
                     ctx.duration = 0
                     self.animator().alphaValue = 1
                 }
                 alphaValue = 1
-                NotificationCenter.default.post(name: PillScreenSwitch.notification, object: nil,
-                                                userInfo: [PillScreenSwitch.phaseKey: "in"])
             }
             orderFrontRegardless()
             updateBackdrop()
@@ -1083,16 +1150,10 @@ class OverlayPanel: NSPanel {
             MainActor.assumeIsolated {
                 guard let self, generation == self.screenSwitchGeneration else { return }
                 self.switchingTo = nil
-                self.setFrame(self.currentTargetFrame, display: true)
+                self.place(at: self.currentTargetFrame)
                 self.orderFrontRegardless()
                 self.updateBackdrop()
-                NotificationCenter.default.post(name: PillScreenSwitch.notification, object: nil,
-                                                userInfo: [PillScreenSwitch.phaseKey: "in"])
-                NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = PillScreenSwitch.inSeconds
-                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                    self.animator().alphaValue = 1
-                }
+                self.arrive()
             }
         })
     }
@@ -1147,8 +1208,8 @@ class OverlayPanel: NSPanel {
 
     // MARK: - Target frame computation
 
-    private func computeTargetFrame() -> NSRect? {
-        guard let screen = resolveActiveScreen() else { return nil }
+    private func computeTargetFrame(forPreview preview: NSScreen? = nil) -> NSRect? {
+        guard let screen = preview ?? resolveActiveScreen() else { return nil }
         // One panel size for every state, pinned at the dock's place; the pill is pinned inside it
         // at the same point, so it never slides while it changes shape.
         let dockHidden = screen.visibleFrame.size == screen.frame.size
@@ -1175,19 +1236,15 @@ class OverlayPanel: NSPanel {
         // A top-centre pill on a MacBook hangs from the camera notch: centred on it, and it may tuck into it.
         let notchRect = PillTopDock.notchRect(frame: screen.frame, safeTop: notch,
                                               left: screen.auxiliaryTopLeftArea, right: screen.auxiliaryTopRightArea)
-        currentNotch = dock == .top ? notchRect : nil
-        if let notchRect, dock == .top {
-            rawOrigin.x = min(max(usable.minX, notchRect.midX - PillLayout.panelSize.width / 2),
+        let under = dock == .top ? notchRect : nil
+        if let under {
+            rawOrigin.x = min(max(usable.minX, under.midX - PillLayout.panelSize.width / 2),
                               usable.maxX - PillLayout.panelSize.width)
+            // Hang from the notch's own bottom edge (the menu bar can end a point or two lower), and reach up behind
+            // its rounded corners, so the notch and the pill are one black shape.
+            rawOrigin.y = under.minY - PillLayout.panelSize.height + PillTopDock.notchRadius(height: under.height)
         }
-        let underNotch = dock == .top && notchRect != nil
-        if placement.underNotch != underNotch { placement.underNotch = underNotch }
-        if let notchRect, dock == .top {
-            // Hang from the notch's own bottom edge (the menu bar can end a point or two lower).
-            rawOrigin.y = notchRect.minY - PillLayout.panelSize.height
-            let radius = PillTopDock.notchRadius(height: notchRect.height)
-            if placement.notchRadius != radius { placement.notchRadius = radius }
-        }
+        if preview == nil { nextPlace = (dock, under) }
         let origin = PillLayout.pixelAligned(rawOrigin, scale: screen.backingScaleFactor)
         if debugEnabled, lastDockHiddenLogged != dockHidden {
             print("[VOICE/dbg] screen=\(screen.localizedName) dockHidden=\(dockHidden) origin=\(origin)")
@@ -1204,7 +1261,7 @@ class OverlayPanel: NSPanel {
     var isIdlePhase: Bool {
         // A one-line notice floats beside the pill; the pill underneath is still the resting bar.
         if recordingState.isCapturingMeeting || recordingState.flowNotice?.isCard == true || hideCardShowing { return false }
-        return resolvedPhase == .idle
+        return resolvedPhase == .idle && !FlowVoiceCall.shared.active
     }
 
     private var resolvedPhase: PillPhase {
@@ -1236,7 +1293,7 @@ class OverlayPanel: NSPanel {
             return
         }
 
-        // Another screen: the quick fade-and-grow switch.
+        // Another screen: out there, in here.
         let fromScreen = cachedScreens.first { $0.frame.intersects(frame) }
         let toScreen = cachedScreens.first { $0.frame.intersects(target) }
         if let fromScreen, let toScreen, fromScreen !== toScreen, isVisible {
@@ -1244,25 +1301,16 @@ class OverlayPanel: NSPanel {
             return
         }
 
-        currentTargetFrame = target
-
-        // The bar never slides across the screen. It used to glide from its old place to the new one (after a
-        // drag to another edge, a screen or space change, an app unhiding), which read as the pill flying in
-        // from the centre. Now it is simply at the new place; a long jump gets a short fade so it does not pop.
+        // The bar never slides across the screen: a long way on the same screen (another edge, a space or screen
+        // change) goes the way a change of screen goes. A small correction is simply made.
         _ = animated
         let far = hypot(target.midX - frame.midX, target.minY - frame.minY) > 40
-        let shown = alphaValue > 0.99
-        if isIdlePhase, far, shown, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            alphaValue = 0
-            setFrame(target, display: true)
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.14
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                self.animator().alphaValue = 1
-            }
-        } else {
-            setFrame(target, display: true)
+        if far, isVisible, alphaValue > 0.99 || switchingTo != nil {
+            moveToScreen(target)
+            return
         }
+        currentTargetFrame = target
+        place(at: target)
 
         // Re-lift window order after every reposition — some apps temporarily
         // push panels back even at .screenSaver level when they activate.
@@ -1285,10 +1333,9 @@ class OverlayPanel: NSPanel {
         // The link drops to about 4 Hz only after `fullRateLinger` of true rest.
         let rest = displayLinkIdle && CACurrentMediaTime() >= fullRateUntil
         linkDivisor.withLock { $0 = rest ? 15 : 1 }
-        // At rest the display link itself still woke the process at the screen's refresh rate (about 120 times
-        // a second on ProMotion) just to be divided down. Park it: a slack 2 Hz timer covers the resting pill, and
-        // wakeDisplayLink brings the link straight back (23 Nov 2026).
-        if rest, displayLink != nil { parkDisplayLink() }
+        // At rest the display link itself still woke the process at the screen's refresh rate (about 120 times a
+        // second on ProMotion) just to be divided down.
+        if rest, displayLink != nil || fallbackTimer != nil { parkDisplayLink() }
         // The pointer monitors deliver every move, so the tick only backstops them when they are missing.
         if !pointerMonitorsInstalled { updatePointerPolicy() }
         // IDLE EARLY-EXIT: the CVDisplayLink callback already throttles dispatch
@@ -1318,16 +1365,16 @@ class OverlayPanel: NSPanel {
         let dx = abs(target.minX - cur.minX)
         let dy = abs(target.minY - cur.minY)
         let dh = abs(target.height - cur.height)
-        if dx < 0.5 && dy < 0.5 && dh < 0.5 { return }
+        if dx < 0.5 && dy < 0.5 && dh < 0.5 {
+            if switchingTo == nil { applyPlacement() }
+            return
+        }
 
         let intersectsAnyScreen = cachedScreens.contains { $0.frame.intersects(target) }
         guard intersectsAnyScreen else { return }
 
         currentTargetFrame = target
 
-        // Defer onto the next runloop pass to escape any active CA transaction.
-        // 0.0s asyncAfter is equivalent to "schedule for the next event loop turn"
-        // and is the cheapest way to guarantee we're outside layoutSubtreeIfNeeded.
         let duration = PillTiming.frameMoveDuration(
             heightChanged: dh > 1,
             reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -1345,16 +1392,20 @@ class OverlayPanel: NSPanel {
             // Wispr hides the bar and shows it again on the new display; it never slides across.
             let fromScreen = self.cachedScreens.first { $0.frame.intersects(self.frame) }
             let toScreen = self.cachedScreens.first { $0.frame.intersects(now) }
-            if let fromScreen, let toScreen, fromScreen !== toScreen {
+            let far = hypot(now.midX - self.frame.midX, now.minY - self.frame.minY) > 40
+            if let fromScreen, let toScreen, fromScreen !== toScreen || far {
                 self.moveToScreen(now)
                 return
             }
+            self.applyPlacement()
 
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = duration
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 ctx.allowsImplicitAnimation = true
                 self.animator().setFrame(now, display: true)
+            } completionHandler: { [weak self] in
+                MainActor.assumeIsolated { self?.updateBackdrop() }
             }
         }
     }
@@ -1366,11 +1417,12 @@ class OverlayPanel: NSPanel {
         var link: CVDisplayLink?
         let err = CVDisplayLinkCreateWithActiveCGDisplays(&link)
         guard err == kCVReturnSuccess, let link else {
-            print("[VOICE] CVDisplayLinkCreate failed (\(err)) — falling back to Timer")
+            if fallbackTimer == nil { print("[VOICE] No display link (\(err)): using a timer until a display wakes") }
             startFallbackTimer()
             return
         }
         displayLink = link
+        fallbackTimer?.invalidate(); fallbackTimer = nil
 
         let opaque = Unmanaged.passUnretained(self).toOpaque()
         CVDisplayLinkSetOutputCallback(link, { (_, _, _, _, _, ctx) -> CVReturn in
@@ -1400,6 +1452,7 @@ class OverlayPanel: NSPanel {
             CVDisplayLinkStop(link)
             displayLink = nil
         }
+        fallbackTimer?.invalidate(); fallbackTimer = nil
     }
 
     private func restartDisplayLink() {
@@ -1407,11 +1460,14 @@ class OverlayPanel: NSPanel {
         startDisplayLink()
     }
 
-    /// Fallback only if CVDisplayLink fails to create.
+    /// While no display is awake there is no display link to be had.
     private var fallbackTimer: Timer?
     private func startFallbackTimer() {
-        fallbackTimer?.invalidate()
+        guard fallbackTimer == nil else { return }
+        var ticks = 0
         fallbackTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+            ticks += 1
+            if ticks % 30 == 0 { self?.startDisplayLink() }
             self?.displayLinkTick()
         }
     }
@@ -1424,8 +1480,13 @@ class OverlayPanel: NSPanel {
     /// Common entry for pointer events and the polling backstop.
     func handlePointerMotion(at mouse: NSPoint) {
         // The pointer left the pill's screen: follow it (one rect test per move until then).
-        if isVisible, !pillDragActive, !followedScreenFrame.isNull, !followedScreenFrame.contains(mouse) {
-            followPointerScreen()
+        if isVisible, !pillDragActive, !followedScreenFrame.isNull {
+            if !followedScreenFrame.contains(mouse) {
+                followPointerScreen(at: mouse)
+            } else if screenFollower.candidate != nil {
+                backdrop.cancelPreview()
+                screenFollower.returnedToCurrentScreen()
+            }
         }
         // A tucked pill wakes when the pointer comes to its place (or the menu bar or notch above a top dock).
         if placement.tucked, let zone = tuckWakeZone, zone.contains(mouse) {
@@ -1477,7 +1538,7 @@ class OverlayPanel: NSPanel {
             hiddenUntil = nil
             alphaValue = 1
         }
-        let interactive = hideCardShowing || recordingState.flowNotice != nil || recordingState.isCapturingMeeting
+        let interactive = FlowVoiceCall.shared.active || hideCardShowing || recordingState.flowNotice != nil || recordingState.isCapturingMeeting
             || recordingState.isRecording || recordingState.isLocked || recordingState.showingCancelledToast
             || recordingState.showingUndoPasteToast || recordingState.polishDiff != nil || isIdlePhase
         let local = view.convert(convertPoint(fromScreen: mouse), from: nil)
@@ -1489,8 +1550,10 @@ class OverlayPanel: NSPanel {
         let pillPoint = NSPoint(x: frame.midX, y: frame.midY)
         let pillScreen = cachedScreens.first { NSMouseInRect(pillPoint, $0.frame, false) }
         let onPillScreen = pillScreen.map { NSMouseInRect(mouse, $0.frame, false) } ?? true
+        // Under a notch the window reaches up beside it; the menu bar keeps its clicks there.
+        let menuBar = PillHitBand.belongsToMenuBar(mouse, notch: currentNotch, menuBarBottom: pillScreen?.visibleFrame.maxY)
         let inside = pillDragActive
-            || (interactive && onPillScreen && interactiveBand(in: view.bounds.size).contains(point))
+            || (interactive && onPillScreen && !menuBar && interactiveBand(in: view.bounds.size).contains(point))
         // Near the pill the link runs at full rate, so the pill reacts within a frame of the pointer.
         let band = interactiveBand(in: view.bounds.size)
         if onPillScreen, band != .zero, band.insetBy(dx: -pointerNearHalo, dy: -pointerNearHalo).contains(point) {
@@ -1504,7 +1567,7 @@ class OverlayPanel: NSPanel {
         }
         let leftBand = pointerWasInsideBand && !inside
         pointerWasInsideBand = inside
-        let insideIdleHotArea = interactive && onPillScreen && isIdlePhase && interactiveBand(in: view.bounds.size).contains(point)
+        let insideIdleHotArea = interactive && onPillScreen && !menuBar && isIdlePhase && interactiveBand(in: view.bounds.size).contains(point)
         if pointerWasInsideIdleHotArea != insideIdleHotArea {
             pointerWasInsideIdleHotArea = insideIdleHotArea
             refreshTuck(restart: true)
@@ -1551,6 +1614,8 @@ class OverlayPanel: NSPanel {
     /// Motion events make the click-through panel receptive before the next click.
     /// The timer remains a backstop for missed releases and stationary state changes.
     private var pointerTimer: Timer?
+    /// Last pointer position the 30 fps backstop timer acted on.
+    private var timerPointerMark: NSPoint?
     private var globalPointerMonitor: Any?
     private var localPointerMonitor: Any?
 
@@ -1620,9 +1685,9 @@ class OverlayPanel: NSPanel {
     }
 
     func showPersistent() {
-        PillBackdrop.warm()
         repositionImmediate(animated: false)
         orderFrontRegardless()
+        PillBackdrop.warm()
         startDisplayLink()
         startPointerMonitoring()
         refreshTuck()
@@ -1632,8 +1697,21 @@ class OverlayPanel: NSPanel {
             let interval = pointerMonitorsInstalled ? 0.5 : 1.0 / 30.0
             let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.refreshFullscreenVisibility()
-                    self?.updatePointerPolicy()
+                    guard let self else { return }
+                    // Runs before the still-pointer shortcut below so a stall is caught even when nothing else is
+                    // happening.
+                    self.backdrop.watchStall(window: self)
+                    if !self.pointerMonitorsInstalled {
+                        // 30 fps backstop only while the pointer moves or a dictation is live. State changes still
+                        // land via monitors, toasts and the 0.5 s installed-monitor path.
+                        let mouse = NSEvent.mouseLocation
+                        let busy = self.recordingState.isRecording || self.recordingState.isCapturingMeeting
+                            || FlowVoiceCall.shared.active
+                        if mouse == self.timerPointerMark, !busy { return }
+                        self.timerPointerMark = mouse
+                    }
+                    self.refreshFullscreenVisibility()
+                    self.updatePointerPolicy()
                 }
             }
             timer.tolerance = 0.01

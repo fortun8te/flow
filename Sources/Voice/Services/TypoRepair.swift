@@ -1,9 +1,5 @@
 import Foundation
 
-/// Deterministic repair for fast typing: keyboard slips, swapped letters, words split apart or run
-/// together ("figu rei tout" -> "figure it out", "likethepogoress" -> "like the progress"), missing
-/// apostrophes and near-miss product names ("wisprflwo" -> "Wispr Flow").
-///
 /// Mirrors offlinepage.app's autocorrect: a keyboard-weighted edit distance over a frequency dictionary
 /// (its words.txt), with tinynext scoring each candidate in context. Two additions for Flow: spaces are
 /// keys too, so split and joined words fall out of the same distance, and a segmentation pass proposes
@@ -30,31 +26,34 @@ final class TypoRepair: @unchecked Sendable {
         return w
     }()
 
+    static var anagramCandidates = ProcessInfo.processInfo.environment["FLOW_TYPO_ANAGRAMS"] != "0"
+
     // MARK: Vocabulary
 
-    /// Product and app names: protected, but near misses snap to this spelling and casing.
-    /// `snaps`: also fix the casing of an exact lowercase match ("vantro" -> "VANTRO"). Entries that are
-    /// ordinary words too (pure, flow, mode) only keep their spelling; they never take over a plain word.
+    /// Product and app names: protected, but near misses snap to this spelling and casing. Entries that are ordinary
+    /// words too (pure, flow, mode) only keep their spelling; they never take over a plain word.
     static let productVocabulary: [(term: String, snaps: Bool)] = [
         ("Wispr Flow", true), ("Wispr", true), ("VANTRO", true), ("PURE", false), ("Flow", false),
         ("T3 Code", true), ("Zentro", true), ("Claude", true),
         ("Codex", true), ("ChatGPT", true), ("CleanShot", true), ("iCloud", true), ("NAS", false),
         ("WhatsApp", true), ("Figma", true),
-        // 22 Nov 2026, from typed T3 messages: "qwen" 33x, "t3" 38x lowercase.
         ("Qwen", true), ("T3", true), ("Ornith", true), ("Lumio", true), ("VELA", true), ("LFM", true),
-        ("MiniCPM", true), ("MiniCPM5", true), ("DSpark", true), ("DFlash", true)
+        ("MiniCPM", true), ("MiniCPM5", true), ("DSpark", true), ("DFlash", true), ("Inkling", true), ("Zephyr", true)
     ]
+
+    // Exact matches only. Fuzzy product matching would also turn an ordinary "map" into MCP.
+    static let technicalTerms: Set<String> = ["mcp", "osint", "astra"]
 
     /// Typed shorthand that is not a typo.
     static let slang: Set<String> = Set("""
-    idk pls plz lol lmao ppl smth tmrw rn bc cuz bru bruh ngl tbh imo yk ikr omg wtf fr lowkey bla blah haha hahaha \
+    idk pls plz lol lmao ppl smth tmrw rn bc cuz bru bruh blud fam innit ugh ngl tbh imo yk ikr omg wtf fr lowkey bla blah haha hahaha \
     hmm hm ok okay btw asap etc vs ui ux ai llm api app apps gonna wanna gotta sorta kinda dunno lemme gimme ya yeah \
     yep nah tho thru u ur pc mac ios json html css url urls github repo repos dev devs tf mb gb tb ms px fps hq bg \
     idc ig gg pov yo bro gpt rtx mlx gguf onnx cpu gpu ram ssd sdk cli vm os tts stt asr ocr rl ml nlp npm jsx tsx \
     svg png jpg mp4 mov wav pdf csv xml yaml toml zsh nas ipv dns ssh http https www lfm qwen llama mistral gemma \
     hillclimb hillclimbing subagent subagents finetune finetuned finetuning walkingpad dictations dictation tinyfix \
     tinynext whisper wispr opt cmd ctrl alt esc ux eta hmu wyd nvm ty thx ily gm gn
-    """.split(whereSeparator: { $0 == " " || $0 == "\n" }).map(String.init))
+    """.split(whereSeparator: { (c: Character) -> Bool in c == " " || c == "\n" }).map { String($0) })
 
     /// Unambiguous missing-apostrophe forms ("dont" is never a word; "ill", "well", "its" can be).
     static let contractions: [String: String] = [
@@ -73,10 +72,10 @@ final class TypoRepair: @unchecked Sendable {
         "its": "it's", "were": "we're", "well": "we'll", "ill": "I'll", "id": "I'd", "wed": "we'd",
         "hell": "he'll", "shell": "she'll", "lets": "let's", "hes": "he's", "shes": "she's", "whos": "who's"
     ]
-    private static let functionWords: Set<String> = Set("""
+    static let functionWords: Set<String> = Set("""
     a an the to of in on at it is be and or but so if i you we he she they me my your our this that what how why \
     when who with for from by as not no do does did can will just like all any one are was get got go
-    """.split(whereSeparator: { $0 == " " || $0 == "\n" }).map(String.init))
+    """.split(whereSeparator: { (c: Character) -> Bool in c == " " || c == "\n" }).map { String($0) })
     private static let suffixes = ["izations", "ization", "ations", "ation", "ings", "ing", "ed", "ers", "er", "est",
                                    "ly", "ness", "able", "ants", "ant", "ies", "es", "s", "y", "o", "ish", "ify", "ified"]
 
@@ -89,6 +88,10 @@ final class TypoRepair: @unchecked Sendable {
         let slangLog: Float
         /// Sum of all counts in words.txt (count = exp(logFrequency) * totalCount).
         let totalCount: Double
+        /// Sorted letters -> frequent words with exactly those letters. Fast typing scrambles letters
+        /// ("acutlaly", "complciated", "neaythign"); an anagram lookup finds the word an edit-distance
+        /// search of depth 2 cannot reach. Idea from noisy-channel keyboard decoders (naimer-keyboard, Gboard).
+        let anagrams: [String: [String]]
 
         init?(words url: URL) {
             guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
@@ -116,6 +119,36 @@ final class TypoRepair: @unchecked Sendable {
             search += TypoRepair.contractions.keys
             for entry in TypoRepair.productVocabulary { search.append(TypoRepair.key(entry.term)) }
             trie = Trie(Set(search.filter { !$0.isEmpty && $0.utf8.allSatisfy { ($0 >= 97 && $0 <= 122) || ($0 >= 48 && $0 <= 57) } }))
+            var index: [String: [String]] = [:]
+            for w in Set(search) where w.utf8.count >= 3 && w.utf8.allSatisfy({ $0 >= 97 && $0 <= 122 }) {
+                index[TypoRepair.sortedLetters(Array(w.utf8)), default: []].append(w)
+            }
+            anagrams = index
+        }
+
+        /// Frequent words made of the typed letters, give or take one letter (one extra, one missed, or one
+        /// wrong). Only for pieces of five letters or more, where a scramble is rarely another real word.
+        func nearAnagrams(_ piece: [UInt8]) -> [String] {
+            guard piece.count >= 5, piece.count <= 16, piece.allSatisfy({ $0 >= 97 && $0 <= 122 }) else { return [] }
+            let sorted = Array(TypoRepair.sortedLetters(piece).utf8)
+            var keys = Set<String>([String(decoding: sorted, as: UTF8.self)])
+            let alphabet = Array("abcdefghijklmnopqrstuvwxyz".utf8)
+            for i in sorted.indices where i == 0 || sorted[i] != sorted[i - 1] {
+                var less = sorted; less.remove(at: i)
+                keys.insert(String(decoding: less, as: UTF8.self))
+            }
+            for c in alphabet {
+                keys.insert(TypoRepair.sortedLetters(piece + [c]))
+            }
+            if piece.count >= 7 {
+                for i in sorted.indices where i == 0 || sorted[i] != sorted[i - 1] {
+                    var less = sorted; less.remove(at: i)
+                    for c in alphabet where c != sorted[i] { keys.insert(TypoRepair.sortedLetters(less + [c])) }
+                }
+            }
+            var out: [String] = []
+            for k in keys { if let hit = anagrams[k] { out += hit } }
+            return out
         }
 
         func baseKnown(_ w: String) -> Bool {
@@ -151,7 +184,10 @@ final class TypoRepair: @unchecked Sendable {
         return lex
     }
 
-    func lexicon(wait: Bool) -> Lexicon? {
+    /// With a deadline, the wait for another thread's load stops at the deadline instead of
+    /// polling up to 3 s past it. The synchronous first load (not busy) still runs to
+    /// completion: it is the load itself, measured at about 200 ms warm.
+    func lexicon(wait: Bool, deadline: ContinuousClock.Instant? = nil) -> Lexicon? {
         lock.lock()
         if let lex = lexiconStorage { lock.unlock(); return lex }
         let busy = loading
@@ -159,7 +195,10 @@ final class TypoRepair: @unchecked Sendable {
         lock.unlock()
         if wait && !busy { return loadLexicon() }
         if wait {
-            for _ in 0..<300 {
+            var polls = 0
+            while polls < 300 {
+                if let deadline, ContinuousClock.now >= deadline { return nil }
+                polls += 1
                 usleep(10_000)
                 lock.lock(); let l = lexiconStorage; let b = loading; lock.unlock()
                 if let l { return l }
@@ -173,6 +212,8 @@ final class TypoRepair: @unchecked Sendable {
 
     var isReady: Bool { lock.lock(); defer { lock.unlock() }; return lexiconStorage != nil }
 
+    static func sortedLetters(_ bytes: [UInt8]) -> String { String(decoding: bytes.sorted(), as: UTF8.self) }
+
     /// Letters and digits only, lowercased: "Wispr Flow" -> "wisprflow".
     static func key(_ s: String) -> String {
         String(s.lowercased().unicodeScalars.filter { ($0.value >= 97 && $0.value <= 122) || ($0.value >= 48 && $0.value <= 57) }
@@ -183,7 +224,7 @@ final class TypoRepair: @unchecked Sendable {
 
     func isKnown(_ word: String, lexicon lex: Lexicon, userKeys: [String: String]) -> Bool {
         let l = word.lowercased().replacingOccurrences(of: "’", with: "'")
-        if lex.logFrequency[l] != nil || Self.slang.contains(l) || userKeys[Self.key(l)] != nil { return true }
+        if lex.logFrequency[l] != nil || Self.slang.contains(l) || userKeys[Self.key(l)] != nil || Self.typedWords.contains(l) { return true }
         if Self.productVocabulary.contains(where: { Self.key($0.term) == l }) { return true }
         if l.contains("'") {
             let base = String(l.split(separator: "'").first ?? "")
@@ -345,8 +386,6 @@ final class TypoRepair: @unchecked Sendable {
 
     // MARK: Personal typo dictionary
 
-    /// Misspelling -> correction pairs mined from Jordan's own typed messages (train split only; seen at
-    /// least twice, at least 90% consistent, never a real English word, never a name or product term).
     /// Lowercase keys and values, straight apostrophes. Loaded once from TinyFix/typo_dictionary.json.
     static let personalDictionary: [String: String] = {
         guard let dir = RealWordFixer.resourceDirectory(containing: "typo_dictionary.json"),
@@ -364,7 +403,6 @@ final class TypoRepair: @unchecked Sendable {
     private static let overlayLock = NSLock()
     nonisolated(unsafe) private static var overlayCache: (revision: Int, directory: URL, map: [String: String])?
 
-    /// Pairs mined from past polishes by scripts/mine_typos.py (VOICE/typo_dictionary.mined.json, 25 Nov 2026).
     /// Read once at launch; the file only holds fixes that agreed with the editor on later, unseen polishes.
     static func minedDictionary(in directory: URL) -> [String: String] {
         guard let data = try? Data(contentsOf: directory.appendingPathComponent("typo_dictionary.mined.json")),
@@ -372,8 +410,13 @@ final class TypoRepair: @unchecked Sendable {
         return Dictionary(map.map { ($0.key.lowercased(), $0.value) }, uniquingKeysWith: { a, _ in a })
     }
 
-    /// The bundled pairs plus the misspellings Flow learned from Jordan's own fixes (AutoDictionary, user
-    /// overlay file VOICE/typo_dictionary.user.json). Read live: a new entry applies on the next text.
+    static let typedWords: Set<String> = {
+        let url = AutoDictionary.shared.overlayURL.deletingLastPathComponent().appendingPathComponent("typed_words.json")
+        guard let data = try? Data(contentsOf: url), let list = try? JSONDecoder().decode([String].self, from: data) else { return [] }
+        return Set(list.map { $0.lowercased() })
+    }()
+
+    /// Read live: a new entry applies on the next text.
     static func currentPersonalDictionary(learned: AutoDictionary = .shared) -> [String: String] {
         let revision = learned.currentRevision
         let directory = learned.overlayURL.deletingLastPathComponent()
@@ -382,7 +425,6 @@ final class TypoRepair: @unchecked Sendable {
         var map = personalDictionary
         for (k, v) in minedDictionary(in: directory) where map[k] == nil { map[k] = v }
         for key in learned.conflictingReplacementTriggers() { map.removeValue(forKey: key) }
-        // An unambiguous correction learned from Jordan takes priority over shipped guesses.
         for (k, v) in learned.liveSpellings() { map[k] = v }
         overlayCache = (revision, directory, map)
         return map
@@ -438,6 +480,8 @@ final class TypoRepair: @unchecked Sendable {
         var keep: Bool
         var fixed: Bool = false
         var lm: Float = 0
+        /// Evidence beyond keyboard cost: neighbours left garbled, a clean letter swap, a word used elsewhere.
+        var prior: Float = 0
     }
 
     func userKeyMap(_ terms: [String]) -> [String: String] {
@@ -453,14 +497,14 @@ final class TypoRepair: @unchecked Sendable {
     /// clear wins. Returns the text and each change made.
     func repair(_ text: String, protectedTerms: [String] = [], conservative: Bool = false, useLM: Bool = true,
                 wait: Bool = false, deadline: ContinuousClock.Instant? = nil,
-                typedText: String? = nil) -> (text: String, changes: [Change]) {
+                typedText: String? = nil, keyboardVote: Bool = false) -> (text: String, changes: [Change]) {
         // Words the writer typed in lowercase: a model capitalising one ("Odenst") does not make it a name.
         let typedLowercase = Set((typedText ?? "").split(whereSeparator: { !$0.isLetter && $0 != "'" })
             .map(String.init).filter { $0 == $0.lowercased() })
-        guard let lex = lexicon(wait: wait) else { return (text, []) }
-        // Jordan's own typo pairs first: exact and cheap, before the model and as the fallback after it.
-        let text = Self.snapPhrases(Self.applyPersonalDictionary(text), userTerms: protectedTerms)
-        let scorer = useLM ? TinyNextScorer.shared.ready(wait: wait) : nil
+        guard let lex = lexicon(wait: wait, deadline: deadline) else { return (text, []) }
+        var text = Self.snapPhrases(Self.applyPersonalDictionary(text), userTerms: protectedTerms)
+        if !conservative { text = repairSlashPairs(text, lexicon: lex, userKeys: userKeyMap(protectedTerms)) }
+        let scorer = useLM ? TinyNextScorer.shared.ready(wait: wait, deadline: deadline) : nil
         let userKeys = userKeyMap(protectedTerms)
         let w = Self.weights
         let ns = text as NSString
@@ -485,7 +529,24 @@ final class TypoRepair: @unchecked Sendable {
         }
         func isProtected(_ i: Int) -> Bool {
             let r = tokenRanges[i]
-            return protectedRanges.contains { NSIntersectionRange($0, r).length > 0 }
+            if protectedRanges.contains(where: { NSIntersectionRange($0, r).length > 0 }) { return true }
+            // A stretched typo of a longer known word ("reallly") is still repaired.
+            let word = tokens[i]
+            if Self.technicalTerms.contains(word.lowercased()) { return true }
+            guard OptOneReferee.isExpressive(word, becoming: []) else { return false }
+            func squeezed(to limit: Int) -> String {
+                var out = "", run = 0
+                for ch in word.lowercased() {
+                    run = ch == out.last ? run + 1 : 1
+                    if run <= limit { out.append(ch) }
+                }
+                return out
+            }
+            if [squeezed(to: 2), squeezed(to: 1)].contains(where: { $0.count >= 5 && isKnown($0, lexicon: lex, userKeys: userKeys) }) { return false }
+            // A held key inside an otherwise near-miss long word ("prertttily" -> "prettily").
+            let core = squeezed(to: 1)
+            return conservative || core.count < 7 || core.utf8.contains { $0 < 97 || $0 > 122 }
+                || lex.trie.search(Array(core.utf8), maxDistance: 1).isEmpty
         }
         func sentenceStart(_ i: Int) -> Bool {
             var j = i - 1
@@ -501,6 +562,15 @@ final class TypoRepair: @unchecked Sendable {
             guard j >= 0, j < tokens.count, k >= 0, k < tokens.count, tokens[j] == " ", isWord(tokens[k]), !isProtected(k) else { return nil }
             return k
         }
+        // Known words elsewhere in the text: "glow works" makes "glwos" more likely "glows" than "flows".
+        let echoed = Set(tokens.map { $0.lowercased() }.filter { $0.count >= 4 && lex.logFrequency[$0] != nil })
+        func echoes(_ word: String) -> Bool {
+            let l = word.lowercased()
+            guard l.count >= 4 else { return false }
+            return echoed.contains(l) || ["s", "ed", "ing"].contains {
+                echoed.contains(l + $0) || (l.hasSuffix($0) && l.count - $0.count >= 4 && echoed.contains(String(l.dropLast($0.count))))
+            }
+        }
         var memo: [String: [(String, Float)]] = [:]
         func nearWords(_ piece: [UInt8]) -> [(String, Float)] {
             let key = String(decoding: piece, as: UTF8.self)
@@ -511,6 +581,15 @@ final class TypoRepair: @unchecked Sendable {
                 found = ((lex.logFrequency[key] ?? -99) > -14 || Self.slang.contains(key)) ? [key] : []
             } else {
                 found = lex.trie.search(piece, maxDistance: k)
+                if Self.anagramCandidates {
+                    let have = Set(found)
+                    // A scramble must still start like the word or share its first two letters in any order.
+                    found += lex.nearAnagrams(piece).filter { w in
+                        guard !have.contains(w) else { return false }
+                        let u = Array(w.utf8)
+                        return u.first == piece.first || (u.count > 1 && piece.count > 1 && Set(u.prefix(2)) == Set(piece.prefix(2)))
+                    }
+                }
             }
             var scored = found.map { ($0, Self.typoCost(piece, Array($0.utf8))) }
             scored.sort { ($0.1 - 0.3 * logF($0.0, lex)) < ($1.1 - 0.3 * logF($1.0, lex)) }
@@ -607,12 +686,35 @@ final class TypoRepair: @unchecked Sendable {
                                                 frequency: originalWords.reduce(Float(0)) { $0 + logF($1, lex) }, keep: true))
                 }
             }
+            if !conservative, candidates.contains(where: { !$0.fixed }) {
+                if let word = Self.paddedFunctionWord(l) {
+                    // The swap, plus a small charge for each stray key in front.
+                    let cost = 1.2 + 1.5 * Float(l.count - word.count), f = logF(word, lex)
+                    candidates.append(Candidate(start: i, end: i, text: word, cost: cost, frequency: f, keep: false))
+                    if let n = neighbourWord(i, 1), suspicious(n), let (next, extra) = nearWords(Array(tokens[n].lowercased().utf8)).first {
+                        candidates.append(Candidate(start: i, end: n, text: word + " " + next, cost: cost + extra,
+                                                    frequency: f + logF(next, lex), keep: false))
+                    }
+                }
+                // Every option is judged over the same words: one that leaves a neighbour garbled pays for it, so
+                // "supe rproerly" becomes "super properly" instead of "sup" plus a leftover.
+                let lo = candidates.map(\.start).min()!, hi = candidates.map(\.end).max()!
+                let garbled = (lo...hi).filter { suspicious($0) && !done.contains($0) }
+                for k in candidates.indices where !candidates[k].fixed {
+                    let c = candidates[k]
+                    if !c.keep {
+                        candidates[k].prior -= Float(garbled.filter { $0 < c.start || $0 > c.end }.count)
+                        if c.start == c.end, l.count >= 4, Self.isAdjacentSwap(l, c.text.lowercased()) { candidates[k].prior += 2.5 }
+                        if c.text.split(separator: " ").contains(where: { echoes(String($0)) && !echoed.contains(l) }) { candidates[k].prior += 0.5 }
+                    }
+                }
+            }
             var best: Candidate
             if let fixed = candidates.first(where: \.fixed) {
                 best = fixed
             } else {
                 var seen = Set<String>()
-                var ranked = candidates.sorted { (-$0.cost + 0.5 * $0.frequency + ($0.keep ? 1 : 0)) > (-$1.cost + 0.5 * $1.frequency + ($1.keep ? 1 : 0)) }
+                var ranked = candidates.sorted { ($0.prior - $0.cost + 0.5 * $0.frequency + ($0.keep ? 1 : 0)) > ($1.prior - $1.cost + 0.5 * $1.frequency + ($1.keep ? 1 : 0)) }
                 ranked = ranked.filter { seen.insert("\($0.start):\($0.end):\($0.text.lowercased())").inserted }
                 var top = Array(ranked.prefix(10))
                 // Keep options for every window stay in the running.
@@ -625,17 +727,42 @@ final class TypoRepair: @unchecked Sendable {
                     let scores = scorer.score(texts)
                     for k in top.indices { top[k].lm = scores[k] }
                     best = top.max { a, b in
-                        (-w.cost * a.cost + w.lm * a.lm + w.frequency * a.frequency + (a.keep ? w.keep : 0)) <
-                        (-w.cost * b.cost + w.lm * b.lm + w.frequency * b.frequency + (b.keep ? w.keep : 0))
+                        (a.prior - w.cost * a.cost + w.lm * a.lm + w.frequency * a.frequency + (a.keep ? w.keep : 0)) <
+                        (b.prior - w.cost * b.cost + w.lm * b.lm + w.frequency * b.frequency + (b.keep ? w.keep : 0))
                     }!
+                    // The word model has no right context. Keep the sentence scorer's
+                    // decision on spacing, valid spellings and adjacent scrambled words.
+                    if keyboardVote, !conservative, !best.keep, best.start == i, best.end == i,
+                       !best.text.contains(" "), (4...14).contains(l.count), t == l,
+                       l.utf8.allSatisfy({ (97...122).contains($0) }),
+                       !isKnown(l, lexicon: lex, userKeys: userKeys),
+                       !(neighbourWord(i, 1).map(suspicious) ?? false),
+                       !(neighbourWord(i, -1).map(suspicious) ?? false),
+                       deadline.map({ ContinuousClock.now + .milliseconds(40) < $0 }) ?? true {
+                        let distance = min(2, ASRVocabularyBoost.editDistance(l, best.text, limit: 2))
+                        let options = top.filter { !$0.keep && $0.start == i && $0.end == i &&
+                            $0.text.first == l.first && $0.text.utf8.allSatisfy { (97...122).contains($0) } &&
+                            ASRVocabularyBoost.editDistance(l, $0.text, limit: distance) <= distance }
+                            .prefix(3).map(\.text)
+                        if options.contains(where: { $0 != best.text }),
+                           let vote = KeyboardS4.shared?.choice(
+                            context: out[max(0, i-20)..<i].joined() + l + " ", candidates: options),
+                           let candidate = top.first(where: { $0.start == i && $0.end == i && $0.text == vote }),
+                           candidate.cost <= best.cost + 1 {
+                            func score(_ c: Candidate) -> Float {
+                                c.prior - w.cost * c.cost + w.lm * c.lm + w.frequency * c.frequency
+                            }
+                            if score(candidate) + 3 > score(best) { best = candidate }
+                        }
+                    }
                     if conservative, !best.keep {
-                        func total(_ c: Candidate) -> Float { -w.cost * c.cost + w.lm * c.lm + w.frequency * c.frequency + (c.keep ? w.keep : 0) }
+                        func total(_ c: Candidate) -> Float { c.prior - w.cost * c.cost + w.lm * c.lm + w.frequency * c.frequency + (c.keep ? w.keep : 0) }
                         let keepScore = top.filter(\.keep).map(total).max() ?? -.infinity
                         if total(best) - keepScore < w.conservativeMargin { continue }
                     }
                 } else {
                     best = top.max { a, b in
-                        (-a.cost + 0.5 * a.frequency + (a.keep ? 1 : 0)) < (-b.cost + 0.5 * b.frequency + (b.keep ? 1 : 0))
+                        (a.prior - a.cost + 0.5 * a.frequency + (a.keep ? 1 : 0)) < (b.prior - b.cost + 0.5 * b.frequency + (b.keep ? 1 : 0))
                     } ?? candidates[0]
                     if conservative { continue }   // without the scorer, a model's edit stands as it is
                 }
@@ -645,6 +772,12 @@ final class TypoRepair: @unchecked Sendable {
             // Too far from what was typed to be a slip.
             let span = original.filter(\.isLetter).count
             if !best.fixed, best.cost > 1.5 + 0.75 * Float(span) { continue }
+            // Splitting a run-on is useful, but a high scoring phrase can be unrelated
+            // to a single unknown word. Require the same letters or one small typing slip.
+            if !best.fixed, best.start == best.end, best.text.contains(" ") {
+                let joined = Self.key(best.text)
+                guard Self.typoCost(l, joined) <= 2.5 else { continue }
+            }
             var replacement = best.text
             let typedLower = typedLowercase.contains(original.lowercased()) && !sentenceStart(best.start)
             if original.first?.isUppercase == true, replacement.first?.isLowercase == true, !typedLower {
@@ -655,13 +788,102 @@ final class TypoRepair: @unchecked Sendable {
             for k in best.start...best.end { done.insert(k) }
             changes.append(Change(from: original, to: replacement, cost: best.cost))
         }
+        if !conservative {
+            for k in tokens.indices where !done.contains(k) && tokens[k].count >= 6 && tokens[k] == tokens[k].lowercased() && isWord(tokens[k]) && !isProtected(k) {
+                let word = tokens[k]
+                guard userKeys[word] == nil, let own = lex.logFrequency[word],
+                      let twin = echoed.first(where: { Self.isAdjacentSwap(word, $0) && (lex.logFrequency[$0] ?? -99) > own + 3 }) else { continue }
+                out[k] = twin
+                changes.append(Change(from: word, to: twin, cost: 1.2))
+            }
+        }
+        if !conservative {
+            func nextWord(_ k: Int) -> String? {
+                var j = k + 1
+                while j < tokens.count, tokens[j].allSatisfy({ $0 == " " }) { j += 1 }
+                return j < tokens.count && j > k + 1 ? out[j].lowercased() : nil
+            }
+            for k in tokens.indices where !done.contains(k) && !isProtected(k) {
+                let t = tokens[k]
+                guard let next = nextWord(k) else { continue }
+                if t.lowercased() == "its", Self.itIsFollowers.contains(next) {
+                    out[k] = t.first == "I" ? "It's" : "it's"
+                    changes.append(Change(from: t, to: out[k], cost: 0))
+                } else if t.lowercased() == "lets", Self.letUsFollowers.contains(next) {
+                    out[k] = t.first == "L" ? "Let's" : "let's"
+                    changes.append(Change(from: t, to: out[k], cost: 0))
+                }
+            }
+        }
         // A lone "i" left for its window ("i tfurheter") is still "I" when the window kept it.
         for k in out.indices where out[k] == "i" && tokens[k] == "i" { out[k] = "I" }
         return (out.joined(), changes)
     }
 
-    /// "i tfurheter": the "t" he typed may belong to "i" ("it further"). True when the next word is unknown and its
-    /// first letter would make "i" a common word (it, in, is, if), so "i" is judged together with the next word.
+    static let itIsFollowers: Set<String> = Set("""
+    a an the not gonna going so just all really like been still fine ok okay good bad only also very too kinda     literally actually probably prob def fucking now done working running in on at getting being doing taking     making about because cuz bc more less better worse way much what why how there here time already pretty     super that this lowkey always never sometimes
+    """.split(whereSeparator: { (c: Character) -> Bool in c == " " || c == "\n" }).map { String($0) })
+    static let letUsFollowers: Set<String> = Set("""
+    go make use see try do get start hurry just also keep add build fix test run look finish focus maybe not     figure work move check find set switch stop think talk plan put pick write ship
+    """.split(whereSeparator: { (c: Character) -> Bool in c == " " || c == "\n" }).map { String($0) })
+
+    /// Words still unknown after a repair (three letters or more, lowercase, outside links and code, not a
+    /// name or product term, English sentences only). Empty means nothing is left for a model to fix.
+    func unknownWords(_ text: String, protectedTerms: [String] = []) -> [String] {
+        guard let lex = lexicon(wait: false) else { return ["?"] }
+        let userKeys = userKeyMap(protectedTerms)
+        let ns = text as NSString
+        let whole = NSRange(location: 0, length: ns.length)
+        var skip = Self.protectedPattern.matches(in: text, range: whole).map(\.range)
+        for m in Self.sentencePattern.matches(in: text, range: whole)
+        where !RealWordFixer.LanguageGate.sentenceIsEnglish(ns.substring(with: m.range)) { skip.append(m.range) }
+        var out: [String] = []
+        for m in Self.tokenPattern.matches(in: text, range: whole) where !skip.contains(where: { NSIntersectionRange($0, m.range).length > 0 }) {
+            let t = ns.substring(with: m.range)
+            guard t.count >= 3, t == t.lowercased(), t.allSatisfy({ $0.isLetter || $0 == "'" || $0 == "’" }) else { continue }
+            if OptOneReferee.isExpressive(t, becoming: []) { continue }
+            if !isKnown(t, lexicon: lex, userKeys: userKeys) { out.append(t) }
+        }
+        return out
+    }
+
+    /// Same letters with exactly one neighbouring pair swapped.
+    static func isAdjacentSwap(_ typed: String, _ intended: String) -> Bool {
+        let a = Array(typed), b = Array(intended)
+        guard a.count == b.count, let i = a.indices.first(where: { a[$0] != b[$0] }), i + 1 < a.count else { return false }
+        return a[i] == b[i + 1] && a[i + 1] == b[i] && a[(i + 2)...] == b[(i + 2)...]
+    }
+
+    /// A short everyday word with swapped letters behind one or two stray keys ("sdcna" -> "can", "wnad" -> "and").
+    static func paddedFunctionWord(_ typed: String) -> String? {
+        for stray in 1...2 where typed.count - stray >= 3 {
+            let rest = String(typed.dropFirst(stray))
+            let hits = functionWords.filter { $0.count >= 3 && isAdjacentSwap(rest, $0) }
+            if hits.count == 1 { return hits.first }
+        }
+        return nil
+    }
+
+    /// "tools/whatveer": a slash between two plain words reads as "or", so a clean letter swap in either is repaired.
+    /// Anything that looks like a path (more slashes, dots, digits, capitals, a leading ~ or /) is left as typed.
+    private static let slashPair = try! NSRegularExpression(pattern: #"(?<![^\s(])([a-z]{3,})/([a-z]{3,})(?=[\s,!?;)]|\.(?:\s|$)|$)"#)
+    private func repairSlashPairs(_ text: String, lexicon lex: Lexicon, userKeys: [String: String]) -> String {
+        let ns = text as NSString, result = NSMutableString(string: text)
+        let code = Self.linkSpans(in: text)
+        for m in Self.slashPair.matches(in: text, range: NSRange(location: 0, length: ns.length)).reversed()
+        where !code.contains(where: { NSIntersectionRange($0, m.range).length > 0 }) {
+            let words = [ns.substring(with: m.range(at: 1)), ns.substring(with: m.range(at: 2))]
+            guard words.contains(where: { isKnown($0, lexicon: lex, userKeys: userKeys) }) else { continue }
+            for (g, word) in zip([2, 1], words.reversed()) where word.count >= 5 && !isKnown(word, lexicon: lex, userKeys: userKeys) {
+                let fixes = lex.trie.search(Array(word.utf8), maxDistance: 1).filter { Self.isAdjacentSwap(word, $0) }
+                if fixes.count == 1 { result.replaceCharacters(in: m.range(at: g), with: fixes[0]) }
+            }
+        }
+        return result as String
+    }
+
+    /// True when the next word is unknown and its first letter would make "i" a common word (it, in, is, if), so "i"
+    /// is judged together with the next word.
     static func mayOwnNextLetter(i: Int, tokens: [String], next: Int?, known: (String) -> Bool, lex: Lexicon) -> Bool {
         guard let next, tokens[next].count >= 3, !known(tokens[next]), let first = tokens[next].lowercased().first else { return false }
         return ["it", "in", "is", "if"].contains("i" + String(first))
@@ -689,17 +911,13 @@ final class TypoRepair: @unchecked Sendable {
         return result
     }
 
-    /// Fast product-name pass for Opt+1: "wisprflwo" / "wispr flow" -> "Wispr Flow", "vantro" -> "VANTRO".
     /// Only words that are not ordinary English words are snapped; links and code are left alone.
     func snapVocabulary(_ text: String, protectedTerms: [String] = []) -> String {
         let allKeys = userKeyMap(protectedTerms)
         let lex = lexicon(wait: true)
-        // Links first: the caps pass used to run over them ("x.com/lasse_ai" -> "lasse_AI", 25 Nov 2026), and the chat
-        // initialisms keep the user's casing ("idk" stays "idk").
         var result = Self.snapPhrases(Self.outsideLinks(ProperNounVocabulary.applyHeardNameFixes(text)) {
             ProperNounVocabulary.applyCapsAbbreviations($0, terms: Self.optOneCapsAbbreviations)
         }, userTerms: protectedTerms)
-        // A dictionary entry written in capitals ("IDK" in the starter list) never takes over the user's shorthand.
         let userKeys = allKeys.filter { !Self.typedCaseInitialisms.contains($0.key) && !Self.typedCaseShortWords.contains($0.key) }
         let ns = result as NSString
         let whole = NSRange(location: 0, length: ns.length)
@@ -754,6 +972,16 @@ final class TypoRepair: @unchecked Sendable {
         return nil
     }
 
+    /// One slip away from a product name with the same first letter, so ordinary spelling must not claim it.
+    static func isProductSlip(_ word: String) -> Bool {
+        let typed = key(word)
+        return typed.count >= 5 && productVocabulary.contains { entry in
+            let name = key(entry.term)
+            return entry.snaps && name.count >= 5 && typed.first == name.first && typed != name
+                && (isAdjacentSwap(typed, name) || ASRVocabularyBoost.editDistance(typed, name, limit: 1) == 1)
+        }
+    }
+
     /// The product name or dictionary entry this typed run of letters is a slip of, if any.
     static func nearestVocabulary(_ letters: String, userKeys: [String: String]) -> (term: String, cost: Float)? {
         let typed = Array(letters.utf8)
@@ -771,11 +999,9 @@ final class TypoRepair: @unchecked Sendable {
         return best
     }
 
-    /// Capitalises the first letter of the text and of each sentence. A new line starts a sentence too (27 Nov 2026:
-    /// line 1 came out "Keep hillclimbing", line 2 "really optimized"), unless it continues the line above: that line
-    /// ends in a comma or a connector ("and", "the", "to"), or the new line is an indented continuation of a list item.
-    /// A list marker ("- ", "1. ") is skipped, so the item's first word is the sentence start. Code keeps the old rule
-    /// (only after . ! ?). Chat initialisms (idk, lol, tbh) stay lowercase even at a sentence start.
+    /// Capitalises the first letter of the text and of each sentence. A list marker ("- ", "1. ") is skipped, so the
+    /// item's first word is the sentence start. Code keeps the old rule (only after . ! ?). Chat initialisms (idk,
+    /// lol, tbh) stay lowercase even at a sentence start.
     static func capitalizeSentences(_ text: String, startsSentence: Bool = true) -> String {
         let code = OptOneLayout.looksLikeCode(text)
         var lines = text.components(separatedBy: "\n")
@@ -858,14 +1084,11 @@ final class TypoRepair: @unchecked Sendable {
     }
 }
 
-// MARK: - Opt+1: the user's register and links (27 Nov 2026)
-//
 // Mined from 230 Opt+1 runs (scripts/mine_opt1_issues.py): "idk" came back as "IDK" 71 times in 50 runs (the
 // caps-abbreviation pass, the starter dictionary's "IDK" and the model itself), and link casing changed in links
 // such as x.com/lasse_ai -> lasse_AI (the caps pass ran before links were protected).
 
 extension TypoRepair {
-    /// Chat initialisms: always the casing he typed, also at a sentence start ("idk what happened", never IDK or Idk).
     static let typedCaseInitialisms: Set<String> = ["idk", "idc", "tbh", "ngl", "imo", "imho", "btw", "rn", "fr", "lol",
         "lmao", "lmfao", "omg", "wtf", "smh", "ikr", "yk", "ty", "thx", "nvm", "hmu", "wyd", "ily", "afaik", "iirc",
         "tldr", "istg", "idek", "ofc", "jk"]
@@ -903,7 +1126,6 @@ extension TypoRepair {
         return out
     }
 
-    /// Puts each link he typed back exactly as typed when the edit only changed its casing.
     static func restoreTypedLinks(_ text: String, typed: String) -> String {
         let typedNS = typed as NSString
         var result = text
@@ -942,8 +1164,6 @@ extension TypoRepair {
                 .allSatisfy { "-*•+.)".contains($0) || $0.isNumber }
     }
 
-    /// Chat shorthand keeps the casing he typed: "idk" never becomes "IDK" or "Idk", "pls" never "PLS" (a capital
-    /// first letter only where a sentence starts). Words he typed in capitals himself are left as they are.
     static func keepTypedSlangCasing(_ text: String, typed: String) -> String {
         var typedForms: [String: Set<String>] = [:]
         _ = outsideLinks(typed) { part in
@@ -997,7 +1217,6 @@ extension TypoRepair {
 
     static let fillerWords: Set<String> = ["um", "umm", "ummm", "uh", "uhh", "uhhh", "uhm", "erm"]
 
-    /// True when the filler at `range` is being talked about ("the word um", "say 'uh'"), not used as one.
     static func fillerIsMentioned(_ text: NSString, at range: NSRange) -> Bool {
         let from = max(0, range.location - 24)
         let before = text.substring(with: NSRange(location: from, length: range.location - from))
@@ -1007,8 +1226,8 @@ extension TypoRepair {
         return "\"“'‘".contains(prior) && !prior.isEmpty || "\"”'’".contains(after) && !after.isEmpty
     }
 
-    /// Removes um, uh and erm used as fillers, with the commas around them, and never a line break.
-    /// "so, um, I think" -> "so I think"; "um so" -> "so"; "the word um" stays. Links and code are left alone.
+    /// Removes um, uh and erm used as fillers, with the commas around them, and never a line break. Links and code
+    /// are left alone.
     static func removeFillers(_ text: String) -> String {
         outsideLinks(text) { part in
             let ns = part as NSString
@@ -1037,11 +1256,9 @@ extension TypoRepair {
                     start = before - 1; end = after
                     mutable.replaceCharacters(in: NSRange(location: start, length: end - start), with: nextIsEnd ? "" : " ")
                 } else if nextIsEnd {
-                    // "yeah um." -> "yeah."; "thing um\n" -> "thing\n"
                     start = before; end = commaAfter ? after : end
                     mutable.replaceCharacters(in: NSRange(location: start, length: end - start), with: "")
                 } else {
-                    // "um, so" -> "so"; "the um thing" -> "the thing"
                     mutable.replaceCharacters(in: NSRange(location: start, length: after - start), with: "")
                 }
             }

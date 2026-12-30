@@ -19,14 +19,15 @@ This document covers Flow's speech recognition and text cleanup engines: which o
 
 `Sources/Voice/Services/TranscriptionEngine.swift` defines the protocol that all engines implement. It has two surfaces: streaming (start, feed, stop, with partial results) and batch (`transcribe(audioChunk:chunkStartTime:)`, used for long meetings). Each engine keeps its own model state.
 
-### Python speech servers (optional)
+### Cohere Transcribe 2 (optional, faster)
 
-Two engines run as persistent Python subprocesses. Both speak newline-delimited JSON over stdin and stdout.
+`CohereWarmServer.swift` keeps Cohere Transcribe 2 warm in a small server on `127.0.0.1`. When it is installed and enabled it recognises each dictation and also feeds the live words on the pill (`LiveWords.swift`). The server closes with Flow. If it is missing, slow, or loops on a phrase, the built-in recogniser takes the recording, so nothing is lost.
 
-- **Granite 4.0 1B Speech** (`GraniteTranscriber.swift`, `Resources/granite_server.py`). It tries `mlx-community/granite-4.0-1b-speech-5bit` first and then the 8-bit variant.
-- **Moonshine Tiny** (`MoonshineTranscriber.swift`, `Resources/moonshine_server.py`). It tries the Moonshine MLX conversions in turn.
+`scripts/cohere-asr/install.sh` installs the MLX runtime and the pinned weights.
 
-Protocol: the server writes `{"status":"ready"}` or `{"status":"unavailable", ...}` at startup. The app writes `{"path":"/abs/path.caf"}` for each request and reads `{"text": ...}` or `{"error": ...}` back. If Python or the MLX packages are missing, the engine returns nil and Parakeet is used.
+### Music and other speakers
+
+`SpeakerTap.swift` keeps what the Mac was playing during a dictation, and `SpeakerSound.swift` and `SpeakerEcho.swift` take it out of the microphone recording. Nothing changes when nothing played, when you wear headphones, or when macOS denies access to system audio.
 
 ## Cleanup engines
 

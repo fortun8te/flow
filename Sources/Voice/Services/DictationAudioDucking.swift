@@ -6,15 +6,6 @@ import Foundation
 // When a dictation starts, the default output is MUTED so speakers don't bleed
 // music, a video or a call back into the mic. The mute is undone when the
 // dictation ends, is cancelled, errors, or the app quits.
-//
-// What this deliberately does NOT do:
-//   * No media-remote play/pause. Those commands resumed paused music on every
-//     dictation (see AudioCaptureService, "MEDIA-RESUME FIX").
-//   * No output work during meeting capture: the other side must still hear the call.
-//   * No ducking when system audio is the capture source, because it would
-//     silence the audio being recorded.
-//   * No ducking on headphones or Bluetooth outputs: there is no speaker bleed.
-//   * No restore of a value the user changed during the dictation.
 
 // MARK: - Pure decisions (unit-tested)
 
@@ -172,14 +163,23 @@ final class DictationAudioDucker {
         return (readUInt32(device, kAudioDevicePropertyDeviceIsRunningSomewhere, scope: kAudioObjectPropertyScopeGlobal) ?? 0) != 0
     }
 
+    /// Something plays, and not into headphones: it may reach the microphone.
+    nonisolated static func speakersMayBeHeard() -> Bool {
+        let device = defaultOutputDevice()
+        guard device != 0, (readUInt32(device, kAudioDevicePropertyDeviceIsRunningSomewhere, scope: kAudioObjectPropertyScopeGlobal) ?? 0) != 0 else { return false }
+        return !DictationDuckingPolicy.isHeadphoneOutput(
+            transport: readUInt32(device, kAudioDevicePropertyTransportType, scope: kAudioObjectPropertyScopeGlobal) ?? 0,
+            dataSource: readUInt32(device, kAudioDevicePropertyDataSource, scope: kAudioDevicePropertyScopeOutput))
+    }
+
     // MARK: CoreAudio helpers
 
-    private static func address(_ selector: AudioObjectPropertySelector,
+    nonisolated private static func address(_ selector: AudioObjectPropertySelector,
                                 scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> AudioObjectPropertyAddress {
         AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
     }
 
-    private static func defaultOutputDevice() -> AudioDeviceID {
+    nonisolated private static func defaultOutputDevice() -> AudioDeviceID {
         var addr = address(kAudioHardwarePropertyDefaultOutputDevice)
         var device = AudioDeviceID(0)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
@@ -187,7 +187,7 @@ final class DictationAudioDucker {
         return status == noErr ? device : 0
     }
 
-    private static func readUInt32(_ object: AudioObjectID,
+    nonisolated private static func readUInt32(_ object: AudioObjectID,
                                    _ selector: AudioObjectPropertySelector,
                                    scope: AudioObjectPropertyScope) -> UInt32? {
         var addr = address(selector, scope: scope)

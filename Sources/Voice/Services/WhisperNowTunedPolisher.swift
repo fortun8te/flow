@@ -14,7 +14,6 @@ import Foundation
 actor WhisperNowTunedPolisher {
     static let shared = WhisperNowTunedPolisher()
 
-    /// DOSE1: Flow's own cleanup model, WhisperNow LFM3 1.7B (LiquidAI LFM3 base) fine-tuned on Jordan's dictations.
     nonisolated static var displayName: String {
         guard usesT4 else { return "DOSE1" }
         if routesByLength { return "T5 + T4" }
@@ -52,7 +51,7 @@ actor WhisperNowTunedPolisher {
     }
 
     /// Dictation cleanup adapter on the T4 base. T5 v3c step 240 ships; `voice.cleanupAdapter` = "t4" rolls back to
-    /// T4 step 918. A missing or short v3c file also falls back to step 918 (22 Nov 2026).
+    /// T4 step 918.
     enum DictationAdapter: String, Sendable {
         case v3c, t4
         var fileName: String { self == .v3c ? "v3c240.gguf" : "step918.gguf" }
@@ -77,8 +76,6 @@ actor WhisperNowTunedPolisher {
         t4Asset(DictationAdapter.v3c.fileName, minimumBytes: 200_000_000) != nil
     }
 
-    /// Length routing (22 Nov 2026 replay of 296 held-out dictations through Flow's live finish path, see
-    /// `DictationRouting`): nil when one adapter is pinned or the T5 file is missing.
     nonisolated static var routesByLength: Bool {
         DictationRouting.enabled && pinnedDictationAdapter == nil && v3cInstalled
     }
@@ -109,9 +106,9 @@ actor WhisperNowTunedPolisher {
         return scales
     }
 
-    /// `voice.opt1QuickScale`: the scale of opt1-strict's LoRA on quick polish. llama.cpp applies alpha / r, which is 1
-    /// for this adapter (r 64, alpha 64), but the adapter was trained with rsLoRA (use_rslora true), i.e. alpha / sqrt(r)
-    /// = 8. So 8 is the default (28 Nov 2026). Set the key to 1 to restore the old scale for an A/B test.
+    /// `voice.opt1QuickScale`: the scale of opt1-strict's LoRA on quick polish. llama.cpp applies alpha / r, which is
+    /// 1 for this adapter (r 64, alpha 64), but the adapter was trained with rsLoRA (use_rslora true), i.e. alpha /
+    /// sqrt(r) = 8. Set the key to 1 to restore the old scale for an A/B test.
     nonisolated static let quickScaleKey = "voice.opt1QuickScale"
     nonisolated static var quickPolishAdapterScale: Double {
         let value = UserDefaults.standard.double(forKey: quickScaleKey)
@@ -140,7 +137,7 @@ actor WhisperNowTunedPolisher {
         usesT4 && t4Asset("opt1-strict.gguf", minimumBytes: 100_000_000) != nil
     }
 
-    /// The T4-family control line and transcript. Styling defaults to casual (it was hardcoded to excited until 28 Nov 2026).
+    /// The T4-family control line and transcript.
     nonisolated static func t4Prompt(_ transcript: String, cleanup: String = "light", styling: String = "casual",
                                      structure: String = "lists", context: String = "general") -> String {
         "[Cleanup: \(cleanup)] [Styling: \(t4Styling(styling))] [Structure: \(structure)] [Context: \(context)]\n" + transcript
@@ -259,7 +256,6 @@ actor WhisperNowTunedPolisher {
     private var starting: Task<Bool, Never>?
     private var inFlight = false
     private var idleStop: Task<Void, Never>?
-    // Stay warm: a cold start made Opt+1 wait 6-8 s and then give up (21 Nov 2026).
     private static let idleLifetime: Duration = .seconds(3 * 60 * 60)
     private var recentDeaths: [Date] = []
     private var lastStartFailure: Date?
@@ -355,9 +351,9 @@ actor WhisperNowTunedPolisher {
         FileManager.default.createFile(atPath: logURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
         let logHandle = try? FileHandle(forWritingTo: logURL)
 
-        // Two slots: an abandoned or timed-out request no longer blocks the next dictation (28 Nov 2026).
+        // Flash attention (`-fa on`) + 4096 ctx (2048/slot) cuts KV RAM in half and lowers dictation latency/power.
         var arguments = ["-m", model.path, "--jinja", "--host", "127.0.0.1", "--port", String(freePort),
-                         "-c", "8192", "-np", "2", "-ngl", "99", "--no-webui"]
+                         "-c", "4096", "-np", "2", "-ngl", "99", "-fa", "on", "--no-webui"]
         var quickAdapterLoaded = false
         let adapterFiles = isT4 ? Self.servedAdapterFiles : []
         let adapters = isT4 ? Self.servedDictationAdapters : []
@@ -629,8 +625,6 @@ actor WhisperNowTunedPolisher {
         return .text(content)
     }
 
-    /// Detects chat-assistant refusals that were not present in the speaker's or writer's source text,
-    /// so a safety-triggered model never overwrites user text with "I can't help with that."
     nonisolated static func isRefusal(_ output: String, source: String) -> Bool {
         func norm(_ s: String) -> String {
             s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -665,6 +659,8 @@ actor WhisperNowTunedPolisher {
         let dashes = ["\u{2014}", "\u{2013}", "\u{2015}"]
         guard dashes.contains(where: { output.contains($0) && !source.contains($0) }) else { return output }
         var text = output
+        // "10%–20%" and "€5–€10" are ranges too, not a pause between two amounts.
+        if !dashes.contains(where: { source.contains($0) }) { text = PolishNormalizer.plainRanges(text) }
         for dash in dashes where text.contains(dash) && !source.contains(dash) {
             // Numeric ranges ("5–10" -> "5-10") keep an ASCII hyphen.
             text = text.replacingOccurrences(
@@ -769,9 +765,14 @@ enum WhisperNowCleanupDecision {
                 return (output, .model)
             }
         case .failure(let failure):
-            reason = "failure:" + failure.rawValue
+            if failure == .cancelled, let left = CleanupClock.secondsLeft(), left <= 0 {
+                reason = "failure:deadline"
+            } else {
+                reason = "failure:" + failure.rawValue
+            }
         }
-        if let candidate = await s1(), rejectionReason(source: source, output: candidate) == nil {
+        if !Task.isCancelled, (CleanupClock.secondsLeft() ?? .infinity) > 0,
+           let candidate = await s1(), rejectionReason(source: source, output: candidate) == nil {
             return (candidate, .s1mini(reason: reason))
         }
         // The fallback still gets the deterministic word pass, so hesitations never reach the paste.
@@ -781,12 +782,17 @@ enum WhisperNowCleanupDecision {
         return (DictationFinalPass.apply(base), .stripped(reason: reason))
     }
 
+    private static let uncertaintyClause = try! NSRegularExpression(pattern:
+        #"(?i)\b(?:i\s+(?:do\s+not|don['’]?t)\s+(?:even\s+)?know|i['’]?m\s+not\s+sure|i\s+am\s+not\s+sure|idk|idek|dunno)\s+(?:if|whether|when|where|why|how|what|who|that)\b"#)
+    private static func uncertaintyClauses(_ text: String) -> Int {
+        uncertaintyClause.numberOfMatches(in: text, range: NSRange(text.startIndex..., in: text))
+    }
+
     private static func rejectionReason(source: String, output: String) -> String? {
-        // A shortened long cleanup is a truncation, not an edit: fall back to the raw-but-formatted text (22 Nov 2026).
+        if uncertaintyClauses(source) > uncertaintyClauses(output) { return "uncertainty-lost" }
         if WhisperNowContentGuard.shortened(source: source, output: output) { return "shortened" }
         if let trip = WhisperNowContentGuard.trip(source: source, output: output) { return trip.label }
         if MeaningIntegrity.introducesNegation(original: source, candidate: output) { return "negation-added" }
-        // "the word um", "when I say uh": the filler is the subject, so it must survive (22 Nov 2026).
         if DictationFinalPass.dropsFillerMention(source: source, output: output) { return "filler-mention" }
         return nil
     }
@@ -805,12 +811,10 @@ enum WhisperNowCleanupDecision {
 /// Which T4-base adapter cleans a dictation, by its word count. Both adapters stay loaded on one server, so a
 /// switch is a per-request LoRA scale (no second model, no reload). `voice.cleanupAdapter` pins one instead.
 ///
-/// OFF (22 Nov 2026). Replay of the 296 held-out test dictations through Flow's live finish path, edits per
-/// 100 words against the reference (v3c / step 918): under 30 words 7.80 / 7.95, 30-120 words 8.50 / 8.18,
-/// over 120 words 10.02 / 10.06. Meaning errors 0/0, 4/4, 1/2; median latency the same. No bucket's
-/// difference is outside its 95% bootstrap interval (-0.43..0.10, -0.31..1.01, -0.56..0.54), so v3c stays
-/// for every length. The earlier "v3c wins long, step 918 short" finding came from model-only scores; Flow's
-/// paragraph pass evens out the difference.
+/// Replay of the 296 held-out test dictations through Flow's live finish path, edits per 100 words against the
+/// reference (v3c / step 918): under 30 words 7.80 / 7.95, 30-120 words 8.50 / 8.18, over 120 words 10.02 / 10.06.
+/// Meaning errors 0/0, 4/4, 1/2; median latency the same. No bucket's difference is outside its 95% bootstrap
+/// interval (-0.43..0.10, -0.31..1.01, -0.56..0.54), so v3c stays for every length.
 enum DictationRouting {
     /// Off switch for the routing as a whole (false = every dictation uses the shipping adapter).
     static let enabled = false

@@ -204,10 +204,10 @@ final class DictationTextPreparationTests: XCTestCase {
             bundleID: "com.t3tools.t3code"), "new words")
     }
 
-    func testRememberedPasteAppliesOnlyWithinSixtySecondsInTheSameApp() {
+    func testRememberedPasteAppliesOnlyForTenMinutesInTheSameApp() {
         XCTAssertTrue(CursorPaster.rememberedPasteApplies(recordedBundle: "a", currentBundle: "a", age: 5,
                                                           sameField: true, sameWindowTitle: nil, interactionSincePaste: false))
-        XCTAssertFalse(CursorPaster.rememberedPasteApplies(recordedBundle: "a", currentBundle: "a", age: 61,
+        XCTAssertFalse(CursorPaster.rememberedPasteApplies(recordedBundle: "a", currentBundle: "a", age: 601,
                                                            sameField: true, sameWindowTitle: nil, interactionSincePaste: false))
         XCTAssertFalse(CursorPaster.rememberedPasteApplies(recordedBundle: "a", currentBundle: "b", age: 5,
                                                            sameField: true, sameWindowTitle: nil, interactionSincePaste: false))
@@ -227,13 +227,18 @@ final class DictationTextPreparationTests: XCTestCase {
                                                           interactionSincePaste: false))
     }
 
-    func testAClickOrAppSwitchInvalidatesTheRememberedCaret() {
-        XCTAssertFalse(CursorPaster.rememberedPasteApplies(recordedBundle: "com.t3tools.t3code", currentBundle: "com.t3tools.t3code",
-                                                           age: 20, sameField: true, sameWindowTitle: true,
-                                                           interactionSincePaste: true))
-        XCTAssertFalse(CursorPaster.rememberedPasteApplies(recordedBundle: "com.t3tools.t3code", currentBundle: "com.t3tools.t3code",
-                                                           age: 20, sameField: false, sameWindowTitle: true,
-                                                           interactionSincePaste: true))
+    func testClicksWhileDrawingKeepTheRememberedEndInTheSameField() {
+        func applies(field: Bool?, title: Bool? = true, box: Bool? = nil, typed: Bool = false) -> Bool {
+            CursorPaster.rememberedPasteApplies(recordedBundle: "com.t3tools.t3code", currentBundle: "com.t3tools.t3code", age: 90,
+                sameField: field, sameWindowTitle: title, interactionSincePaste: true, sameBox: box, typedSincePaste: typed)
+        }
+        XCTAssertTrue(applies(field: true))
+        XCTAssertTrue(applies(field: false, box: true))
+        XCTAssertFalse(applies(field: false, box: false), "another field in the same window")
+        XCTAssertFalse(applies(field: false))
+        XCTAssertFalse(applies(field: true, typed: true), "typed or sent since")
+        XCTAssertEqual(CursorPaster.sameBox(CGRect(x: 300, y: 700, width: 800, height: 60), CGRect(x: 300, y: 500, width: 800, height: 260)), true)
+        XCTAssertEqual(CursorPaster.sameBox(CGRect(x: 300, y: 700, width: 800, height: 60), CGRect(x: 20, y: 40, width: 200, height: 30)), false)
     }
 
     func testADifferentOrUnknownWindowTitleBreaksTheElectronMatch() {

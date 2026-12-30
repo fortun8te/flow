@@ -72,8 +72,8 @@ struct FlowCommandContractTests {
         #expect(HotkeyService.polishKeysInConflict(with: [CapturedHotkey(keyCode: 18, modifiersRaw: option)]) == [18])
         // Left/right device bits on the same Option key still count.
         #expect(HotkeyService.polishKeysInConflict(with: [CapturedHotkey(keyCode: 18, modifiersRaw: option | 0x20)]) == [18])
-        // Option-2 and Option-3 are no longer polish keys, so they never clash.
-        #expect(HotkeyService.polishKeysInConflict(with: [CapturedHotkey(keyCode: 19, modifiersRaw: option)]).isEmpty)
+        // Option-2 is the prompt editor, independent of polish levels.
+        #expect(HotkeyService.polishKeysInConflict(with: [CapturedHotkey(keyCode: 19, modifiersRaw: option)]) == [19])
         #expect(HotkeyService.polishKeysInConflict(with: [CapturedHotkey(keyCode: 18, modifiersRaw: option | command)]).isEmpty)
         #expect(HotkeyService.polishKeysInConflict(with: [CapturedHotkey(keyCode: 49, modifiersRaw: option)]).isEmpty)
         #expect(HotkeyService.polishKeysInConflict(with: [CapturedHotkey(keyCode: nil, modifiersRaw: option)]).isEmpty)
@@ -150,7 +150,7 @@ struct FlowCommandContractTests {
         let snapshot = FlowStateSnapshot(phase: "meeting", meetingActive: true, meetingId: id, elapsed: 65, micName: "MacBook Pro Microphone")
         #expect(snapshot.userInfo == ["version": "1", "phase": "meeting", "meetingActive": "1",
                                       "meetingId": id, "elapsed": "65", "micName": "MacBook Pro Microphone",
-                                      "meetingCaptureStatus": "idle", "meetingCaptureProblem": ""])
+                                      "meetingCaptureStatus": "idle", "meetingCaptureProblem": "", "meetingHeardAt": ""])
         var later = snapshot; later.elapsed = 70
         #expect(later.withoutClock == snapshot.withoutClock)
         #expect(FlowStateSnapshot.off.userInfo["phase"] == "off")

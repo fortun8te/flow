@@ -87,7 +87,7 @@ final class FnGestureRegressionTests: XCTestCase {
         XCTAssertEqual(delegate.discards, 1)
         XCTAssertEqual(delegate.starts, 2)
         XCTAssertEqual(delegate.locks, 0)
-        clock.now += 0.25
+        clock.now += 0.35
         service.fnKeyUp()
         XCTAssertEqual(delegate.commits, 1)
         XCTAssertFalse(delegate.recording)
@@ -105,6 +105,7 @@ final class FnGestureRegressionTests: XCTestCase {
         XCTAssertEqual(delegate.starts, 1)
         XCTAssertEqual(delegate.locks, 1)
         XCTAssertTrue(delegate.recording)
+        clock.now += 1
         service.fnKeyDown()
         service.fnKeyUp()
         XCTAssertEqual(delegate.commits, 1)
@@ -118,7 +119,7 @@ final class FnGestureRegressionTests: XCTestCase {
         delegate.recording = false
         service.endSessionFromUI()
         service.fnKeyDown()
-        clock.now += 0.25
+        clock.now += 0.35
         service.fnKeyUp()
         XCTAssertEqual(delegate.starts, 2)
         XCTAssertEqual(delegate.commits, 1)
@@ -136,11 +137,29 @@ final class FnGestureRegressionTests: XCTestCase {
         delegate.stopSynchronously = true
         clock.now += 0.1   // a real new press, not contact bounce
         service.fnKeyDown()
-        clock.now += 0.25
+        clock.now += 0.35
         service.fnKeyUp()
         XCTAssertEqual(delegate.starts, 2)
         XCTAssertEqual(delegate.commits, 1)
         XCTAssertFalse(delegate.recording)
         XCTAssertFalse(service.isHotkeyActive)
+    }
+
+    @MainActor func testDoubleTapLocksWhenTheMainThreadWasBusy() {
+        let (service, delegate, clock) = fixture()
+        let tap: any FnKeyTapDelegate = service
+        tap.fnKeyDown(at: 100)
+        clock.now = 100.384                 // the microphone is up, now the waiting keys arrive
+        tap.fnKeyUp(at: 100.09)
+        clock.now = 100.404
+        tap.fnKeyDown(at: 100.17)
+        clock.now = 100.41
+        tap.fnKeyUp(at: 100.25)
+        XCTAssertEqual(delegate.locks, 1)
+        XCTAssertEqual(delegate.commits, 0)
+        XCTAssertTrue(delegate.recording)
+        clock.now = 110
+        tap.fnKeyDown(at: 110)              // one more tap ends it
+        XCTAssertEqual(delegate.commits, 1)
     }
 }

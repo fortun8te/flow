@@ -67,10 +67,8 @@ public final class NVIDIAPolisher {
 
     // MARK: - Config
 
-    /// API key read from UserDefaults. Returns nil (not empty string) when absent
-    /// so callers can distinguish "key not set" from "key is an empty string".
-    /// NVIDIA NIM keys have the `nvapi-` prefix — we validate both prefix and
-    /// length (>= 20) to filter out paste errors.
+    /// API key read from UserDefaults. NVIDIA NIM keys have the `nvapi-` prefix — we validate both prefix and length
+    /// (>= 20) to filter out paste errors.
     public static var apiKey: String? {
         let stored = SecretStore.shared.read(.nvidia)
         let looksValid = stored.hasPrefix("nvapi-") && stored.count >= 20

@@ -62,8 +62,6 @@ final class SpeechModelSelection {
         self.defaults = defaults
         self.homeDirectory = homeDirectory
         let saved = defaults.string(forKey: Self.preferenceKey)
-        // With nothing chosen yet, prefer Parakeet Ultra when its verified files are already on disk: on this Mac
-        // it decoded the saved English and Dutch clips about three times faster than v3 (12 Nov 2026 benchmark).
         // Nothing is downloaded or loaded here, and an explicit choice always wins.
         let ultra = SpeechModelCatalog.descriptor(for: .parakeetUltra, homeDirectory: homeDirectory)
         let ultraInstalled = FileManager.default.fileExists(atPath: ultra.directory.appendingPathComponent(".voice-model.json").path)

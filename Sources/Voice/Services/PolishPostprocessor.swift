@@ -8,13 +8,6 @@
 //   stay unhyphenated, etc.). This module enforces the rules that don't
 //   require semantic understanding so the LLM doesn't have to.
 //
-// Five passes (each independent, each toggleable):
-//   1. Sentence-start capitalization     — ". so we did" -> ". So we did"
-//   2. Random mid-clause caps reducer    — "the Back option" -> "the back option"
-//                                          (preserves proper nouns + acronyms)
-//   3. Compound-word reformer            — "paraben free" -> "paraben-free"
-//   4. Trailing-cutoff period killer     — "we have like." -> "we have like"
-//   5. Whitespace normalization          — collapse doubles, strip trailing
 //
 // Conservative principle (same as the pre-processor):
 //   False negatives are better than false positives. A skipped cap fix
@@ -30,18 +23,6 @@ public enum PolishPostprocessor {
     /// How aggressively the deterministic list passes are allowed to fire.
     /// Maps directly onto the dictation cleanup level so prose is only
     /// reorganized into lists when the user's chosen level actually wants it.
-    ///
-    ///   - `.none`        : never produce a list. Verbatim-ish output.
-    ///   - `.explicitOnly`: only restructure enumeration the speaker made
-    ///                      UNMISTAKABLY explicit ("number one … number two …",
-    ///                      "first, … second, …", inline "1. 2. 3."). A rambling
-    ///                      monologue stays as prose.
-    ///   - `.clear`       : the above PLUS reasonably-clear colon enumerations
-    ///                      ("a few things: X, Y, Z, and W" with 4+ short items).
-    ///                      Still does NOT force a list out of an ambiguous rant.
-    ///   - `.aggressive`  : the above PLUS implicit/non-explicit enumeration in a
-    ///                      rambling monologue (cue-phrase comma runs). This is
-    ///                      the only mode that turns a rant into a clean list.
     public enum ListFormattingMode: Sendable {
         case none
         case explicitOnly
@@ -62,16 +43,13 @@ public enum PolishPostprocessor {
             }
         }
 
-        /// Explicit numbered enumeration ("number one…", "first/second/third",
-        /// inline "1. 2. 3."). Allowed everywhere except `.none`.
+        /// Allowed everywhere except `.none`.
         var allowsExplicitNumbered: Bool { self != .none }
 
-        /// Colon enumeration ("intro: a, b, c, d" with 4+ short items). Clear
-        /// but not labeled by the speaker — allowed at `.clear` and above.
+        /// Clear but not labeled by the speaker — allowed at `.clear` and above.
         var allowsColonList: Bool { self == .clear || self == .aggressive }
 
-        /// Implicit cue-phrase enumeration (a comma run after "I need", "things
-        /// to get", etc.). Can be ambiguous, so only `.aggressive` runs it.
+        /// Can be ambiguous, so only `.aggressive` runs it.
         var allowsImplicitList: Bool { self == .aggressive }
     }
 
@@ -123,9 +101,8 @@ public enum PolishPostprocessor {
         /// iMessage, Teams, Discord, etc). The trailing-period strip is more
         /// aggressive here because short messages don't end with periods.
         public var isMessagingContext: Bool
-        /// Comma before a contrastive "not" ("buy milk not eggs" → "buy milk,
-        /// not eggs"). Punctuation only, and the rule never fires after a verb,
-        /// auxiliary or fixed phrase, so a negation can never be flipped.
+        /// Punctuation only, and the rule never fires after a verb, auxiliary or fixed phrase, so a negation can
+        /// never be flipped.
         public var contrastComma: Bool
 
         public init(
@@ -237,7 +214,6 @@ public enum PolishPostprocessor {
     ) -> Result {
         let userNouns: Set<String> = Set((userVocabulary ?? []).map { $0.lowercased() })
         // Speaker wording: no number-word, unit, currency or quarter rewrites on the polish path.
-        // "kilos" stays "kilos", "twenty five percent" stays as said.
         let options = Options(
             numberSpellout: false,
             unitAbbreviation: false,
@@ -245,13 +221,10 @@ public enum PolishPostprocessor {
             userProperNouns: userNouns,
             listMode: ListFormattingMode(cleanupLevel: cleanupLevel)
         )
-        // Strip any conversational lead-in ("Here's a cleaner version:", "Sure,
-        // …") and wrapping quotes BEFORE the sanitizer validates. The current
-        // cloud model occasionally prepends a meta-preamble or wraps the whole
-        // answer in quotes; doing this first means (a) the sanitizer's
-        // preamble-residue rule never trips on a recoverable case, and (b) the
-        // length/shrink bounds compare against the real content, not the
-        // preamble-inflated text. Idempotent on already-clean output.
+        // The current cloud model occasionally prepends a meta-preamble or wraps the whole answer in quotes; doing
+        // this first means (a) the sanitizer's preamble-residue rule never trips on a recoverable case, and (b) the
+        // length/shrink bounds compare against the real content, not the preamble-inflated text. Idempotent on
+        // already-clean output.
         let preStripped = stripLeadingPreamble(polish)
         let quoteFree = stripWrappingQuotes(preStripped)
         // Repair dashes and drop new emojis before validation (see PolishNormalizer).
@@ -351,7 +324,6 @@ public enum PolishPostprocessor {
 
         // Section sign: "section 3" → "§ 3" — niche, off by default. Skipped.
 
-        // Spoken currency: "200 dollars" → "$200", "five hundred euros" → "€500".
         // Gated with unitAbbreviation: it swaps the speaker's unit word for a symbol.
         if options.unitAbbreviation {
             let cur = Self.spokenCurrencyPass(current)
@@ -370,7 +342,6 @@ public enum PolishPostprocessor {
         recordIfChanged(current, names, rule: "day-month-caps", into: &changes)
         current = names
 
-        // Dotfiles: "dot gitignore" → ".gitignore", "dot env local" → ".env.local"
         let df = Self.spokenDotfilePass(current)
         recordIfChanged(current, df, rule: "spoken-dotfile", into: &changes)
         current = df
@@ -380,22 +351,14 @@ public enum PolishPostprocessor {
         recordIfChanged(current, neg, rule: "negative-number", into: &changes)
         current = neg
 
-        // Fractions: "half a cup" → "½ cup", "two thirds" → "2/3". Gated with unitAbbreviation
-        // for the same reason as currency: the speaker's words for amounts stay as spoken.
+        // Gated with unitAbbreviation for the same reason as currency: the speaker's words for amounts stay as
+        // spoken.
         if options.unitAbbreviation {
             let fr = Self.spokenFractionPass(current)
             recordIfChanged(current, fr, rule: "spoken-fraction", into: &changes)
             current = fr
         }
 
-        // Numbered list detection — handles three patterns:
-        //   "number one X number two Y number three Z"
-        //   "first X second Y third Z"
-        //   "1. X 2. Y 3. Z" (model already emitted ordinals but inline)
-        // This is the UNMISTAKABLY-EXPLICIT case (the speaker literally
-        // enumerated), so it runs at every level except `.none`. Lighter
-        // levels still honor an explicit "first… second… third…" but never
-        // invent structure the speaker didn't signal.
         if options.listMode.allowsExplicitNumbered {
             let nl = Self.numberedListPass(current)
             recordIfChanged(current, nl, rule: "numbered-list", into: &changes)
@@ -422,39 +385,27 @@ public enum PolishPostprocessor {
         recordIfChanged(current, atTime, rule: "at-time", into: &changes)
         current = atTime
 
-        // Colon-list detection — "X: a, b, c, d" with 4+ short items becomes
-        // a bullet list. Catches the "pull up some numbers: 5am, €2,300, ..."
-        // pattern that the implicit-list pass misses (no cue verb). Reasonably
-        // clear enumeration, so it runs at `.clear` (medium) and `.aggressive`
-        // (high) — NOT at light/none.
+        // Reasonably clear enumeration, so it runs at `.clear` (medium) and `.aggressive` (high) — NOT at light/none.
         if options.listMode.allowsColonList {
             let cl = Self.colonListPass(current)
             recordIfChanged(current, cl, rule: "colon-list", into: &changes)
             current = cl
         }
 
-        // Implicit list detection — "I have to get X, Y, Z, and W" with
-        // 3+ short items becomes a bullet list. Runs near the end so
-        // earlier passes have already normalized punctuation. This is the
-        // ambiguous / non-explicit detector that turns a rambling enumeration
-        // into a list, so it ONLY runs at `.aggressive` (high). Below high we
-        // never force a list out of prose.
+        // Runs near the end so earlier passes have already normalized punctuation. This is the ambiguous / non-
+        // explicit detector that turns a rambling enumeration into a list, so it ONLY runs at `.aggressive` (high).
+        // Below high we never force a list out of prose.
         if options.listMode.allowsImplicitList {
             let lr = Self.implicitListPass(current)
             recordIfChanged(current, lr, rule: "implicit-list", into: &changes)
             current = lr
         }
 
-        // Oxford comma — runs after the list-restructuring passes so any
-        // inline tails of bulleted lists ("X, Y, Z and W" → "X, Y, Z, and W")
-        // and pure inline lists in prose get the serial comma. Always on:
-        // the regex requires a leading ", " so it can't trip on bare "A and B".
         let ox = Self.ensureOxfordComma(current)
         recordIfChanged(current, ox, rule: "oxford-comma", into: &changes)
         current = ox
 
-        // Contrast comma — "buy milk not eggs" → "buy milk, not eggs". Punctuation only,
-        // blocked after verbs/auxiliaries and fixed phrases (see ensureContrastComma).
+        // Punctuation only, blocked after verbs/auxiliaries and fixed phrases (see ensureContrastComma).
         if options.contrastComma {
             let cc = Self.ensureContrastComma(current)
             recordIfChanged(current, cc, rule: "contrast-comma", into: &changes)
@@ -585,10 +536,8 @@ public enum PolishPostprocessor {
             current = r
         }
 
-        // Code-fencing pass: wrap dictated identifiers ("the variable foo bar")
-        // in backticks and snake_case them ("the variable `foo_bar`"). Runs
-        // after whitespace normalization but before punctuation spacing so the
-        // final spacing pass cleans up any artifacts.
+        // Runs after whitespace normalization but before punctuation spacing so the final spacing pass cleans up any
+        // artifacts.
         let cf = Self.applyCodeFencing(current)
         recordIfChanged(current, cf, rule: "code-fencing", into: &changes)
         current = cf
@@ -635,20 +584,9 @@ public enum PolishPostprocessor {
 
     // MARK: - Leading-preamble stripper (cloud-model quirk guard)
     //
-    // The cloud model sometimes prepends a conversational lead-in to the
-    // polished text ("Here's a cleaner version:", "Sure, …"). It's never part
-    // of the user's dictation, so we remove it. Two recognition strategies,
-    // both anchored to the VERY START of the output and case-insensitive:
+    // It's never part of the user's dictation, so we remove it. Two recognition strategies, both anchored to the VERY
+    // START of the output and case-insensitive:
     //
-    //   A. PHRASE + DELIMITER: a known opener phrase ("here's a cleaner
-    //      version", "here is the cleaned up text", "here you go", …)
-    //      followed by an optional colon and required whitespace/newline.
-    //      The delimiter is what proves it was a preamble and not real prose.
-    //   B. EXACT META-PHRASE: a short interjection ("sure,", "of course,",
-    //      "certainly,", …) that, as a literal whole-token opener followed by
-    //      a comma, is effectively never legitimate dictation. We require the
-    //      trailing comma so a real sentence that simply starts with "Sure I
-    //      can do that" is left untouched.
     //
     // Conservative principle (matches the rest of this file): only strip when
     // the lead-in is followed by genuine remaining content, and never strip a
@@ -740,7 +678,6 @@ public enum PolishPostprocessor {
         // Strategy B: short interjection + REQUIRED comma + remaining content.
         for word in preambleInterjections where lower.hasPrefix(word) {
             let afterWord = body.index(body.startIndex, offsetBy: word.count)
-            // Next non-space char MUST be a comma (so "Sure I will" is safe).
             var cursor = afterWord
             // The interjection must be a whole token: next char is a comma or
             // space, never a letter (avoids matching "okayish", "sured").
@@ -759,11 +696,9 @@ public enum PolishPostprocessor {
         return text
     }
 
-    /// Given an index positioned right after a matched opener, consume an
-    /// optional ":" and then any run of whitespace/newlines. Returns the
-    /// trimmed remaining content, or nil if there was no separator (which
-    /// means the opener ran straight into more letters and was NOT a preamble,
-    /// e.g. "here it isn't broken").
+    /// Given an index positioned right after a matched opener, consume an optional ":" and then any run of
+    /// whitespace/newlines. Returns the trimmed remaining content, or nil if there was no separator (which means the
+    /// opener ran straight into more letters and was NOT a preamble, e.g.
     private static func remainderAfterDelimiter(_ body: String, from start: String.Index) -> String? {
         var i = start
         var sawSeparator = false
@@ -826,7 +761,6 @@ public enum PolishPostprocessor {
         // A terminator only starts a sentence once whitespace follows it ("e.g." stays "e.g.", not "e.G.").
         var spacedSinceTerminator = true
         var prevChar: Character = " "
-        // Letters and dots of the current word, to spot abbreviations such as "etc." and "e.g." (22 Nov 2026).
         var word = ""
         for ch in text {
             if capitalizeNext, spacedSinceTerminator, ch.isLetter, ch.isLowercase {
@@ -839,7 +773,6 @@ public enum PolishPostprocessor {
                 }
             }
             if ch.isLetter || ch == "." { word.append(ch) } else { word = "" }
-            // Update the "should capitalize next non-whitespace char" state.
             if ch == "." || ch == "!" || ch == "?" {
                 capitalizeNext = !(ch == "." && Self.lowercaseAbbreviations.contains(word.lowercased()))
                 spacedSinceTerminator = false
@@ -863,7 +796,6 @@ public enum PolishPostprocessor {
         return result
     }
 
-    /// Abbreviations whose full stop does not end a sentence by itself ("etc. and more", "e.g. this").
     static let lowercaseAbbreviations: Set<String> = [
         "etc.", "e.g.", "i.e.", "vs.", "approx.", "incl.", "esp.", "cf.", "a.k.a.", "aka."
     ]
@@ -892,9 +824,6 @@ public enum PolishPostprocessor {
         var out = ""
         out.reserveCapacity(text.count)
 
-        // The state we actually need: "is the next word the start of a
-        // clause?" Initialized true (string start), set true again after
-        // every sentence terminator, set false after any word emits.
         var atClauseStart = true
         var word = ""
 
@@ -997,9 +926,8 @@ public enum PolishPostprocessor {
         ("co worker", "coworker")
     ]
 
-    /// Verb-phrase compounds ("work hard", "play hard") only convert when
-    /// followed by one of these adjective-context nouns. Otherwise they're
-    /// verb uses ("we work hard") and must NOT be hyphenated.
+    /// Verb-phrase compounds ("work hard", "play hard") only convert when followed by one of these adjective-context
+    /// nouns.
     static let adjectiveContextNouns: Set<String> = [
         "mentality", "attitude", "approach", "policy", "culture",
         "lifestyle", "routine", "philosophy", "mindset", "ethic"
@@ -1036,15 +964,10 @@ public enum PolishPostprocessor {
 
     // MARK: - Pass 4: Trailing cutoff period killer
 
-    /// Strip a trailing period that follows a clearly cut-off word.
-    /// Only fires on `.` — `!` and `?` are intentional sentence endings.
-    /// "we have like." -> "we have like"
-    /// "send it to the." -> "send it to the"
+    /// Strip a trailing period that follows a clearly cut-off word. Only fires on `.` — `!` and `?` are intentional
+    /// sentence endings.
     static let cutoffWords: Set<String> = [
-        "like", "and", "or", "but", "the", "a", "an", "to",
-        "for", "with", "of", "at", "in", "on", "by", "as",
-        "from", "into", "about", "after", "before", "than",
-        "i", "we", "you", "they", "it"
+        "like", "and", "or", "but", "the", "a", "an", "than", "i", "we", "they"
     ]
 
     static func trailingCutoffPeriodPass(_ text: String) -> String {
@@ -1069,7 +992,6 @@ public enum PolishPostprocessor {
         return stripped
     }
 
-
     // MARK: - Pass 5: Whitespace normalization
 
     static func whitespacePass(_ text: String) -> String {
@@ -1077,21 +999,21 @@ public enum PolishPostprocessor {
     }
 
     // MARK: - Code fencing for dictated identifiers
-    //
-    // Wraps an identifier dictated after a code keyword ("variable", "function",
-    // "method", "field", "column", "prop", "property", "key", "parameter",
-    // "argument", "class") in backticks and snake_cases it. Preserves the
-    // keyword and any "the "/"a " prefix.
-    //   "the variable foo bar" → "the variable `foo_bar`"
-    //   "function get user id" → "function `get_user_id`"
 
     static let codeFenceStopWords: Set<String> = [
         "it", "all", "out", "up", "the", "a", "an", "to", "is", "are", "was", "of", "on", "in",
         "and", "or", "but", "this", "that", "these", "those", "me", "you", "we", "they", "he",
         "she", "him", "her", "them", "us", "my", "your", "our", "so", "too", "very", "just",
         "really", "properly", "be", "do", "does", "did", "not", "no", "yes", "if", "then",
-        "with", "for", "at", "by", "from", "as", "about", "like", "here", "there"
+        "with", "for", "at", "by", "from", "as", "about", "like", "here", "there",
+        "rather", "than", "where", "when", "what", "how", "why", "which", "who", "can", "could", "would", "should",
+        "will", "have", "has", "had", "makes", "make", "sense", "also", "again", "now", "still", "only", "because"
     ]
+
+    /// Field, key, class, method and the like are everyday words. They only name code when the sentence says so.
+    static let plainCodeWords: Set<String> = ["variable", "parameter"]
+    private static let codeTalk = try! NSRegularExpression(pattern:
+        #"\b(?:code|coding|codebase|swift|python|javascript|typescript|sql|json|api|schema|database|backend|enum|struct|boolean|integer|nullable|null|refactor|compile[rs]?|variable|parameter)\b|\(\)|[a-z]_[a-z]|[a-z][A-Z]"#)
 
     static func applyCodeFencing(_ text: String) -> String {
         let pattern = #"\b(the |a )?(variable|function|method|field|column|prop|property|key|parameter|argument|class) ([a-z]+( [a-z]+){0,2})\b"#
@@ -1116,11 +1038,11 @@ public enum PolishPostprocessor {
             }()
             let keyword = ns.substring(with: m.range(at: 2))
             let identifierRaw = ns.substring(with: m.range(at: 3))
-            // Ordinary speech after a code keyword ("properly work it all out" heard as
-            // "property work it all out") is not an identifier. Leave it as typed when any
-            // word is a pronoun or function word (26 Nov 2026).
             let identifierWords = identifierRaw.lowercased().split(separator: " ").map(String.init)
-            if identifierWords.contains(where: { codeFenceStopWords.contains($0) }) {
+            let sentence = ns.substring(with: ns.lineRange(for: r))
+            let aboutCode = plainCodeWords.contains(keyword.lowercased())
+                || codeTalk.firstMatch(in: sentence, range: NSRange(location: 0, length: (sentence as NSString).length)) != nil
+            if !aboutCode || identifierWords.contains(where: { codeFenceStopWords.contains($0) }) {
                 out += ns.substring(with: r)
                 cursor = r.location + r.length
                 continue
@@ -1139,13 +1061,8 @@ public enum PolishPostprocessor {
 
     // MARK: - Backtick discipline (safety net)
     //
-    // Detects suspicious multi-word backtick spans and breaks them.
-    // A legitimate code-identifier token contains no spaces and uses
-    // alphanumerics, underscore, dot, slash, hyphen, or colon.
-    // Multi-word phrases inside backticks (e.g., `username should be`)
-    // almost certainly indicate the model over-applied code formatting
-    // (the canonical failure: "the variable userName should be camelCase
-    // not snakeCase" → "`username_should_be` camelCase, not snakeCase").
+    // Detects suspicious multi-word backtick spans and breaks them. A legitimate code-identifier token contains no
+    // spaces and uses alphanumerics, underscore, dot, slash, hyphen, or colon.
     //
     // Triple-backtick code blocks are preserved — those are legit for
     // multi-line code dictation.
@@ -1226,29 +1143,10 @@ public enum PolishPostprocessor {
 
     // MARK: - Pass 0: Spoken punctuation & line commands (deterministic)
     //
-    // Converts dictated punctuation/structure commands into the real symbol or
-    // line break. This is the DETERMINISTIC mirror of TextFormatter's voice-
-    // command table, living in the shared postprocessor so it fires on every
-    // polish path — including the triple-ASR merge path and any LLM-rejected /
-    // model-unavailable fallback. The user's #1 reported bug ("can't recognize
-    // slash commands") is fixed here: bare "slash" / "X slash Y" now converts
-    // even when no URL context is present.
+    // Converts dictated punctuation/structure commands into the real symbol or line break. This is the DETERMINISTIC
+    // mirror of TextFormatter's voice- command table, living in the shared postprocessor so it fires on every polish
+    // path — including the triple-ASR merge path and any LLM-rejected / model-unavailable fallback.
     //
-    // Design:
-    //   - UNAMBIGUOUS commands ("question mark", "new paragraph", "open paren",
-    //     "exclamation point", symbol names) convert anywhere they appear as a
-    //     whole word/phrase — they essentially never occur as literal prose.
-    //   - AMBIGUOUS single words ("period", "comma", "colon", "semicolon",
-    //     "dash") only convert in a command-shaped context: end-of-utterance,
-    //     OR followed by another word (capital OR lowercase — dictation is
-    //     lowercase, so we MUST accept lowercase, unlike the old TextFormatter
-    //     rule that required a capital). A short denylist of real prose
-    //     collocations ("period drama", "comma splice", "colon cancer") is
-    //     excluded so they survive.
-    //   - SLASH: "X slash Y" → "X/Y" (no surrounding spaces) for the common
-    //     path/handle case. Already-formed "a/b" is untouched. URLs/emails are
-    //     further reconstructed by the dedicated spoken-URL pass that runs
-    //     after this.
     //
     // No emojis, no em-dashes: spoken "dash" becomes a hyphen with surrounding
     // spaces (" - "); the strip-dashes pass downstream still removes any real
@@ -1267,10 +1165,8 @@ public enum PolishPostprocessor {
     static func spokenPunctuationPass(_ text: String) -> String {
         var s = text
 
-        // --- Structural commands (always convert; multi-word first) ---
-        // Order matters: "new paragraph" before "new line"/"line", etc.
-        // Consume surrounding horizontal whitespace so we get "a\n\nb", not
-        // "a \n\n b" (the latter leaves stray leading spaces on each line).
+        // --- Structural commands (always convert; multi-word first) --- Order matters: "new paragraph" before "new
+        // line"/"line", etc.
         let structural: [(String, String)] = [
             (#"[^\S\n]*\bnew\s+paragraph\b[^\S\n]*"#, "\n\n"),
             (#"[^\S\n]*\bnext\s+paragraph\b[^\S\n]*"#, "\n\n"),
@@ -1282,9 +1178,7 @@ public enum PolishPostprocessor {
             s = replaceRegex(s, pattern: pat, options: [.caseInsensitive]) { _ in rep }
         }
 
-        // --- Glue symbols: consume surrounding spaces so they bind to
-        // neighboring tokens ("user underscore id" → "user_id", "a forward
-        // slash b" → "a/b"). These NEVER take surrounding spaces in real text.
+        // These NEVER take surrounding spaces in real text.
         let glueSymbols: [(String, String)] = [
             (#"[^\S\n]*\bunderscore\b[^\S\n]*"#, "_"),
             (#"[^\S\n]*\bforward\s+slash\b[^\S\n]*"#, "/"),
@@ -1328,10 +1222,6 @@ public enum PolishPostprocessor {
             s = replaceRegex(s, pattern: pat, options: [.caseInsensitive]) { _ in rep }
         }
 
-        // --- Slash: "X slash Y" → "X/Y" (path/handle), bare "slash" → "/" ---
-        // Both sides word-chars → glue without spaces. This is the dominant
-        // dictation intent ("github slash repo slash readme" → github/repo/readme).
-        // Apply repeatedly so chained slashes ("a slash b slash c") all collapse.
         var prevSlash: String
         repeat {
             prevSlash = s
@@ -1344,20 +1234,15 @@ public enum PolishPostprocessor {
         // Any remaining standalone "slash" (start/end of clause) → "/".
         s = replaceRegex(s, pattern: #"\bslash\b"#, options: [.caseInsensitive]) { _ in "/" }
 
-        // --- Ambiguous single-word commands (period/comma/colon/semicolon) ---
-        // Convert when: end-of-string, OR followed by whitespace + a word
-        // (lowercase OR capital) + we are NOT in a known prose collocation.
-        // Replacement carries the natural following space for word-then-word
-        // cases so "store comma then" → "store, then".
+        // --- Ambiguous single-word commands (period/comma/colon/semicolon) --- Convert when: end-of-string, OR
+        // followed by whitespace + a word (lowercase OR capital) + we are NOT in a known prose collocation.
         s = applyAmbiguousCommand(s, word: "period", symbol: ".")
         s = applyAmbiguousCommand(s, word: "comma", symbol: ",")
         s = applyAmbiguousCommand(s, word: "colon", symbol: ":")
         s = applyAmbiguousCommand(s, word: "semicolon", symbol: ";")
 
-        // --- Spoken "dash" / "hyphen" → " - " (ambiguous-guarded) ---
-        // CLI flags first: "dash dash" / "double dash" → "--". Keep it as a
-        // space-separated token ("npm install --save"), so we do NOT consume
-        // surrounding whitespace here (unlike the glue symbols).
+        // --- Spoken "dash" / "hyphen" → " - " (ambiguous-guarded) --- CLI flags first: "dash dash" / "double dash" →
+        // "--".
         s = replaceRegex(s, pattern: #"\b(?:dash\s+dash|double\s+dash|double\s+hyphen)\b"#, options: [.caseInsensitive]) { _ in "--" }
         s = applyAmbiguousCommand(s, word: "hyphen", symbol: "-", spaced: true)
         s = applyAmbiguousCommand(s, word: "dash", symbol: "-", spaced: true)
@@ -1415,7 +1300,6 @@ public enum PolishPostprocessor {
                 return r.location == NSNotFound ? "" : ns.substring(with: r)
             }()
             // Prose-guard: skip conversion if either neighbor marks this as prose.
-            // A command word after a determiner is a noun the speaker is discussing ("remove the comma").
             let isProse = proseGuard.contains(precedingWord)
                 || determinerWords.contains(precedingWord)
                 || (!followingWord.isEmpty && proseGuard.contains(followingWord.lowercased()))
@@ -1443,11 +1327,9 @@ public enum PolishPostprocessor {
 
     // MARK: - Final pass: punctuation spacing (deterministic)
     //
-    // Repairs spacing AROUND punctuation, the user's "spacing is sometimes off"
-    // complaint. Runs last so it cleans up whatever earlier passes / entity
-    // unfreezing produced. Conservative: only touches spaces, never content.
-    // Preserves \n and \n\n (paragraph structure), decimals (3.5), ellipses
-    // (…), and numeric/clock colons (3:30).
+    // Runs last so it cleans up whatever earlier passes / entity unfreezing produced. Conservative: only touches
+    // spaces, never content. Preserves \n and \n\n (paragraph structure), decimals (3.5), ellipses (…), and
+    // numeric/clock colons (3:30).
 
     static func punctuationSpacingPass(_ text: String) -> String {
         PolishLayoutPreservation.punctuationSpacingPass(text)
@@ -1733,7 +1615,7 @@ public enum PolishPostprocessor {
         "david", "ellen", "emma", "ethan", "george", "hannah", "henry",
         "isabella", "jack", "james", "jane", "john", "julia", "kate", "leo",
         "linda", "lucas", "luke", "maria", "mark", "mary", "matt", "matthew",
-        "maya", "melissa", "michelle", "natalie", "nick", "noah", "olivia",
+        "maya", "michelle", "natalie", "nick", "noah", "olivia",
         "paul", "peter", "rachel", "rob", "robert", "ruth", "ryan", "sarah",
         "scott", "sean", "sophia", "steve", "susan", "tim", "tom", "vicky",
         "william",
@@ -1750,14 +1632,9 @@ public enum PolishPostprocessor {
         "yeah", "okay", "ok", "right", "sure", "alright", "huh"
     ]
 
-    /// Question-marker words. If a "Yeah?" follows a sentence whose prior
-    /// sentence is clearly declarative (no `?`, no wh-fronted start, no
-    /// auxiliary inversion), we treat the trailing `?` as hallucinated and
-    /// flip it to `.`. When ambiguous, do nothing.
-    /// Note: "which" is intentionally excluded — it's far more often a
-    /// relative pronoun ("which is odd") than a wh-question fronting
-    /// ("Which one?"). True wh-questions already contain a `?` which is
-    /// caught by the earlier check.
+    /// Question-marker words. If a "Yeah?" follows a sentence whose prior sentence is clearly declarative (no `?`, no
+    /// wh-fronted start, no auxiliary inversion), we treat the trailing `?` as hallucinated and flip it to `.`. When
+    /// ambiguous, do nothing. True wh-questions already contain a `?` which is caught by the earlier check.
     private static let whWords: Set<String> = [
         "who", "what", "where", "when", "why", "how", "whose", "whom"
     ]
@@ -1896,27 +1773,20 @@ public enum PolishPostprocessor {
     static func numberSpelloutPass(_ text: String) -> String {
         var s = text
 
-        // 1) "<digit> point <digit> k" -> "<N>.<M>K"
         s = replaceRegex(s, pattern: #"\b(one|two|three|four|five|six|seven|eight|nine)\s+point\s+(one|two|three|four|five|six|seven|eight|nine)\s+k\b"#) { groups in
             guard let n = digitWordMap[groups[1].lowercased()],
                   let m = digitWordMap[groups[2].lowercased()] else { return groups[0] }
             return "\(n).\(m)K"
         }
 
-        // 2) "<digit> point <digit> (euros|dollars|pounds)"
         s = replaceRegex(s, pattern: #"\b(one|two|three|four|five|six|seven|eight|nine)\s+point\s+(one|two|three|four|five|six|seven|eight|nine)\s+(euros|dollars|pounds)\b"#) { groups in
             guard let n = digitWordMap[groups[1].lowercased()],
                   let m = digitWordMap[groups[2].lowercased()] else { return groups[0] }
             return "\(n).\(m) \(groups[3].lowercased())"
         }
 
-        // 3) Countdown sequences: 3+ descending digit-words in order
-        //    "five four three two one" / "three two one" / "ten nine eight seven six five four three two one"
-        //    We accept any descending run of digit-words (0-9) of length >= 3.
         s = replaceCountdownSequences(s)
 
-        // 4) "<teen|tens|hundred> degrees (celsius|fahrenheit)"
-        //    Accept patterns: "fourteen", "twenty five", "one hundred".
         s = replaceRegex(s, pattern: #"\b((?:one\s+hundred)|(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[\s-](?:one|two|three|four|five|six|seven|eight|nine))?|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|hundred)\s+degrees\s+(celsius|fahrenheit)\b"#, options: [.caseInsensitive]) { groups in
             let numStr = groups[1]
             let scale = groups[2].lowercased() == "celsius" ? "Celsius" : "Fahrenheit"
@@ -1924,10 +1794,6 @@ public enum PolishPostprocessor {
             return "\(n) degrees \(scale)"
         }
 
-        // 5a) "<spelled> point <digit> percent" -> "<N>.<M>%"
-        //     Must run BEFORE the integer-percent branch below so the greedy
-        //     integer match ("one percent") never wins on a decimal phrase.
-        //     "two point one percent" -> "2.1%", "ninety nine point five percent" -> "99.5%".
         let spelledIntAlt = #"(?:(?:one\s+hundred)|(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[\s-](?:one|two|three|four|five|six|seven|eight|nine))?|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|one|two|three|four|five|six|seven|eight|nine)"#
         s = replaceRegex(s, pattern: #"\b("# + spelledIntAlt + #")\s+point\s+(one|two|three|four|five|six|seven|eight|nine|zero)\s+percent\b"#, options: [.caseInsensitive]) { groups in
             guard let whole = parseSpelledNumber(groups[1]),
@@ -1945,18 +1811,15 @@ public enum PolishPostprocessor {
         return s
     }
 
-    /// Parse "twenty five", "one hundred", "fourteen", "five",
-    /// "ninety five", "one hundred and forty", "eight hundred and twenty thousand" -> Int.
-    /// Conservative cardinal parser: accepts hundreds/thousands/millions and
-    /// "and" connectors. Returns nil for anything it cannot interpret as a
-    /// clear cardinal-number phrase, so callers (percent/currency/degrees
-    /// passes) never fire on ambiguous input.
+    /// Conservative cardinal parser: accepts hundreds/thousands/millions and "and" connectors. Returns nil for
+    /// anything it cannot interpret as a clear cardinal-number phrase, so callers (percent/currency/degrees passes)
+    /// never fire on ambiguous input.
     private static func parseSpelledNumber(_ raw: String) -> Int? {
         let tokens = raw.lowercased()
             .replacingOccurrences(of: "-", with: " ")
             .split(whereSeparator: { $0.isWhitespace })
             .map { String($0) }
-            .filter { $0 != "and" }   // "one hundred and forty" -> drop connector
+            .filter { $0 != "and" }
         guard !tokens.isEmpty else { return nil }
 
         // Validate every token is a recognized number word; reject otherwise.
@@ -1969,9 +1832,7 @@ public enum PolishPostprocessor {
             if !known { return nil }
         }
 
-        // Standard accumulator: `current` builds the running group (< 1000),
-        // `total` accumulates scaled groups. Handles "eight hundred and twenty
-        // thousand" = (8*100 + 20) * 1000 = 820000.
+        // Standard accumulator: `current` builds the running group (< 1000), `total` accumulates scaled groups.
         var total = 0
         var current = 0
         var sawValue = false
@@ -2010,11 +1871,8 @@ public enum PolishPostprocessor {
         return total + current
     }
 
-    /// Replace any descending run of 3+ digit-word tokens (0-9), strictly
-    /// decreasing by 1 each step, with comma-separated digits.
-    /// "three two one"          -> "3, 2, 1"
-    /// "the three two one go"   -> "the 3, 2, 1 go"
-    /// "hello three"            -> unchanged (single digit, not a sequence)
+    /// Replace any descending run of 3+ digit-word tokens (0-9), strictly decreasing by 1 each step, with comma-
+    /// separated digits.
     private static func replaceCountdownSequences(_ text: String) -> String {
         // Tokenize on whitespace, retaining character ranges via NSRegularExpression.
         // Use a regex matching 3 or more digit-words separated by single spaces.
@@ -2122,10 +1980,8 @@ public enum PolishPostprocessor {
         (#"(\d+)\s+nanoseconds?\b"#,   "$1 ns"),
         (#"(\d+)\s+microseconds?\b"#,  "$1 μs"),
         (#"(\d+)\s+picoseconds?\b"#,   "$1 ps"),
-        // Big-O / model scale — "4 billion parameter model" → "4B parameter model",
-        // "1 trillion" → "1T", "300 million users" → "300M users". Keeps the
-        // user's natural phrasing instead of expanding to "4,000,000,000".
-        // Do not compact amounts already preceded by a currency symbol.
+        // Keeps the user's natural phrasing instead of expanding to "4,000,000,000". Do not compact amounts already
+        // preceded by a currency symbol.
         (#"(?<![\w$€£¥₹.,])(\d+(?:\.\d+)?)\s+billion\b"#, "$1B"),
         (#"(?<![\w$€£¥₹.,])(\d+(?:\.\d+)?)\s+trillion\b"#, "$1T"),
         (#"(?<![\w$€£¥₹.,])(\d+(?:\.\d+)?)\s+million\b"#, "$1M"),
@@ -2223,10 +2079,8 @@ public enum PolishPostprocessor {
         (#"\bversion\s+(\d+)\s+point\s+(\d+)\b"#, "v$1.$2"),
     ]
 
-    /// Convert word-form numbers attached to common units directly to the
-    /// abbreviated form, regardless of what the LLM or upstream conversion
-    /// did. "five milliseconds" → "5ms", "four billion parameters" → "4B
-    /// parameters", "three million users" → "3M users".
+    /// Convert word-form numbers attached to common units directly to the abbreviated form, regardless of what the
+    /// LLM or upstream conversion did.
     ///
     /// Single-digit numbers (1-12) only — larger word-form numbers are rare
     /// adjacent to these units in real dictation.
@@ -2336,10 +2190,6 @@ public enum PolishPostprocessor {
 
     // MARK: - Pass 12c: Spoken URL/email reconstruction
     //
-    // Converts verbally spelled-out URLs and emails into proper format.
-    // "admin at example dot com" → "admin@example.com"
-    // "postgres slash slash admin at db dot staging dot example dot com slash myapp underscore staging"
-    //   → "postgres://admin@db.staging.example.com/myapp_staging"
     //
     // Conservative: requires email local-parts to be 4+ chars to avoid matching
     // English prepositions ("is at", "lives at") as email addresses.
@@ -2347,8 +2197,6 @@ public enum PolishPostprocessor {
     static func spokenUrlReconstructionPass(_ text: String) -> String {
         var s = text
 
-        // Stage 1: Email addresses — "localpart at domain.tld"
-        // Require localpart ≥4 chars to avoid "is at …", "it at …", "in at …" false positives.
         s = replaceRegex(
             s,
             pattern: #"(?<![/@.\w])([A-Za-z0-9][A-Za-z0-9.+\-]{3,})\s+at\s+([A-Za-z0-9]+(?:\s+dot\s+[A-Za-z0-9]+)+)\b"#,
@@ -2361,7 +2209,6 @@ public enum PolishPostprocessor {
             return "\(local)@\(domainParts.joined(separator: "."))"
         }
 
-        // Stage 2: URL schemes — "scheme colon slash [slash]" → "scheme://"
         s = replaceRegex(
             s,
             pattern: #"\b(https?|postgres|ftp|ssh|mongodb|redis|file|sftp|smb|ws|wss)\s+colon\s+slash(?:\s+slash)?\s*"#
@@ -2373,25 +2220,21 @@ public enum PolishPostprocessor {
             pattern: #"\b(postgres|mongodb|redis|file|sftp|smb|ws|wss)\s+slash(?:\s+slash)?\s+"#
         ) { groups in "\(groups[1].lowercased())://" }
 
-        // Stage 2c: "scheme double point slash" or "scheme double dot slash"
-        // — speaker pronouncing "://" as "double point/" or "double dot/"
         s = replaceRegex(
             s,
             pattern: #"\b(https?|http|postgres|ftp|ssh|file)\s+double\s+(?:point|dot|colon)\s*/?"#
         ) { groups in "\(groups[1].lowercased())://" }
 
-        // Stage 2d: standalone "double point" or "double dot" inside a URL-like
-        // span → just "." (speaker emphasizing two dots, e.g. "github double dot com")
+        // Stage 2d: standalone "double point" or "double dot" inside a URL-like span → just "." (speaker emphasizing
+        // two dots, e.g.
         s = replaceRegex(s, pattern: #"\bdouble\s+(?:point|dot)\b"#) { _ in "." }
 
-        // Stage 2e: spoken query strings — "question mark X equals Y"
-        // → "?X=Y". Handles "?s=46" type tracking params.
+        // Handles "?s=46" type tracking params.
         s = replaceRegex(
             s,
             pattern: #"\bquestion\s+mark\s+([a-zA-Z]+)\s+equals\s+(\w+)\b"#
         ) { groups in "?\(groups[1])=\(groups[2])" }
 
-        // Stage 2f: spoken ampersand-separated extra params — "ampersand X equals Y"
         s = replaceRegex(
             s,
             pattern: #"\bampersand\s+([a-zA-Z]+)\s+equals\s+(\w+)\b"#
@@ -2419,15 +2262,12 @@ public enum PolishPostprocessor {
             if s == before { break }
         }
 
-        // Stage 6: "v one/two/.../nine" → "v1/v2/.." in path/version context
         let numWords = ["one":"1","two":"2","three":"3","four":"4",
                         "five":"5","six":"6","seven":"7","eight":"8","nine":"9"]
         s = replaceRegex(s,
             pattern: #"(?<=[/. ])v\s+(one|two|three|four|five|six|seven|eight|nine)\b"#
         ) { g in "v\(numWords[g[1].lowercased()] ?? g[1])" }
 
-        // Stage 7: Standalone spoken domains ending in a known TLD
-        // "staging dot example dot com" → "staging.example.com"
         let knownTLDs = "com|org|net|io|dev|co|ai|app|edu|gov|uk|de|fr|nl"
         s = replaceRegex(s,
             pattern: "\\b([A-Za-z0-9][A-Za-z0-9\\-]*(?:\\s+dot\\s+[A-Za-z0-9][A-Za-z0-9\\-]*)+)\\s+dot\\s+(\(knownTLDs))\\b",
@@ -2504,17 +2344,6 @@ public enum PolishPostprocessor {
 
     // MARK: - Spoken file paths and extensions
 
-    /// Reconstruct spoken file paths and file extensions:
-    ///   "downloads slash project slash readme dot md"
-    ///     → "Downloads/project/readme.md"
-    ///   "save it as report dot pdf"
-    ///     → "save it as report.pdf"
-    ///   "config dot json"
-    ///     → "config.json"
-    /// Conservative — only fires when the word adjacent to "dot" looks like
-    /// a filename token (lowercase alphanumeric) and the extension is in
-    /// the allowlist below. Avoids mangling "config dot js says..." into
-    /// "config.js says...".
     static func spokenFilePathPass(_ text: String) -> String {
         // Known file extensions worth reconstructing. Keep conservative —
         // missing one is harmless, false-positive matches break prose.
@@ -2553,18 +2382,11 @@ public enum PolishPostprocessor {
 
         var s = text
 
-        // Stage 1: "FILENAME dot EXTENSION" → "FILENAME.EXTENSION"
-        // Filename must be lowercase alphanumeric (3+ chars) to avoid
-        // matching prose like "I went to the doc dot but..."
         let extPattern = #"\b([a-z][a-z0-9_\-]{1,})\s+dot\s+("# + extAlt + #")\b"#
         s = replaceRegex(s, pattern: extPattern, options: [.caseInsensitive]) { groups in
             return "\(groups[1].lowercased()).\(groups[2].lowercased())"
         }
 
-        // Stage 2: Path segments — "PARENT slash CHILD slash filename.ext"
-        // Iterate to absorb 2-4 segment paths. Only fires when the chain
-        // ends with a reconstructed extension from Stage 1 (so we don't
-        // mangle "five slash ten" as a path).
         for _ in 0..<4 {
             let pathPattern = #"\b([A-Za-z][A-Za-z0-9_\-]*)\s+slash\s+([A-Za-z0-9_\-]+(?:\.[a-z0-9]{1,5})?)\b"#
             let before = s
@@ -2592,7 +2414,6 @@ public enum PolishPostprocessor {
             if s == before { break }
         }
 
-        // Stage 3: Tilde-rooted path — "tilde slash X" → "~/X"
         s = replaceRegex(s, pattern: #"\btilde\s+slash\s+"#, options: [.caseInsensitive]) { _ in "~/" }
 
         return s
@@ -2600,9 +2421,7 @@ public enum PolishPostprocessor {
 
     // MARK: - Implicit list detection
     //
-    // When the speaker says "I have to get X, Y, Z, and W" with 3+ short
-    // items, render as a bullet list instead of inline prose. This is the
-    // pattern Wispr Flow nails and we keep missing.
+    // This is the pattern Wispr Flow nails and we keep missing.
 
     /// Detects cue phrase + 3+ short comma-separated items + final "and X"
     /// and converts to a markdown bullet list.
@@ -2672,25 +2491,15 @@ public enum PolishPostprocessor {
             print("[VOICE-POST] implicit-list: \(items.count) items detected after \"\(cue)\"")
         }
 
-        // SECOND PASS — cueless enumeration. The cue-based matcher above misses
-        // a bare run of short items with no lead-in verb ("X, Y, Z and W").
-        // Because the ONLY caller of implicitListPass is the `.aggressive`
-        // (high) cleanup gate, it is safe to detect implied enumeration here
-        // without a cue. We stay conservative: the run must be a standalone
-        // clause (start of line / after a sentence terminator, ending at a
-        // terminator or end), every item must be a SHORT noun phrase (1-3
-        // words), and there must be 3+ of them. This catches "milk, eggs,
-        // bread and bananas" while leaving real prose ("I went home, I was
-        // tired, and I slept") alone (those items exceed 3 words / contain
-        // verbs we don't strip into items).
+        // SECOND PASS — cueless enumeration. Because the ONLY caller of implicitListPass is the `.aggressive` (high)
+        // cleanup gate, it is safe to detect implied enumeration here without a cue. We stay conservative: the run
+        // must be a standalone clause (start of line / after a sentence terminator, ending at a terminator or end),
+        // every item must be a SHORT noun phrase (1-3 words), and there must be 3+ of them.
         result = cuelessEnumerationToList(result)
         return result
     }
 
-    /// Aggressive-only: turn a standalone clause that is a bare run of 3+ short
-    /// noun-phrase items ("milk, eggs, bread and bananas") into a bullet list,
-    /// even with no cue phrase. Conservative on item shape so prose isn't
-    /// mistaken for a list.
+    /// Conservative on item shape so prose isn't mistaken for a list.
     static func cuelessEnumerationToList(_ text: String) -> String {
         // A clause-anchored comma run: (^ or after . ! ? : or newline) then
         // item (, item){2,} (,? and item)? up to a terminator / end.
@@ -2802,11 +2611,9 @@ public enum PolishPostprocessor {
             (#"\bExpresso\b"#, "Espresso"),
             (#"\bSupposably\b"#, "Supposedly"),
 
-            // ── "where" → "we're" in clear contexts ("where going" → "we're going")
             (#"\bWhere\s+(going|gonna|coming)\b"#, "We're $1"),
             (#"\bwhere\s+(going|gonna|coming)\b"#, "we're $1"),
 
-            // ── "weather/whether" — only safe in "weather or not" → "whether or not"
             (#"\bweather\s+or\s+not\b"#, "whether or not"),
             (#"\bWeather\s+or\s+not\b"#, "Whether or not"),
         ]
@@ -2824,16 +2631,9 @@ public enum PolishPostprocessor {
     }
 
     // MARK: - Spoken hashtags
-    //
-    // "hashtag X" → "#X"
-    // "hashtag X Y Z" → "#XYZ"  (combine words into single hashtag)
-    // Conservative: requires "hashtag" as the literal cue word.
 
     static func spokenHashtagPass(_ text: String) -> String {
         var s = text
-        // "hashtag word1 word2 word3" (up to 3 words) → "#word1word2word3"
-        // Capture up to 3 following words; ASR often runs them together
-        // but we should still squash multi-word hashtag intent.
         s = replaceRegex(
             s,
             pattern: #"\bhashtag\s+([a-zA-Z][a-zA-Z0-9]*)(?:\s+([a-zA-Z][a-zA-Z0-9]*))?(?:\s+([a-zA-Z][a-zA-Z0-9]*))?(?=[\s.,;!?]|$)"#,
@@ -2849,12 +2649,7 @@ public enum PolishPostprocessor {
 
     // MARK: - Spoken math operators
     //
-    // "5 plus 3 equals 8" → "5 + 3 = 8"
-    // "10 minus 5" → "10 - 5"
-    // "2 times 4" → "2 × 4" (or 2 * 4 if you prefer ASCII)
-    // "10 divided by 2" → "10 / 2"
-    // Only fires when BOTH sides are digits — avoids mangling "five times faster"
-    // (no second digit). Also only triggers between bare numbers.
+    // Also only triggers between bare numbers.
 
     static func spokenMathOperatorPass(_ text: String) -> String {
         var s = text
@@ -2879,9 +2674,8 @@ public enum PolishPostprocessor {
 
     // MARK: - Spoken currency
     //
-    // "200 dollars" → "$200"; "five hundred euros" → "€500"; etc.
-    // Only fires when the number is already digit-form and followed by a
-    // currency word. Avoids matching "dollar value" / "pound cake" / etc.
+    // Only fires when the number is already digit-form and followed by a currency word. Avoids matching "dollar
+    // value" / "pound cake" / etc.
 
     static func spokenCurrencyPass(_ text: String) -> String {
         var s = text
@@ -2913,9 +2707,7 @@ public enum PolishPostprocessor {
             }
         }
 
-        // Spelled-out currency: "ninety five dollars" -> "$95",
-        // "five hundred euros" -> "€500". Only fires when an explicit currency
-        // word follows, so a clear cardinal phrase is required — never touches
+        // Only fires when an explicit currency word follows, so a clear cardinal phrase is required — never touches
         // bare "one"/"a" articles, years, or ordinals.
         let spelledNumAlt = #"(?:(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion|and)(?:[\s-]+|$))+"#
         for (name, symbol) in map {
@@ -2948,12 +2740,6 @@ public enum PolishPostprocessor {
     }
 
     // MARK: - Spoken dates
-    //
-    // Punctuation only. The speaker's day order and ordinal suffix are kept:
-    //   "March 15th 2026"   → "March 15th, 2026"
-    //   "the 3rd of December" stays as said (no reorder to "December 3")
-    //   "December the 3rd"   stays as said
-    // Earlier versions reordered these and stripped suffixes. That changed the speaker's words.
 
     static func spokenDatePass(_ text: String) -> String {
         let months = "January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec"
@@ -2969,10 +2755,6 @@ public enum PolishPostprocessor {
     }
 
     // MARK: - Spoken dotfiles
-    //
-    // "dot gitignore" → ".gitignore"
-    // "dot env local" → ".env.local"
-    // "dot eslintrc json" → ".eslintrc.json"
 
     static func spokenDotfilePass(_ text: String) -> String {
         var s = text
@@ -3031,8 +2813,6 @@ public enum PolishPostprocessor {
     }
 
     // MARK: - Spoken fractions
-    //
-    // "half a cup" → "½ cup", "two thirds" → "2/3", "three quarters" → "3/4"
 
     static func spokenFractionPass(_ text: String) -> String {
         var s = text
@@ -3050,14 +2830,11 @@ public enum PolishPostprocessor {
             ("five\\s+eighths",    "⅝"),
             ("seven\\s+eighths",   "⅞"),
         ]
-        // Only fire when followed by a unit/noun word (cup, tablespoon, mile,
-        // etc.) to avoid mangling "half the team" / "two thirds of the way".
         let followingContext = #"(?=\s+(?:cup|cups|tablespoon|tsp|teaspoon|tbsp|pound|ounce|gallon|liter|mile|inch|foot|meter|hour|minute|second|day|week|month|year|kilometer|kilogram))"#
         for (spoken, symbol) in unicode {
             let pattern = #"\b"# + spoken + followingContext
             s = replaceRegex(s, pattern: pattern, options: [.caseInsensitive]) { _ in symbol }
         }
-        // "half a cup" idiom — "half" without "one"/"a" before, but with "a cup" after
         s = replaceRegex(s, pattern: #"\bhalf\s+a\s+(cup|tablespoon|teaspoon|pound|gallon|liter|mile|hour)\b"#, options: [.caseInsensitive]) { groups in
             "½ \(groups[1])"
         }
@@ -3185,7 +2962,6 @@ public enum PolishPostprocessor {
         }
         return after
     }
-    //
     // Logs every replacement so prompt regressions surface in the Console.
 
     static func stripEmojiPass(_ text: String) -> String {
@@ -3263,9 +3039,6 @@ public enum PolishPostprocessor {
             i += 1
         }
 
-        // Logging happens in the public `stripEmojis` wrapper as
-        // "[VOICE-POLISH-STRIP] removed N emoji codepoints" — single source
-        // of truth so consoles aren't double-logged.
         _ = stripped
 
         var out = String(result)
@@ -3323,60 +3096,10 @@ public enum PolishPostprocessor {
     // no more — the unambiguous thousands-separator case. Two-digit
     // amounts (€2.50, $1.99) stay as real decimals.
 
-    static func europeanDecimalPass(_ text: String) -> String {
-        var s = text
-        // (currency)(integer)(.)(exactly 3 digits)(not followed by more digits)
-        s = replaceRegex(
-            s,
-            pattern: #"([\$€£¥₹])(\d{1,3})\.(\d{3})(?!\d)"#,
-            options: []
-        ) { groups in "\(groups[1])\(groups[2]),\(groups[3])" }
-        return s
-    }
-
     // MARK: - European-style number mis-renderings ("4.5.000.000" -> "4.5 million")
     //
-    // Cloud / local models occasionally render a spoken decimal-magnitude
-    // number ("four point five million") with European thousand separators:
-    // "4.5.000.000". Catastrophic readability failure. This pass catches the
-    // exact pattern and converts it to digit-plus-magnitude form.
-
-    /// Catches European-style mis-renderings like "4.5.000.000" and "4.500.000"
-    /// and corrects them. These appear when a small model treats spoken decimals
-    /// + magnitude as a single number with European thousand separators.
-    public static func normalizeEuropeanNumberMistakes(_ text: String) -> String {
-        var result = text
-        // Pattern: digit "point" "5.000.000" (where ".000.000" or ".000" was meant to be a magnitude)
-        // Specifically catch: "<digit>.<digit>.000.000" -> "<digit>.<digit> million"
-        let millionPattern = #"\b(\d+)\.(\d)\.0{3}\.0{3}\b"#
-        if let regex = try? NSRegularExpression(pattern: millionPattern) {
-            let range = NSRange(result.startIndex..., in: result)
-            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "$1.$2 million")
-        }
-        // "<digit>.<digit>.000" -> "<digit>.<digit> thousand" (less common)
-        let thousandPattern = #"\b(\d+)\.(\d)\.0{3}\b"#
-        if let regex = try? NSRegularExpression(pattern: thousandPattern) {
-            let range = NSRange(result.startIndex..., in: result)
-            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "$1.$2 thousand")
-        }
-
-        // Word-prefixed variant: the model leaves the integer spelled but
-        // applies European separators to the magnitude, e.g.
-        // "four point 5.000.000" -> "4.5 million", "four point 5.000" -> "4.5 thousand".
-        let wordNumAlt = #"(one|two|three|four|five|six|seven|eight|nine)"#
-        // Million first (longer match) so the thousand pattern can't pre-empt it.
-        let wordMillionPattern = #"\b"# + wordNumAlt + #"\s+point\s+(\d)\.0{3}\.0{3}\b"#
-        result = replaceRegex(result, pattern: wordMillionPattern, options: [.caseInsensitive]) { groups in
-            guard let whole = digitWordMap[groups[1].lowercased()] else { return groups[0] }
-            return "\(whole).\(groups[2]) million"
-        }
-        let wordThousandPattern = #"\b"# + wordNumAlt + #"\s+point\s+(\d)\.0{3}\b"#
-        result = replaceRegex(result, pattern: wordThousandPattern, options: [.caseInsensitive]) { groups in
-            guard let whole = digitWordMap[groups[1].lowercased()] else { return groups[0] }
-            return "\(whole).\(groups[2]) thousand"
-        }
-        return result
-    }
+    // Catastrophic readability failure. This pass catches the exact pattern and converts it to digit-plus-magnitude
+    // form.
 
     // MARK: - "at <number>" never becomes "@<number>"
     //
@@ -3395,17 +3118,8 @@ public enum PolishPostprocessor {
     }
 
     // MARK: - Colon list detection
-    //
-    // "X: a, b, c, d" where there are 4+ short comma-separated items after
-    // the colon becomes a bullet list. Catches the "pull up some numbers:
-    // 5am, €2,300, 5000W, 20V voltage, 40mm, ..." pattern that the
-    // implicit-list pass (which keys off cue verbs like "I need") misses.
 
     static func colonListPass(_ text: String) -> String {
-        // Find sentences with the pattern:
-        //   <something>:<space><short_item>(<comma><space><short_item>){3,}<period or end>
-        // Each item is 1-4 words. Threshold of 4+ items so casual prose
-        // like "Three colors: red, blue, green" stays inline.
         let pattern = #"([^.!?\n]+?):\s+((?:[A-Za-z0-9][\w\s'\.€$£¥/\-]{0,40}?,\s*){3,}(?:and\s+)?[A-Za-z0-9][\w\s'\.€$£¥/\-]{0,40}?)(?=[.!?\n]|$)"#
 
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
@@ -3428,8 +3142,6 @@ public enum PolishPostprocessor {
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
 
-            // Need 4+ items; each item ≤ 5 words; reject lists where one item
-            // is a full sentence ("I went home, I was tired" shouldn't bullet).
             guard rawItems.count >= 4 else { continue }
             let allShort = rawItems.allSatisfy { $0.split(separator: " ").count <= 5 }
             guard allShort else { continue }
@@ -3448,21 +3160,12 @@ public enum PolishPostprocessor {
 
     // MARK: - Numbered list detection
     //
-    // "number one X number two Y number three Z" or "first X second Y third Z"
-    // → markdown numbered list. Matches 3+ enumeration markers.
+    // Matches 3+ enumeration markers.
 
     static func numberedListPass(_ text: String) -> String {
-        // Three forms of enumeration:
-        //   A) "number one", "number two", "number three" …
-        //   B) "first", "second", "third", "fourth" …
-        //   C) "one. X two. Y three. Z" — model already emitted ordinals
-        //
-        // For each, capture the items between markers. Require ≥3 markers
-        // so we don't false-positive on "first of all" or "second time".
+        // For each, capture the items between markers.
         var s = text
 
-        // Form A: "number one X number two Y number three Z [number four W]?"
-        // Each item is captured greedily up to the next marker or terminal punct.
         let patternA = #"(?i)\bnumber\s+one[,\s:]+(.+?)\s+number\s+two[,\s:]+(.+?)\s+number\s+three[,\s:]+(.+?)(?:\s+number\s+four[,\s:]+(.+?))?(?=[.!?\n]|$)"#
         if let rx = try? NSRegularExpression(pattern: patternA) {
             let ns = s as NSString
@@ -3488,9 +3191,7 @@ public enum PolishPostprocessor {
             }
         }
 
-        // Form A2: Mixed — "number one X. 2. Y. 3. Z"
-        // The model sometimes converts only the first marker. Same approach
-        // as A but the second/third markers are bare ordinals.
+        // Same approach as A but the second/third markers are bare ordinals.
         let patternA2 = #"(?i)\bnumber\s+one[,\s:]+(.+?)\s+2\.\s+(.+?)\s+3\.\s+(.+?)(?:\s+4\.\s+(.+?))?(?=[.!?\n]|$)"#
         if let rx = try? NSRegularExpression(pattern: patternA2) {
             let ns = s as NSString
@@ -3515,7 +3216,6 @@ public enum PolishPostprocessor {
             }
         }
 
-        // Form A3: Inline already-emitted "1. X 2. Y 3. Z" without paragraph breaks
         let patternA3 = #"\b1\.\s+(.+?)\s+2\.\s+(.+?)\s+3\.\s+(.+?)(?:\s+4\.\s+(.+?))?(?=[.!?\n]|$)"#
         if let rx = try? NSRegularExpression(pattern: patternA3) {
             let ns = s as NSString
@@ -3527,10 +3227,8 @@ public enum PolishPostprocessor {
                     let prevChar = (s as NSString).substring(with: NSRange(location: start - 1, length: 1))
                     if prevChar == "\n" { continue }
                 }
-                // Skip matches that already span multiple lines (high-01): this form exists for
-                // INLINE enumerations ("1. X 2. Y 3. Z" on one line). An already-formatted
-                // multi-line list must pass through untouched, or the re-join strips the
-                // items' full stops (the re-trim of ",.!?" eats them).
+                // An already-formatted multi-line list must pass through untouched, or the re-join strips the items'
+                // full stops (the re-trim of ",.!?" eats them).
                 let matchText = (s as NSString).substring(with: match.range)
                 if matchText.contains("\n") { continue }
                 var items: [String] = []
@@ -3552,7 +3250,6 @@ public enum PolishPostprocessor {
             }
         }
 
-        // Form B: "first X second Y third Z [fourth W]?"
         let patternB = #"(?i)\bfirst[,\s:]+(.+?)\s+second[,\s:]+(.+?)\s+third[,\s:]+(.+?)(?:\s+fourth[,\s:]+(.+?))?(?=[.!?\n]|$)"#
         if let rx = try? NSRegularExpression(pattern: patternB) {
             let ns = s as NSString
@@ -3577,17 +3274,9 @@ public enum PolishPostprocessor {
             }
         }
 
-        // Form D: bare spoken cardinals — "one X two Y three Z [four W]?".
-        // List-trigger parity: sequence WORDS (first/second/third, handled in
-        // Form B) AND spoken digits should both trigger a numbered list. This
-        // is the spoken-digit counterpart. Requires the cardinal to be
-        // followed by a comma/colon/clear pause so we don't false-positive on
-        // "one more thing two days ago three times" — the markers must read as
-        // an enumeration. Conservative: needs ≥3 markers.
-        // Word-boundary anchor (\b) keeps us from matching inside another
-        // word and is consumed harmlessly (zero-width). The comma/colon after
-        // each cardinal is the real disambiguator that prevents false matches
-        // on prose like "one more thing two days ago".
+        // List-trigger parity: sequence WORDS (first/second/third, handled in Form B) AND spoken digits should both
+        // trigger a numbered list. This is the spoken-digit counterpart. Conservative: needs ≥3 markers. Word-
+        // boundary anchor (\b) keeps us from matching inside another word and is consumed harmlessly (zero-width).
         let patternD = #"(?i)\bone[,:]\s+(.+?)\s+two[,:]\s+(.+?)\s+three[,:]\s+(.+?)(?:\s+four[,:]\s+(.+?))?(?=[.!?\n]|$)"#
         if let rx = try? NSRegularExpression(pattern: patternD) {
             let ns = s as NSString
@@ -3622,11 +3311,6 @@ public enum PolishPostprocessor {
     // produced them and the bullet/numbered passes above have done their
     // restructuring. They are deliberately small and surgical:
     //
-    //   - `ensureOxfordComma` walks inline "X, Y and Z" sequences and inserts
-    //     the missing serial comma so they read "X, Y, and Z". Some upstream
-    //     models still elide the Oxford comma despite the prompt.
-    //   - `capitalizeListItems` walks bullet/numbered list lines and uppercases
-    //     the first letter of the item, regardless of what the model emitted.
     //
     // Both are idempotent and conservative (no-op when the text already
     // conforms), and both run unconditionally — they have no `listMode`
@@ -3634,23 +3318,14 @@ public enum PolishPostprocessor {
     // list.
 
     /// Ensures Oxford comma in inline lists of 3+ items.
-    /// Detects patterns like "X, Y and Z" and converts to "X, Y, and Z".
     public static func ensureOxfordComma(_ text: String) -> String {
-        // Match: ", <word> and <word>" or ", <word> or <word>" → ", <word>, and/or <word>"
-        // The leading comma anchors us to genuine lists (≥3 items) — we never
-        // touch bare "<word> and <word>" pairs.
         let pattern = #",\s+([A-Za-z][\w'-]*)\s+(and|or)\s+([A-Za-z][\w'-]*)\b"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
         let range = NSRange(text.startIndex..., in: text)
         return regex.stringByReplacingMatches(in: text, range: range, withTemplate: ", $1, $2 $3")
     }
 
-    /// Comma before a contrastive "not": "buy oat milk not almond milk" → "buy oat milk, not almond milk".
-    /// The model applies this punctuation inconsistently. The rule only fires when "not" directly follows
-    /// one word and directly precedes another, so sentence-starting "not", reduced clauses ("when not
-    /// needed") and fixed phrases ("or not", "why not") never match. Words that make "not" part of a verb
-    /// phrase ("is not", "think not", "not to come") are blocked outright, so a negation can never be
-    /// turned into a contrast. Punctuation only: no word is ever changed.
+    /// The model applies this punctuation inconsistently. Punctuation only: no word is ever changed.
     static func ensureContrastComma(_ text: String) -> String {
         let pattern = #"\b([A-Za-z][A-Za-z'-]*) not ([A-Za-z][A-Za-z'-]*)\b"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
@@ -3679,11 +3354,9 @@ public enum PolishPostprocessor {
         "could", "couldnt", "couldn't", "may", "might", "must",
         "have", "has", "had", "havent", "haven't", "hasnt", "hasn't", "hadnt", "hadn't",
         "let", "lets", "let's",
-        // contractions that carry an auxiliary: "it's not", "we're not", ...
         "i'm", "it's", "that's", "what's", "here's", "there's", "who's", "he's", "she's",
         "we're", "they're", "you're", "i've", "we've", "they've", "you've",
         "i'll", "we'll", "they'll", "you'll", "he'll", "she'll", "it'll", "that'll",
-        // verbs that take "not" as a clausal object: "I think not", "he said not", ...
         "think", "thinks", "thought", "guess", "guessed", "say", "says", "said",
         "afraid", "sure", "hope", "hopes", "doubt", "doubts", "know", "knows", "knew",
         "known", "believe", "believed", "mean", "means", "meant", "promise", "promised",
@@ -3692,8 +3365,6 @@ public enum PolishPostprocessor {
         "or", "and", "but", "so", "then", "than", "why", "when", "while", "if",
         "unless", "until", "before", "after", "whenever", "although", "though",
         "whereas", "no", "yes", "never", "nor", "neither",
-        // adverbs that soften or intensify the negation instead of contrasting it:
-        // "should probably not send", "is really not a problem", "just not worth it".
         // Without these, "probably not" became "probably, not" (fact-04).
         "probably", "maybe", "definitely", "certainly", "really", "actually",
         "honestly", "literally", "simply", "quite", "rather", "almost", "hardly",
@@ -3831,11 +3502,8 @@ public enum PolishPostprocessor {
     /// returns the corrected version with a `\n\n` injected after the
     /// salutation comma.
     ///
-    /// Belt-and-suspenders for the cloud prompt: the model is told to put the
-    /// salutation on its own line, but it occasionally produces an inline
-    /// form like "Hi Sarah, I wanted to follow up...". This pass detects
-    /// that shape and rewrites the trailing whitespace after the comma to
-    /// `\n\n` so the output is always a properly structured email.
+    /// This pass detects that shape and rewrites the trailing whitespace after the comma to `\n\n` so the output is
+    /// always a properly structured email.
     public static func normalizeEmailSalutation(_ text: String) -> String {
         PolishLayoutPreservation.normalizeEmailSalutation(text)
     }

@@ -5,9 +5,8 @@ import NaturalLanguage
 /// Apple's on-device recogniser (NLLanguageRecognizer, constrained to English, Dutch and German) plus
 /// short marker-word lists, so two-word Dutch replies and Dutch with English tech words route correctly.
 ///
-/// `germanDrift` catches a cleanup or polish that half-translates Dutch (or English) into German
-/// ("ik weet het niet" -> "ich weiß es nicht", "dat is ook goed" -> "das ist auch gut"). The whole-text
-/// language check misses these when only a few words turn German, because the result still reads as Dutch.
+/// The whole-text language check misses these when only a few words turn German, because the result still reads as
+/// Dutch.
 enum DictationLanguage {
     enum Route: String, Sendable { case english, dutch, mixed, other }
 
@@ -53,7 +52,6 @@ enum DictationLanguage {
         recognizer.processString(sentence)
         let hypotheses = recognizer.languageHypotheses(withMaximum: 3)
         let en = hypotheses[.english] ?? 0, nl = hypotheses[.dutch] ?? 0, de = hypotheses[.german] ?? 0
-        // Short replies: markers decide ("ja dat klopt", "oké top").
         if w.count <= 3 {
             if dutch >= 1 && dutch >= german && nl >= en * 0.5 { return .dutch }
             if german >= 2 { return .other }
@@ -86,6 +84,13 @@ enum DictationLanguage {
         if englishWords >= 4 && dutchWords >= 4 { return .mixed }
         if englishWords >= dutchWords && englishWords >= otherWords { return .english }
         return dutchWords >= otherWords ? .dutch : .other
+    }
+
+    /// True only for text that routes Dutch on Dutch evidence that cannot be ordinary English.
+    static func shouldSkipCleanupAsDutch(_ text: String) -> Bool {
+        let ambiguous: Set<String> = ["we", "die", "er", "of", "over", "want", "even", "met", "van", "heel", "ben", "bent", "dan"]
+        guard words(text).contains(where: { dutchMarkers.contains($0) && !ambiguous.contains($0) }) else { return false }
+        return route(text) == .dutch
     }
 
     /// German-only marker count, leaving out words that are also Dutch (and English for an English source).

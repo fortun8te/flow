@@ -44,8 +44,8 @@ FluidAudio also fetches the [NeMo Text Processing XCFramework v0.3.1](https://gi
 | Phonon 2 (Core ML) | [FluidInference conversion](https://huggingface.co/FluidInference/phonon-2-coreml) of Fermion Research's NVIDIA Parakeet TDT v3 derivative | CC BY 4.0 | Downloaded at run time |
 | S1-mini 4-bit (MLX) | `mlx-community/S1-mini-MLX-4bit`, from Superwhisper | Apache-2.0 plus an additional naming term | Downloaded at run time. Keep the notice. |
 | Qwen3 (MLX) | `mlx-community/Qwen3-*`, from [Qwen3](https://huggingface.co/Qwen/Qwen3-1.7B) | Apache-2.0 base model | Downloaded at run time |
-| Granite 4.0 1B Speech (MLX) | [MLX conversion](https://huggingface.co/mlx-community/granite-4.0-1b-speech-5bit) of IBM Granite | Apache-2.0 | Downloaded at run time |
-| Moonshine Tiny (MLX) | [Moonshine AI](https://huggingface.co/moonshine-ai/moonshine-tiny) and an optional MLX conversion | MIT for the upstream weights. Conversion licence still to verify. | Downloaded at run time |
+| Cohere Transcribe 2 4-bit (MLX) | [MLX conversion](https://huggingface.co/nativ-community/cohere-transcribe-2.0-4bit) of CohereLabs/cohere-transcribe-2.0 | Apache-2.0 | Optional. Installed by `scripts/cohere-asr/install.sh`. |
+| mlx-audio (pinned fork) | [Neywa-Labs/mlx-audio](https://github.com/Neywa-Labs/mlx-audio) | MIT | Optional. Installed by `scripts/cohere-asr/install.sh`. |
 | Fluid Speech Pro (Core ML) | [FluidVoice Labs](https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-coreml) | CC BY 4.0 | Optional recogniser. Preserve attribution if distributing the weights. |
 | Parakeet Unified EN (Core ML, benchmark) | [FluidInference conversion](https://huggingface.co/FluidInference/parakeet-unified-en-0.6b-coreml) of NVIDIA Parakeet Unified | CC BY 4.0 | Downloaded by the optional benchmark. |
 | DOSE1 (WhisperNow LFM3 1.7B fine-tune, GGUF) | Derived from [WhisperNow LFM3](https://huggingface.co/category271/whispernow-lfm3-1.7b) | Upstream uses the [LFM Open License v1.0](https://huggingface.co/category271/whispernow-lfm3-1.7b/blob/main/LICENSE) | Personal checkpoint trained on private dictation. The weights and training recordings are outside the source release. |

@@ -1,10 +1,5 @@
 import Foundation
 
-/// Two spoken words that both recognizers hear as one (found 5 Dec 2026): a spoken "and do a
-/// Zephyr PR" can come out merged ("Undo a zephyr PR") with low confidence from Parakeet and
-/// Whisper, while a real "undo" is heard with high confidence.
-/// A word is split back only when Parakeet was unsure of it and the next word is one that follows the two-word
-/// form and not the single word, and only where a new clause starts ("undo a" is rare, "and do a" is common), so a sure "undo that" stays.
 enum SplitWordRepair {
     struct Rule: Sendable {
         let heard: String
@@ -30,7 +25,6 @@ enum SplitWordRepair {
         var out = text
         var changes: [(String, String)] = []
         for rule in rules where unsure.contains(rule.heard) {
-            // Only at the start of a sentence or clause: "to undo some tests" stays, "and undo" never becomes "and and do".
             let pattern = "(?:^|(?<=[.!?,;:\\n]\\s)|(?<=[.!?,;:\\n]))\\b(" + NSRegularExpression.escapedPattern(for: rule.heard) + ")\\b(\\s+)([A-Za-z']+)"
             guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { continue }
             let ns = out as NSString

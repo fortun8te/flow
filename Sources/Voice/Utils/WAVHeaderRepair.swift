@@ -1,10 +1,7 @@
 // WAVHeaderRepair.swift
 // ============================================================
-// Rewrite a valid RIFF/WAVE header onto a .wav file that was
-// truncated mid-write (Voice killed during a meeting). The data
-// section is intact; only the size fields in the header are
-// stale (still zero or wrong). Without this fix, AVFoundation
-// refuses to decode the file → "Couldn't transcribe" forever.
+// Rewrite a valid RIFF/WAVE header onto a .wav file that was truncated mid-write (Voice killed during a meeting). The
+// data section is intact; only the size fields in the header are stale (still zero or wrong).
 //
 // WAV file format (canonical PCM):
 //   "RIFF"            (4 bytes)

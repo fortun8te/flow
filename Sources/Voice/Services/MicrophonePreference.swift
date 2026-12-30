@@ -37,6 +37,13 @@ enum MicrophonePreference {
         return list.map(\.uid).filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 
+    /// What the pickers offer: real microphones, outside ones first. Loopback and aggregate devices are
+    /// left out unless one is already chosen.
+    static func choices(_ inputs: [Input], chosen: String) -> [Input] {
+        inputs.filter { $0.uid == chosen || ($0.transport != kAudioDeviceTransportTypeVirtual && $0.transport != kAudioDeviceTransportTypeAggregate) }
+            .sorted { $0.isPhysicalExternal && !$1.isPhysicalExternal }
+    }
+
     static func inputs() -> [Input] {
         var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         var size: UInt32 = 0
@@ -71,6 +78,26 @@ enum MicrophonePreference {
         let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject),
             &address, 0, nil, &size, &deviceID)
         return status == noErr ? deviceID : 0
+    }
+
+    static func shouldProbeAlternative(preferredUID: String, current: AudioDeviceID, inputs: [Input]) -> Bool {
+        preferredUID.isEmpty || !inputs.contains { $0.uid == preferredUID && $0.deviceID == current }
+    }
+
+    /// Re-evaluate only on a device-list event. A returning preferred input wins even when the
+    /// fallback has the same sample rate and channel count. Leave other working routes alone.
+    /// A running recording keeps its microphone while that is connected; the next one uses the preferred one.
+    static func replacement(preferredUID: String, current: AudioDeviceID, inputs: [Input],
+                            priority: [String], system: AudioDeviceID, recording: Bool = false) -> Input? {
+        if recording, inputs.contains(where: { $0.deviceID == current }) { return nil }
+        guard !preferredUID.isEmpty else { return nil }
+        if let preferred = inputs.first(where: { $0.uid == preferredUID }) {
+            return preferred.deviceID == current ? nil : preferred
+        }
+        guard !inputs.contains(where: { $0.deviceID == current }) else { return nil }
+        let fallback = resolve(preferredUID: preferredUID, priorityUIDs: priority,
+                               inputs: inputs, defaultDeviceID: system)
+        return inputs.first { $0.deviceID == fallback }
     }
 
     /// Resolve against one device snapshot; a missing preference stays saved.
