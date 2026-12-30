@@ -36,7 +36,7 @@ All of this runs in `Pill Preview.app` under `~/Library/Caches/flow-pill`. It ne
 
 - Judge every render in the `jet` look: pure black, thin bright rim.
 - Never an empty black pill: the bars come in while the shape still opens, the writing wave takes over while the voice lets go (`barQuietInk`, `barWorkInk`), and a frame without the shader shows nothing (`PillMotorTests.neverEmpty`).
-- Nothing blinks: a word the recogniser corrects changes where it stands, only new words come in (`PillLiveLine`). The microphone level is read by the bars alone; reading it in `PillRootView` builds the whole pill again many times a second.
+- Nothing blinks. How white a live word is depends only on where it stands, never on when it came: no word switches between white and grey. `LiveSteady` holds back what the recogniser doubts about: a change to words that are on the pill waits until two looks agree, older words keep their commas, new words show at once. `PillLiveLine` lets only words that are really new fade in. While the pill grows, the words stand still behind the bars. The microphone level is read by the bars alone; reading it in `PillRootView` builds the whole pill again many times a second. Film it with `scripts/pill film 25-live-doubt`.
 - Bars in the middle, and one width from the first moment to the last.
 - Motion settles without bouncing, in about 0.2 s.
 

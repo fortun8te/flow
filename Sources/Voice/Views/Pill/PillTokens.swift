@@ -86,7 +86,7 @@ enum PillToken: Int, CaseIterable, Sendable {
         case .liveEnd: Spec(16, 8...28, .live, "Room after the newest word")
         case .liveFade: Spec(38, 0...90, .live, "Older words fade out over this distance instead of being cut")
         case .liveSlide: Spec(0.26, 0...0.6, .live, "Seconds the line takes to move along for a new word")
-        case .liveOlder: Spec(0.62, 0.3...1, .live, "How white the older words are. The newest are full white")
+        case .liveOlder: Spec(0.62, 0.3...1, .live, "How white the words at the front are. They get whiter towards the newest one")
 
         case .workSpinner: Spec(0, 0...1, .working, "1 shows a spinner beside the bars while it writes. At 0 the bars themselves show it")
         case .workPulse: Spec(3.2, 0...8, .working, "How far the bars rise as the wave runs through them while it writes")

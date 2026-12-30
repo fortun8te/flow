@@ -843,7 +843,7 @@ final class DrawCapture {
         cancelled = nil
         Task { @MainActor in
             if words.isEmpty { await rescue(batch) } else {
-                await deliver(batch, words: words, wordsSettled: 0.9, press: press, mayDeliver: { true })
+                await deliver(batch, words: words, wordsSettled: Self.wordsNeed, press: press, mayDeliver: { true })
             }
         }
     }
@@ -878,14 +878,14 @@ final class DrawCapture {
             // Pasted before, maybe in the wrong place or lost: the same words bring the same pictures.
             guard let again, let press, let last, last.words == again else { return }
             let there = last.pictures.filter { FileManager.default.fileExists(atPath: $0.file.path) }
-            Task { @MainActor in await paste(there, wordsSettled: 0.9, press: press, mayDeliver: { true }) }
+            Task { @MainActor in await paste(there, wordsSettled: Self.wordsNeed, press: press, mayDeliver: { true }) }
             return
         }
         following = nil
         tray.close()
         guard Date() < waiting.until, !waiting.batch.delivered else { return }
         Task { @MainActor in
-            await deliver(waiting.batch, words: waiting.words, wordsSettled: 0.9, press: waiting.press, mayDeliver: { true })
+            await deliver(waiting.batch, words: waiting.words, wordsSettled: Self.wordsNeed, press: waiting.press, mayDeliver: { true })
         }
     }
 
@@ -912,6 +912,10 @@ final class DrawCapture {
         notify?(pictures.count == 1 ? "Drawing Copied" : "\(pictures.count) Drawings Copied")
     }
 
+    /// How long an app gets to read the words from the clipboard when nobody can see whether it did.
+    static let wordsNeed: TimeInterval = 0.6
+    var borrowedClipboard: (() -> CursorPaster.ClipboardContents?)?
+
     static let terminals: Set<String> = ["com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty",
                                          "net.kovidgoyal.kitty", "dev.warp.Warp-Stable", "com.github.wez.wezterm", "org.alacritty"]
 
@@ -929,10 +933,10 @@ final class DrawCapture {
     private func paste(_ pictures: [Picture], wordsSettled: TimeInterval, press: () -> Bool, mayDeliver: () -> Bool) async {
         guard !pictures.isEmpty else { return }
         let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        try? await Task.sleep(for: .seconds(wordsSettled))
+        if wordsSettled > 0 { try? await Task.sleep(for: .seconds(wordsSettled)) }
         guard mayDeliver() else { return }
         let board = NSPasteboard.general
-        let saved = Self.snapshot(board)
+        let saved = borrowedClipboard?() ?? CursorPaster.snapshotPasteboard(board, maxBytes: .max)
         Self.write(pictures, asPath: app.map(Self.terminals.contains) ?? false, to: board)
         let owned = board.changeCount
         guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == app, press() else {
@@ -944,7 +948,7 @@ final class DrawCapture {
         Telemetry.signal("draw.pasted", "\(pictures.count)")
         // Browsers read the pictures a moment after the keystroke, more of them take a little longer.
         try? await Task.sleep(for: .seconds(min(4, 0.9 + 0.15 * Double(pictures.count))))
-        if board.changeCount == owned { Self.restore(saved, to: board) }
+        if board.changeCount == owned, let saved { CursorPaster.restorePasteboard(board, from: saved) }
         showPasted(pictures)
     }
 
@@ -969,23 +973,6 @@ final class DrawCapture {
         let items = items(pictures, asPath: asPath)
         items.first?.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
         board.writeObjects(items)
-    }
-
-    private static func snapshot(_ board: NSPasteboard) -> [[NSPasteboard.PasteboardType: Data]] {
-        (board.pasteboardItems ?? []).map { item in
-            var out: [NSPasteboard.PasteboardType: Data] = [:]
-            for type in item.types { out[type] = item.data(forType: type) }
-            return out
-        }
-    }
-
-    private static func restore(_ saved: [[NSPasteboard.PasteboardType: Data]], to board: NSPasteboard) {
-        board.clearContents()
-        board.writeObjects(saved.map { types in
-            let item = NSPasteboardItem()
-            for (type, data) in types { item.setData(data, forType: type) }
-            return item
-        })
     }
 }
 

@@ -248,4 +248,12 @@ final class PasteReadbackTests: XCTestCase {
     func testTypingChunksEmptyText() {
         XCTAssertEqual(PasteReadback.typingChunks(""), [])
     }
+
+    func testDrawingsFollowTheWordsAtOnce() {
+        XCTAssertTrue(PasteReadback.clipboardFree(.verified, after: 0.04))
+        XCTAssertFalse(PasteReadback.clipboardFree(.unknown, after: 0.3))
+        XCTAssertTrue(PasteReadback.clipboardFree(.unknown, after: 0.6))
+        XCTAssertFalse(PasteReadback.clipboardFree(.notLanded, after: 1.2))
+        XCTAssertTrue(PasteReadback.clipboardFree(.notLanded, after: 1.9))
+    }
 }

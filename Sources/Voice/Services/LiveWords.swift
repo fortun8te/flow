@@ -51,7 +51,7 @@ final class LiveWords: @unchecked Sendable {
     /// What the pill shows.
     static func shown(_ text: String) -> String {
         var text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        while let last = text.last, ".,…-".contains(last) { text.removeLast() }
+        while let last = text.last, ".,…-?!".contains(last) { text.removeLast() }
         return text
     }
 
@@ -69,11 +69,12 @@ final class LiveWords: @unchecked Sendable {
         a.isEmpty ? b : b.isEmpty ? a : a + " " + b
     }
 
-    /// Follows one recording until the task is cancelled. `say` gets the text whenever it changed.
+    /// Follows one recording until the task is cancelled. `say` gets the text of every look, also when it is the same
+    /// again: that is how `LiveSteady` knows a correction is meant.
     static func follow(_ url: URL, say: @escaping @MainActor (String) -> Void) -> Task<Void, Never> {
         Task.detached(priority: .userInitiated) {
             let words = LiveWords { CohereWarmServer.shared.ask(samples: $0, timeout: 1.5, live: true) }
-            var last = "", heardTo = 0
+            var heardTo = 0
             while !Task.isCancelled {
                 let began = CFAbsoluteTimeGetCurrent()
                 let from = words.start
@@ -81,7 +82,7 @@ final class LiveWords: @unchecked Sendable {
                     heardTo = from + part.count
                     let text = await Self.offPool { words.take(SpeakerSound.shared.cleanLive(url, part, from: from)) }
                     if Task.isCancelled { return }
-                    if let text, text != last { last = text; await say(text) }
+                    if let text { await say(text) }
                 }
                 // On a busy Mac it looks less often, so it never stands in the way of the text itself.
                 let took = CFAbsoluteTimeGetCurrent() - began
@@ -95,5 +96,67 @@ final class LiveWords: @unchecked Sendable {
         await withCheckedContinuation { done in
             DispatchQueue.global(qos: .userInitiated).async { done.resume(returning: work()) }
         }
+    }
+}
+
+/// New words are shown at once. A change to words that are on the pill already waits until two looks in a row agree,
+/// so a doubt is never shown, and older words keep their commas. The text that is pasted is not touched by this.
+struct LiveSteady {
+    private(set) var text = ""
+    private var before: [Substring] = []
+    private var waited = 0
+
+    struct Match { var old: Int; var new: Int; var added: Int }
+
+    static func key(_ word: Substring) -> String {
+        let bare = word.lowercased().filter { $0.isLetter || $0.isNumber }
+        return bare.isEmpty ? String(word) : bare
+    }
+
+    /// `old` and `new` are the number of words up to and with the last one both have. A word at the end that is heard
+    /// differently is a correction and not a new word.
+    static func match(_ old: [Substring], _ new: [Substring]) -> Match {
+        let a = old.map(key), b = new.map(key)
+        var gone = Set<Int>(), came = Set<Int>()
+        for change in b.difference(from: a) {
+            switch change {
+            case .remove(let at, _, _): gone.insert(at)
+            case .insert(let at, _, _): came.insert(at)
+            }
+        }
+        let i = (a.indices.last { !gone.contains($0) } ?? -1) + 1, j = (b.indices.last { !came.contains($0) } ?? -1) + 1
+        return Match(old: i, new: j, added: min(b.count, j + a.count - i))
+    }
+
+    mutating func take(_ next: String) -> String {
+        let new = next.split(separator: " "), shown = text.split(separator: " "), last = before
+        before = new
+        guard !new.isEmpty else { return text }
+        guard !shown.isEmpty else {
+            // The first half second is often heard as something else entirely.
+            if new.count >= 3 || last.first.map(Self.key) == Self.key(new[0]) { text = next }
+            return text
+        }
+        let same = zip(shown, new).prefix { Self.key($0.0) == Self.key($0.1) }.count
+        let agreed = zip(last, new).prefix { Self.key($0.0) == Self.key($0.1) }.count
+        var words: [Substring]
+        if same == shown.count || (same == shown.count - 1 && new.count >= shown.count) {
+            words = new
+            waited = 0
+        } else if agreed > same || (new.count == same && last.count == same) || waited >= 3 {
+            words = new
+            waited = 0
+        } else {
+            waited += 1
+            let match = Self.match(shown, new)
+            guard match.old == shown.count, match.new > 0, match.new < new.count else { return text }
+            text = (shown + new[match.new...]).joined(separator: " ")
+            return text
+        }
+        // Commas and capitals come and go for seconds. Only the last two words still get theirs: "weird" becomes "weird."
+        // when the next sentence starts.
+        for at in 0..<min(same, max(0, shown.count - 2)) { words[at] = shown[at] }
+        text = words.joined(separator: " ")
+        return text
     }
 }

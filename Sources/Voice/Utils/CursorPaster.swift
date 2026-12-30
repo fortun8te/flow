@@ -217,6 +217,7 @@ class CursorPaster {
                        completion: ((PasteDispatchResult) -> Void)? = nil,
                        onDispatched: (() -> Void)? = nil,
                        onReadback: ((PasteVerdict) -> Void)? = nil,
+                       onSettled: (() -> Void)? = nil,
                        onFailure: ((PasteFailure) -> Void)? = nil) {
         submissionGeneration &+= 1
         let submissionID = submissionGeneration
@@ -456,6 +457,10 @@ class CursorPaster {
                                                   mayRestore: { finalReadback != .notLanded })
                     // Put the user's clipboard back unless the paste clearly failed. The text is still in Recent
                     // Dictations.
+                }
+                if let onSettled {
+                    self.whenWordsAreIn(before: PasteFieldLook(value: receiptValue, caret: receiptRange, sameTarget: true),
+                                        expected: liveTarget, inserted: pasteText, range: receiptRange, since: Date(), then: onSettled)
                 }
                 // The readback may type the text once, or paste it once more, if it clearly did not land.
                 self.readBackPaste(before: PasteFieldLook(value: receiptValue, caret: receiptRange, sameTarget: true),
@@ -1248,6 +1253,23 @@ class CursorPaster {
             }
         }
         return PasteTargetSnapshot(bundleId: bundleId, focusedElement: focused)
+    }
+
+    private func whenWordsAreIn(before: PasteFieldLook, expected: PasteTargetSnapshot, inserted: String, range: NSRange?,
+                                since: Date, then: @escaping () -> Void) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + PasteReadback.settleLook) { [weak self] in
+            guard let self else { return then() }
+            let now = self.currentPasteTargetSnapshot(), same = Self.samePasteField(expected, now)
+            let after = PasteFieldLook(value: same ? self.currentText(of: now) : nil,
+                                       caret: same ? self.selectedRange(of: now) : nil, sameTarget: same)
+            let verdict = PasteReadback.verdict(before: before, after: after, inserted: inserted, replacing: range)
+            if PasteReadback.clipboardFree(verdict, after: Date().timeIntervalSince(since)) { return then() }
+            self.whenWordsAreIn(before: before, expected: expected, inserted: inserted, range: range, since: since, then: then)
+        }
+    }
+
+    func borrowedClipboard() -> ClipboardContents? {
+        pendingClipboardRestore.flatMap { $0.changeCount == NSPasteboard.general.changeCount ? $0.contents : nil }
     }
 
     /// A verified or unknown result inserts nothing.

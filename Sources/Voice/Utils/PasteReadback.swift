@@ -57,6 +57,19 @@ enum PasteReadback {
     static let lastLookDelay: TimeInterval = 1.2
     /// From the repeated paste to the look at it.
     static let repeatLookDelay: TimeInterval = 0.5
+    static let settleLook: TimeInterval = 0.04
+
+    /// Whether the clipboard may be used again after a paste. At once when the words are in the field. A field that
+    /// cannot be read gets the time every paste gets. One that can, and still lacks them, gets until after the repeated
+    /// paste: on a busy Mac the drawings used to take the clipboard before the app had read the words from it.
+    static func clipboardFree(_ verdict: PasteVerdict, after seconds: TimeInterval) -> Bool {
+        switch verdict {
+        case .verified: true
+        case .unknown: seconds >= 0.6
+        case .notLanded: seconds >= lastLookDelay + repeatLookDelay + 0.1
+        }
+    }
+
     /// Longest insertion, in UTF-16 units, that the typed fallback may send.
     static let maxTypedUnits = 500
 

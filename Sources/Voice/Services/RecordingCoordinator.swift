@@ -92,6 +92,8 @@ class RecordingCoordinator {
     private var livePreviewPostedText = ""
     /// Where the part of the live text starts that still goes through the rules.
     private var livePreviewFrom = 0
+    private var livePreviewHeard = ""
+    private var livePreviewSteady = LiveSteady()
 
     // Internal
     private var recordingStartTime: Date?
@@ -1662,9 +1664,10 @@ class RecordingCoordinator {
         if CohereWarmServer.enabled, CohereWarmServer.nativeInstalled, let url = currentAudioFileURL {
             livePartialsTask = LiveWords.follow(url) { [weak self] text in
                 guard let self, self.state.isRecording, self.state.isLocked, self.currentAudioFileURL == url else { return }
-                self.state.livePartialText = text
-                self.postLivePreview(true)
-                self.checkStopWord(in: text)
+                let changed = text != self.state.livePartialText
+                if changed { self.state.livePartialText = text }
+                self.postLivePreview(true, changed: changed)
+                if changed { self.checkStopWord(in: text) }
             }
             vlog("[VOICE-LP] Live words started")
             return
@@ -1761,14 +1764,18 @@ class RecordingCoordinator {
     /// steadily instead of flickering. The model polish still runs once, at the end, exactly as before. Main actor
     /// (called inside the partials' MainActor.run).
     @MainActor
-    private func postLivePreview(_ confirmed: Bool) {
+    private func postLivePreview(_ confirmed: Bool, changed: Bool = true) {
         guard PillLivePolishSignal.flagEnabled else { return }
         let raw = state.livePartialText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard raw.count >= 3 else { return }
         let now = Date()
         guard confirmed || now.timeIntervalSince(livePreviewPostedAt) >= 0.6 else { return }
-        let end = LiveWords.end(of: raw, from: &livePreviewFrom)
-        let cleaned = LiveWords.shown(DictationTextPreparation.finalize(polished: end, formatted: end))
+        // The same words again need no rules, but they do settle a correction.
+        if changed || livePreviewHeard.isEmpty {
+            let end = LiveWords.end(of: raw, from: &livePreviewFrom)
+            livePreviewHeard = LiveWords.shown(DictationTextPreparation.finalize(polished: end, formatted: end))
+        }
+        let cleaned = LiveWords.shown(livePreviewSteady.take(livePreviewHeard))
         guard cleaned != livePreviewPostedText else { return }
         livePreviewPostedText = cleaned
         livePreviewPostedAt = now
@@ -1791,6 +1798,8 @@ class RecordingCoordinator {
         state.livePartialIsVolatile = true
         livePreviewPostedText = ""
         livePreviewFrom = 0
+        livePreviewHeard = ""
+        livePreviewSteady = LiveSteady()
         lastStopWordFireAt = nil
 
         vlog("[VOICE-LP] Live partials stopped")
