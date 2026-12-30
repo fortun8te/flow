@@ -7,6 +7,7 @@ from pathlib import Path
 import plistlib
 import shutil
 import subprocess
+import tempfile
 import time
 from flow_build_manifest import snapshot
 from candidate_check import plist_problems
@@ -20,13 +21,22 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def reserve_candidate(root, source_hash, stamp):
+    # Concurrent packaging runs must never remove or overwrite another candidate.
+    output = root / 'build'
+    output.mkdir(exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix='Flow-' + source_hash[:10] + '-' + stamp + '-',
+                                 suffix='.app', dir=output))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--signing-identity', required=True)
     parser.add_argument('--products', type=Path)
+    parser.add_argument('--allow-adhoc', action='store_true', help='Opt in to ad-hoc signing for a public local build')
     args = parser.parse_args()
-    if args.signing_identity.strip() in ('', '-'):
-        parser.error('Select a stable signing identity.')
+    if not args.signing_identity.strip() or (args.signing_identity == '-' and not args.allow_adhoc):
+        parser.error('Select a stable signing identity or explicitly allow an ad-hoc public build.')
     root = Path(__file__).resolve().parents[1]
     build_receipt = json.loads((root / 'build/build-receipt.json').read_text())
     products = args.products or Path(build_receipt['products'])
@@ -38,7 +48,7 @@ def main():
             or digest(binary) != build_receipt.get('executableSHA256')):
         raise SystemExit('Build receipt does not match current sources and executable. Run scripts/build-flow.py first.')
     stamp = time.strftime('%Y%m%d%H%M%S')
-    candidate = root / 'build' / ('Flow-' + source_hash[:10] + '-' + stamp + '.app')
+    candidate = reserve_candidate(root, source_hash, stamp)
     try:
         package(root, binary, products, candidate, stamp, source_hash, sources, args.signing_identity)
     except BaseException:
@@ -84,7 +94,7 @@ def package(root, binary, products, candidate, stamp, source_hash, sources, sign
                    executableSHA256=digest(executable), signingIdentity=signing_identity,
                    signatureVerified=True, installed=False, launched=False,
                    fullBackend=True, liveCaptureVerified=False)
-    receipt_path = candidate.parent / ('receipt-' + stamp + '.json')
+    receipt_path = candidate.parent / ('receipt-' + candidate.stem + '.json')
     receipt_path.write_text(json.dumps(receipt, indent=2))
     print(json.dumps(dict(candidate=str(candidate), receipt=str(receipt_path), signatureVerified=True)))
 

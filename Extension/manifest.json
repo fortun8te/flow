@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
-  "name": "Voice Meet Bridge",
-  "description": "Tells the Voice dictation app when you join or leave a Google Meet so it can capture the meeting automatically.",
+  "name": "Flow Meet Bridge",
+  "description": "Tells the Flow dictation app when you join or leave a Google Meet so it can capture the meeting automatically.",
   "version": "1.0",
   "permissions": ["tabs"],
   "host_permissions": [
@@ -9,7 +9,7 @@
   ],
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Voice Meet Bridge"
+    "default_title": "Flow Meet Bridge"
   },
   "background": {
     "service_worker": "background.js"

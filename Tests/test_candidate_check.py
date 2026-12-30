@@ -9,7 +9,7 @@ spec.loader.exec_module(check)
 
 
 def good_info():
-    return {'CFBundleIdentifier': 'com.example.flow', 'CFBundleExecutable': 'Flow',
+    return {'CFBundleIdentifier': 'com.fortun8te.flow', 'CFBundleExecutable': 'Flow',
             'CFBundleName': 'Flow', 'LSUIElement': True,
             'NSMicrophoneUsageDescription': 'Flow transcribes your speech to text on-device.'}
 
@@ -39,8 +39,8 @@ class PlistCheckTests(unittest.TestCase):
         info['CFBundleIdentifier'] = 'com.example.flow.voice'
         self.assertTrue(any('CFBundleIdentifier' in p for p in check.plist_problems(info)))
 
-    def test_signer_must_be_the_acmehub_identity(self):
-        self.assertEqual(check.codesign_problems('Executable=x\nAuthority=acmehub Local Signing\n'), [])
+    def test_signer_must_be_the_configured_stable_identity(self):
+        self.assertEqual(check.codesign_problems('Executable=x\nAuthority=%s\n' % check.EXPECTED_SIGNER), [])
         self.assertTrue(check.codesign_problems('Authority=Apple Development: someone\n'))
         self.assertTrue(check.codesign_problems('Signature=adhoc\n'))
 

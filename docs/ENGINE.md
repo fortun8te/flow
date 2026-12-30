@@ -98,7 +98,7 @@ Flow finds the target in the Hugging Face snapshot cache or in `VOICE/Models/Min
 
 - **TinyFix real-word swaps** (`RealWordFixer.swift`): a Swift port of the tinyfix model and its swap rules. Weights (`tinyfix.bin`) are not included, so the fixer needs them before it can run.
 - **tinynext scorer** (`TinyNextScorer.swift`): a 12.5M-parameter causal language model run with Accelerate, used only to score candidate spellings in context. Weights (`tinynext-v2.q8`) are not included.
-- **Typo repair** (`TypoRepair.swift`): keyboard-weighted edit distance over a frequency dictionary (`words.txt`, not included), with tinynext scoring each candidate.
+- **Typo repair** (`TypoRepair.swift`): keyboard-weighted edit distance over a frequency dictionary (`words.txt`, from SymSpell), with tinynext scoring each candidate.
 
 ## Packaging and pinning
 

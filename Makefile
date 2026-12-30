@@ -1,12 +1,12 @@
-# Voice — Development helpers
+# Flow development helpers
 
-.PHONY: install clean
+.PHONY: build install clean
 
-install:
+build:
 	@./scripts/build-install.sh
 
-install-keep-permissions:
-	@SKIP_TCC=1 ./scripts/build-install.sh
+install:
+	@./scripts/build-install.sh --install
 
 clean:
 	@rm -rf .build
