@@ -30,6 +30,7 @@ FluidAudio also fetches the [NeMo Text Processing XCFramework v0.3.1](https://gi
 | TinyFix swap rules (port) and documentation | `Sources/Voice/Services/RealWordFixer.swift` | MIT (Caleb Fahlgren) | Attributed in the file header. Its licence text is `Sources/Voice/Resources/TinyFix/LICENSE.txt`. |
 | tinynext tokenizer files (`tinynext-merges.txt`, `tinynext-vocab.txt`) | `Sources/Voice/Resources/TinyFix/` | MIT (Caleb Fahlgren) | Licence text in `tinynext-LICENSE.txt`. Vocabulary by token ID and merge order match the [MIT-licensed upstream tokenizer](https://huggingface.co/paperweight/tinynext/blob/0832c99ea70ead6c90fb86b09fcab91fd6ef6fdf/v2/tokenizer.json). |
 | TinyFix vocabulary files (`wrong-word-vocab.txt`, `wrong-word-confusions.txt`) | `Sources/Voice/Resources/TinyFix/` | MIT | Both files match the [upstream TinyFix release](https://huggingface.co/paperweight/tinyfix/tree/5b1491e3e3a59ca75a51a952912ca1200b172d87). |
+| Word frequency list (`words.txt`) | `Sources/Voice/Resources/TinyFix/` | MIT (Wolf Garbe) | Identical to [SymSpell's `en-80k.txt`](https://github.com/wolfgarbe/SymSpell/blob/master/SymSpell.FrequencyDictionary/en-80k.txt). Licence text in `symspell-LICENSE.txt`. |
 | `typo_dictionary.json` | `Sources/Voice/Resources/TinyFix/` | MIT | Three invented example pairs written for this export. |
 | S1-mini model notices | `Sources/Voice/Resources/ModelNotices/S1-mini/` | Apache-2.0, plus an additional naming term | Keep both files with any distribution. The model is derived from Qwen3-0.6B. |
 | Starter vocabulary and product spellings | `StarterDictionary.swift`, `ProperNounVocabulary.swift` | MIT | Short lists of public technical and product names selected for this export. |
@@ -50,7 +51,6 @@ FluidAudio also fetches the [NeMo Text Processing XCFramework v0.3.1](https://gi
 | DOSE1 (WhisperNow LFM3 1.7B fine-tune, GGUF) | Derived from [WhisperNow LFM3](https://huggingface.co/category271/whispernow-lfm3-1.7b) | Upstream uses the [LFM Open License v1.0](https://huggingface.co/category271/whispernow-lfm3-1.7b/blob/main/LICENSE) | Personal checkpoint trained on private dictation. The weights and training recordings are outside the source release. |
 | TinyFix weights (`tinyfix.bin`) | paperweight/tinyfix on Hugging Face | MIT | Not included |
 | tinynext v2 weights (`tinynext-v2.q8`) | paperweight/tinynext on Hugging Face | MIT | Not included |
-| Word frequency list (`words.txt`) | Not included | Unclear. The typo repair notes say it comes from another project. | Licence not confirmed, so not vendored |
 | `llama-server` (llama.cpp) | [llama.cpp releases](https://github.com/ggml-org/llama.cpp) | MIT | Not bundled by this repository. Flow looks for it on your system. |
 | Fonts (ABC Diatype Trial, Tiempos Headline, Figtree) | Font vendors | ABC Diatype and Tiempos are commercial. Figtree is SIL OFL *verify* | Commercial fonts cannot be redistributed. Replace with licence-compatible fonts. |
 | App artwork, sounds | Author | Not stated | Not included. Replace with your own assets. |

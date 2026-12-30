@@ -1,4 +1,4 @@
-// Check if Voice app is reachable on port 59423
+// Check if Flow app is reachable on port 59423
 async function checkVoice() {
   try {
     const res = await fetch('http://127.0.0.1:59423/meet?active=ping', {
@@ -34,17 +34,17 @@ async function update() {
 
   if (voiceOk) {
     voiceDot.className = 'dot connected';
-    voiceLabel.innerHTML = '<b>Voice</b> is running';
+    voiceLabel.innerHTML = '<b>Flow</b> is running';
   } else {
     voiceDot.className = 'dot disconnected';
-    voiceLabel.innerHTML = '<b>Voice</b> not running';
-    hint.textContent = 'Launch Voice.app from /Applications first.';
+    voiceLabel.innerHTML = '<b>Flow</b> not running';
+    hint.textContent = 'Open Flow first.';
   }
 
   if (meetInfo.active) {
     meetDot.className = 'dot meeting';
     meetLabel.innerHTML = '<b>Recording</b> meeting now';
-    hint.textContent = 'Voice is capturing this meeting. Tap the red pill to stop.';
+    hint.textContent = 'Flow is capturing this meeting. Tap the red pill to stop.';
   } else if (meetInfo.count > 0) {
     meetDot.className = 'dot';
     meetDot.style.background = '#fbbf24';

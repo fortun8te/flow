@@ -14,7 +14,7 @@
 // Each named static const lazily resolves via the helper functions
 // (`serif`, `sans`, `monoBase`), so swapping a font is one place.
 //
-// Fonts are not bundled in this file — that's a project.yml change.
+// Fonts are not bundled in this file — see THIRD_PARTY.md.
 // `NSFont(name:size:)` returning nil is the macOS-correct check for
 // "font not installed" and drives the fallback cascade.
 // ============================================================
