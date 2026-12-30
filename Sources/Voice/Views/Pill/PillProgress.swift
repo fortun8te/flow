@@ -134,9 +134,8 @@ struct PillShimmer: View {
     }
 }
 
-/// The bars stay on the pill, moved to its front, and one line runs on behind them: the newest words in full white,
-/// older ones softer, the oldest fading out at the front instead of being cut. A new word slides the line along;
-/// nothing that is already there blinks or is set again.
+/// The bars stay on the pill, moved to its front, and one line runs on behind them. How white a word is depends only
+/// on where it stands: full at the end, softer further back, gone at the front.
 struct PillLivePreviewFace: View {
     let text: String
     let size: CGSize
@@ -155,25 +154,22 @@ struct PillLivePreviewFace: View {
 
     var body: some View {
         let own = PillLiveWords.width(text, skin: skin, atMost: size.width)
-        let room = PillLiveWords.room(own, skin: skin)
-        let over = overflow(line, room)
-        let fade = PillToken.liveFade.points
-        PillLiveText(line: line, push: push, arrival: arrival, font: skin.type.font(.label), ink: skin.palette.ink,
-                     older: PillToken.liveOlder.now)
-            .frame(width: room, height: size.height, alignment: over > 0 ? .trailing : .leading)
-            .padding(.trailing, PillToken.liveEnd.points)
-            .mask(alignment: .leading) {
-                HStack(spacing: 0) {
-                    LinearGradient(colors: [.black.opacity(over > 0 ? 0 : 1), .black], startPoint: .leading, endPoint: .trailing)
-                        .frame(width: min(fade, room))
-                    Color.black
-                }
-            }
+        let room = room
+        PillLiveText(line: line, over: overflow(line, room), room: room, height: size.height, push: push, arrival: arrival,
+                     font: skin.type.font(.label), ink: skin.palette.ink)
             .offset(x: (size.width - own) / 2 + PillLiveWords.wordsStart(skin))
             .frame(width: size.width, height: size.height, alignment: .leading)
             .onChange(of: text) { _, next in take(next, room: room) }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(text)
+    }
+
+    /// While the pill still grows for words that will fit, they stand still behind the bars and the pill uncovers them.
+    /// Laid out in the width of that moment, the first word faded away and came back with every step.
+    private var room: CGFloat {
+        let end = PillLiveWords.room(PillLiveWords.width(text, skin: skin, atMost: .infinity), skin: skin)
+        return skin.type.width(PillLivePolishSignal.tail(text), .label) <= end
+            ? end : PillLiveWords.room(PillLiveWords.width(text, skin: skin, atMost: size.width), skin: skin)
     }
 
     private func overflow(_ line: PillLiveLine, _ room: CGFloat) -> CGFloat {
@@ -192,75 +188,68 @@ struct PillLivePreviewFace: View {
         withTransaction(still) {
             line = next
             push = reduceMotion ? 0 : start
-            arrival = reduceMotion ? 1 : 0
+            // A correction brings nothing in, so nothing fades.
+            arrival = reduceMotion || next.added.isEmpty ? 1 : 0
         }
         guard !reduceMotion else { return }
         withAnimation(.timingCurve(0.2, 0.7, 0.2, 1, duration: PillToken.liveSlide.now)) { push = 0; arrival = 1 }
     }
 }
 
-/// The line as three stretches: what was read already, what was new a moment ago, and what is new now.
+/// The line, and which of its words are new.
 struct PillLiveLine: Equatable {
     /// Everything so far, as it was given.
     var text: String
-    /// How many characters of `text` were there before, and before that.
-    var settled: Int
-    var recent: Int
-    /// How many characters are the same as in the line before it.
-    var common: Int
+    var seen: Int
+    /// How many characters come up to and with the last word that is the same as before, now and in the line before it.
+    private var kept: Int
+    private var keptBefore: Int
 
-    init(_ text: String) {
-        self.text = text
-        // Nothing came before: the last few words count as the new ones.
-        let words = text.split(separator: " ", omittingEmptySubsequences: true)
-        settled = words.count > 4 ? text.count - words.suffix(3).joined(separator: " ").count : 0
-        recent = settled
-        common = 0
+    init(_ text: String) { self.init(text: text, seen: 0, kept: 0, keptBefore: 0) }
+
+    private init(text: String, seen: Int, kept: Int, keptBefore: Int) {
+        self.text = text; self.seen = seen; self.kept = kept; self.keptBefore = keptBefore
     }
 
-    private init(text: String, settled: Int, recent: Int, common: Int) {
-        self.text = text; self.settled = settled; self.recent = recent; self.common = common
-    }
-
-    /// Only words that were not there yet come in. A word that is heard better is changed where it stands: the
-    /// recogniser corrects a comma or a capital a few times a second, and the line may not blink for that.
+    /// Only words that were not there yet come in. A word that is heard better changes where it stands, also when that
+    /// makes one word more or less further back.
     func taking(_ next: String) -> PillLiveLine {
         guard next != text else { return self }
         let old = text.split(separator: " "), new = next.split(separator: " ")
-        let same = zip(old, new).prefix { $0.0 == $0.1 }.count
-        /// Where the first `count` words end.
-        func end(_ count: Int) -> Int { count == 0 ? 0 : next.distance(from: next.startIndex, to: new[min(count, new.count) - 1].endIndex) }
-        guard !new.isEmpty else { return PillLiveLine(text: next, settled: 0, recent: 0, common: 0) }
-        let read = text.prefix(recent).split(separator: " ").count
-        return PillLiveLine(text: next, settled: end(read), recent: end(old.count), common: end(same))
+        func end(_ words: [Substring], _ count: Int, in text: String) -> Int {
+            count == 0 ? 0 : text.distance(from: text.startIndex, to: words[count - 1].endIndex)
+        }
+        let match = LiveSteady.match(old, new)
+        return PillLiveLine(text: next, seen: end(new, match.added, in: next), kept: end(new, match.new, in: next),
+                            keptBefore: end(old, match.old, in: text))
     }
 
-    var added: String { String(text.dropFirst(recent)) }
+    var added: String { String(text.dropFirst(seen)) }
 
-    /// How far the words that stay have moved. A change at the end moves all before it; one further back leaves the
-    /// newest words where they are.
+    /// How far the words that stay have moved: by what comes behind them now, less what stood there before.
     func slide(from old: PillLiveLine, width: (String) -> CGFloat) -> CGFloat {
-        let changed = old.text.dropFirst(common).split(separator: " ").count
-        return changed > 2 ? width(added) : width(String(text.dropFirst(common))) - width(String(old.text.dropFirst(common)))
+        width(String(text.dropFirst(kept))) - width(String(old.text.dropFirst(keptBefore)))
     }
 
     /// The part that can be on the pill: whole words from the end.
     var shown: String { PillLivePolishSignal.tail(text) }
-    var parts: (settled: String, recent: String, added: String) {
-        let shown = shown, before = text.count - shown.count
-        let a = max(0, min(shown.count, settled - before)), b = max(a, min(shown.count, recent - before))
-        return (String(shown.prefix(a)), String(shown.dropFirst(a).prefix(b - a)), String(shown.dropFirst(b)))
+    var parts: (seen: String, added: String) {
+        let shown = shown, cut = max(0, min(shown.count, seen - (text.count - shown.count)))
+        return (String(shown.prefix(cut)), String(shown.dropFirst(cut)))
     }
 }
 
 /// The line at one moment of its slide.
 private struct PillLiveText: View, Animatable {
     let line: PillLiveLine
+    /// How much of the line does not fit.
+    let over: CGFloat
+    let room: CGFloat
+    let height: CGFloat
     var push: CGFloat
     var arrival: Double
     let font: Font
     let ink: Color
-    let older: Double
 
     var animatableData: AnimatablePair<CGFloat, Double> {
         get { .init(push, arrival) }
@@ -268,17 +257,29 @@ private struct PillLiveText: View, Animatable {
     }
 
     var body: some View {
-        let parts = line.parts
+        let parts = line.parts, fade = min(PillToken.liveFade.points, room)
+        // The front only softens as words really leave there, so the first words do not turn grey at once.
+        let gone = fade > 0 ? Double(min(1, max(0, (over - push) / fade))) : 0
+        let older = 1 - (1 - PillToken.liveOlder.now) * gone
         func piece(_ words: String, _ strength: Double) -> AttributedString {
             var piece = AttributedString(words)
             piece.foregroundColor = ink.opacity(strength)
             return piece
         }
-        return Text(piece(parts.settled, older) + piece(parts.recent, 1 - (1 - older) * arrival) + piece(parts.added, arrival))
+        return Text(piece(parts.seen, 1) + piece(parts.added, arrival))
             .font(font)
             .lineLimit(1)
             .fixedSize()
             .offset(x: push)
+            .frame(width: room, height: height, alignment: over > 0 ? .trailing : .leading)
+            .padding(.trailing, PillToken.liveEnd.points)
+            .mask {
+                LinearGradient(stops: [
+                    .init(color: .black.opacity(1 - gone), location: 0),
+                    .init(color: .black.opacity(older), location: fade / (room + PillToken.liveEnd.points)),
+                    .init(color: .black, location: 0.72),
+                ], startPoint: .leading, endPoint: .trailing)
+            }
     }
 }
 

@@ -32,6 +32,32 @@ struct PillLiveLineTests {
         #expect(fixed.slide(from: end) { CGFloat($0.count) } == 6)
     }
 
+    @Test("A word more further back does not bring the newest word in again")
+    func earlyInsertion() {
+        let old = PillLiveLine("so the mail goes out"), next = old.taking("so when the mail goes out")
+        #expect(next.added.isEmpty)
+        #expect(next.slide(from: old) { CGFloat($0.count) } == 0)
+    }
+
+    @Test("A doubt of one look is never shown, and new words do not wait for it")
+    func doubts() {
+        var live = LiveSteady()
+        #expect(live.take("Hey").isEmpty)
+        #expect(live.take("So").isEmpty)
+        #expect(live.take("So, the") == "So, the")
+        // Only the newest word is heard differently: that shows at once.
+        #expect(live.take("So, when the mail goes") == "So, when the mail goes")
+        #expect(live.take("So, the mail goes") == "So, when the mail goes")
+        #expect(live.take("So, when the mail goes out") == "So, when the mail goes out")
+        #expect(live.take("So, the mail goes out today") == "So, when the mail goes out today")
+        // Heard twice: it is meant.
+        #expect(live.take("So, the mail goes out today") == "So, the mail goes out today")
+        // The newest word goes and comes back, and older words keep their commas.
+        #expect(live.take("So, the mail goes out") == "So, the mail goes out today")
+        #expect(live.take("So the mail goes out today and") == "So, the mail goes out today and")
+        #expect(LiveWords.shown("Really?") == "Really")
+    }
+
     @Test("Minutes of text only send their end through the rules")
     func endOfLongText() {
         var from = 0

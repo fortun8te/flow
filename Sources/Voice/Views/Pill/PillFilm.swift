@@ -101,6 +101,16 @@ struct PillFilmScript {
             "So the plan for tomorrow is to send Ana the draft first", "So the plan for tomorrow is to send Ana the draft. First, and then",
             "So the plan for tomorrow is to send Ana the draft first, and then book the studio",
         ]).map { at, text in (at, { $0.livePolishText = text }) }
+        // The recogniser as it really doubts, look by look, through the same steadying as in the app.
+        var steady = LiveSteady()
+        let doubt: [(Double, Change)] = zip(stride(from: 0.8, to: 6, by: 0.25), [
+            "So", "So, the", "So, the mail goes", "So, when the mail goes out", "So, the mail goes out", "So, the mail goes out on Friday",
+            "So, when the mail goes out on Friday and", "So, the mail goes out on Friday and", "So, when the mail goes out on Friday and the",
+            "So, when the mail goes out on Friday and the banner", "So, when the mail goes out on Friday, and the", "So, when the mail goes out on Friday, and the banner can",
+            "So, when the mail goes out on Friday and the banner can wait", "So, when the mail goes out on Friday and the banner can wait until Monday",
+            "So, when the mail goes out on Friday, and the banner can wait until Monday, we", "So, when the mail goes out on Friday, and the banner can wait until Monday, we have",
+            "So, when the mail goes out on Friday and the banner can wait until Monday, we have time",
+        ]).map { at, text in let shown = steady.take(text); return (at, { $0.livePolishText = shown.isEmpty ? nil : shown }) }
         var list: [PillFilmScript] = [
             .init(name: "01-dictate", duration: 4.0, events: dictate),
             .init(name: "02-handsfree", duration: 5.6, events: handsFree),
@@ -127,6 +137,7 @@ struct PillFilmScript {
                 (0.1, { $0.phase = .polishingSelection; $0.polishTitle = "Normal · Loading" }), (0.7, { $0.polishTitle = "Normal Polish" }),
                 (0.8, { $0.polishTitle = "Potato · Loading" }), (1.5, { $0.polishTitle = "Potato Polish" })]),
             .init(name: "24-live-words", duration: 6.4, events: [(0.1, phase(.recording)), (0.5, phase(.locked))] + liveWords + [(5.2, phase(.transcribing)), (5.9, phase(.undoPaste))]),
+            .init(name: "25-live-doubt", duration: 5.4, events: [(0.1, phase(.recording)), (0.5, phase(.locked))] + doubt),
         ]
         for dock in PillDockEdge.allCases where dock != .bottom {
             list.append(.init(name: "30-" + dock.rawValue, dock: dock, duration: 5.6, events: handsFree))

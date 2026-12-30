@@ -7469,14 +7469,6 @@ extension AppDelegate: NSWindowDelegate {
                             if let self, drawings.isEmpty, !deliveryIntent.shouldSubmit, self.lastTranscript.text == finalText {
                                 self.lastTranscript.markPasted(app: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
                             }
-                            if let self, !drawings.isEmpty {
-                                // The words need their clipboard for 0.6 s. The pictures follow.
-                                Task { @MainActor in
-                                    await DrawCapture.shared.deliver(drawings, words: finalText, wordsSettled: 0.9,
-                                        press: { self.cursorPaster.pressPasteForDrawing() },
-                                        mayDeliver: { !self.recordingState.isCancelled(for: mySession) })
-                                }
-                            }
                             if let self, let diff = PolishDiff.autoCleanupNudge(raw: rawText, final: finalText,
                                                                                  level: CleanupLevel.current.rawValue) {
                                 self.recordingState.polishDiff = diff
@@ -7504,6 +7496,15 @@ extension AppDelegate: NSWindowDelegate {
                             guard verdict != .notLanded, let target = claimed?.pasteTarget else { return }
                             CorrectionLearner.shared.track(pastedText: finalText, snapshot: target,
                                                            dictationID: claimed?.sessionId.uuidString)
+                        },
+                        onSettled: drawings.isEmpty ? nil : { [weak self] in
+                            // The words are in, so the pictures follow at once.
+                            guard let self else { return }
+                            Task { @MainActor in
+                                await DrawCapture.shared.deliver(drawings, words: finalText, wordsSettled: 0,
+                                    press: { self.cursorPaster.pressPasteForDrawing() },
+                                    mayDeliver: { !self.recordingState.isCancelled(for: mySession) })
+                            }
                         },
                         onFailure: { [weak self] reason in
                             skippedInSecureField = reason == .secureField
@@ -7789,6 +7790,7 @@ extension AppDelegate: NSWindowDelegate {
         DrawCapture.shared.spokenSeconds = { [weak self] in self?.coordinator.audioCapture.voicedDurationSeconds ?? 0 }
         DrawCapture.shared.archivedFiles = { [weak self] in self?.coordinator.storage.latestDrawingFiles() ?? [] }
         DrawCapture.shared.notify = { [weak self] in self?.showToast($0) }
+        DrawCapture.shared.borrowedClipboard = { [weak self] in self?.cursorPaster.borrowedClipboard() }
         DrawCapture.shared.start()
         SelectionWake.shared.start()
     }
